@@ -1,5 +1,7 @@
 # bloodunison
 
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.1.0](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.0)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.23`)** with **zero external dependencies**.
 
 ## Highlights
