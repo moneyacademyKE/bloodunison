@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>bloodunison — BloodHeroUI (WebAssembly)</title>
+  <meta name="description" content="Zero-dependency native Blood port of gleamunison — interactive BloodHeroUI showcase compiled to zero-import WebAssembly." />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #070d14; color: #e2ecf7; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; overflow: hidden; }
+    #surface { position: relative; width: 100vw; height: 100vh; }
+    #surface > canvas, #access { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #fallback { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; pointer-events: none; color: #94a3b8; font-size: 14px; }
+    #fallback.hidden { display: none; }
+    .links { position: fixed; bottom: 10px; right: 14px; z-index: 50; display: flex; gap: 12px; font-size: 12px; background: rgba(7,13,20,0.82); border: 1px solid rgba(34,211,238,0.28); border-radius: 999px; padding: 5px 12px; backdrop-filter: blur(8px); }
+    .links a { color: #67e8f9; text-decoration: none; }
+    .links a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div id="surface" data-height="auto">
+    <canvas id="back"></canvas>
+    <canvas id="labels" aria-hidden="true"></canvas>
+    <div id="access"></div>
+  </div>
+  <div id="fallback">Loading bloodunison BloodHeroUI WebAssembly (690 KB)…</div>
+  <nav class="links" aria-label="Links">
+    <a href="https://github.com/moneyacademyKE/bloodunison" target="_blank" rel="noopener">GitHub</a>
+    <a href="https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.0" target="_blank" rel="noopener">Release v0.1.0</a>
+  </nav>
+  <script type="module">
+    import { start } from './js/host.js'
+    const fb = document.getElementById('fallback')
+    start().then(() => fb.classList.add('hidden')).catch(err => {
+      fb.textContent = 'Failed to start BloodHeroUI Wasm: ' + (err?.message || err)
+      console.error(err)
+    })
+  </script>
+</body>
+</html>
