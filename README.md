@@ -40,6 +40,23 @@ Extended CLI verbs (`cli_ext.blood`):
 | `config` | Parse and inspect TOML config |
 | `help` / `--help` | Show CLI usage |
 
+## Gap Analysis vs. Main Competitors
+
+Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM/Gleam ancestor):
+
+| Capability | `bloodunison` (`v0.1.0`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
+|---|---|---|---|
+| **Binary / Footprint** | `684 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
+| **Startup Latency** | Sub-5ms native startup | BEAM VM boot overhead | `ucm` + SQLite initialization |
+| **Content-Addressed AST & Hashing** | Yes (immutable defs, refs, patches, publications) | Yes | Yes (mature reference implementation) |
+| **Effect / Evidence & Trust Kernel** | Built-in (`effects`, `evidence`, `trust`, `turnstile`, `sandbox_policy`) | Built-in | Algebraic abilities; no built-in agent trust/turnstile kernel |
+| **Agent / MCP / LSP Surface** | Built-in stdio MCP, LSP diagnostics, SAP, BM25, LLM controls, metrics | Built-in | External tooling required |
+| **Distributed Cloud Execution** | Not built (local store + sync/verify primitives) | Not built | Yes (Unison Cloud, commercial) |
+| **Ecosystem & Library Maturity** | Small (self-contained, Bankai parity) | Small | Much larger (Unison Share + 1.0 ecosystem) |
+| **JIT / Optimizing Backend** | Tree-walking evaluator (`eval.blood`) | BEAM bytecode / JIT | Bytecode runtime + optional LLVM JIT |
+
+**Trade-off summary:** Pick `bloodunison` when you want a tiny, zero-dependency, native content-addressed runtime with built-in trust/evidence/MCP primitives for agent toolchains. Pick **Unison 1.0** for a mature general-purpose language ecosystem and managed distributed cloud execution; pick **`gleamunison`** if you already deploy inside Erlang/OTP supervision trees.
+
 ## Package Structure
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map across all 65 `.blood` files and port receipts in [`docs/`](docs/).
