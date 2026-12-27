@@ -1,0 +1,896 @@
+// Agent-facing surface: the read model an agent sees, the compact schema a
+// prompt carries, and the literal escaping that makes either one speakable on
+// the wire.
+//
+// Ported from /Users/moe/gleamunison/src/gleamunison/{agent_read_model,
+// agent_publish, schema_printer, lisp_literal}.gleam into Blood's flat
+// namespace, so every top-level helper carries an `agent_`, `schema_` or
+// `lisp_` prefix: the unprefixed ports already shipped here own names like
+// `builtin_name`, `type_ref_to_type`, `term_names` and `Subject`, and a second
+// declaration of any of those is a collision, not a specialization.
+//
+// Deliberate divergences from the Gleam originals:
+//   * Gleam tuples become named structs (AgentOriginLabel, AgentSelection):
+//     `label`/`branch` read better than `_0`/`_1` at 2am.
+//   * schema_printer's `NameResolver` closure becomes Map<str, str> keyed by
+//     reference hex — data over a function, and the caller already holds the
+//     names. There is no bootstrap_types port yet, so an unresolved
+//     constructor prints `type@<hex8>`, the Gleam original's own fallback.
+//   * agent_read_model's StorageAdapter load collapses into an explicit
+//     (Codebase, Namespace) pair: both are immutable values here, so the caller
+//     owns the snapshot and agent_load only has to prove that every bound ref
+//     resolves — the one failure a single consistent snapshot can still
+//     produce.
+//   * agent_publish splits at its seam and writes nothing. agent_gate_entry,
+//     agent_publish_names and agent_check_signature own the refusals and the
+//     signature contract (pure, therefore testable); the store write stays in
+//     publication and test attestation stays in test_runner/evidence. A
+//     controller that both decided and wrote would be two responsibilities
+//     wearing one name.
+//   * A `str` cannot be raised in Blood (`fail` needs an owning type), so these
+//     helpers return Result<_, AgentRefusal> and every caller matches on it.
+namespace bloodunison
+
+/// Why an agent request was refused. The Gleam originals carried bare strings;
+/// the text is unchanged so existing expectations still read the same, but it
+/// now travels in a type a caller can match on instead of a bare str.
+@derive(Eq)
+pub struct AgentRefusal {
+    pub message: str
+}
+
+priv fn agent_refuse(message: str) -> AgentRefusal {
+    AgentRefusal { message: message.clone() }
+}
+
+// --- lisp literals ---------------------------------------------------------
+
+/// Lisp literals, not JSON literals: this exactly matches lexer.read_string.
+/// Only the three characters that would end or corrupt a literal are escaped;
+/// everything else rides through untouched, which is what the reader expects.
+pub fn lisp_text(value: str) -> str {
+    let backslashes = value.replace("\\", "\\\\")
+    let quotes = backslashes.replace("\"", "\\\"")
+    let newlines = quotes.replace("\n", "\\n")
+    "\"$newlines\""
+}
+
+// --- schema printer --------------------------------------------------------
+
+/// Print a type as a prompt schema with no name resolution.
+pub fn schema_print(t: Type) -> str {
+    schema_print_with(t, Map.new<str, str>())
+}
+
+/// Print a type as a prompt schema. Ability requirements are elided on purpose:
+/// a schema describes the shape of a value, never the effects that produced it.
+pub fn schema_print_with(t: Type, resolver: Map<str, str>) -> str {
+    match t {
+        Type.Builtin(bt) => schema_builtin_name(bt)
+        Type.TypeVar(index) => "t$index"
+        Type.AbilityVar(index) => "e$index"
+        Type.Fn { params, result, .. } => {
+            let rendered = schema_join(params, resolver.clone())
+            "($rendered) -> ${schema_print_with(result, resolver)}"
+        }
+        Type.App { name, args } => schema_app(name, args, resolver)
+    }
+}
+
+/// The compact schema spelling of a builtin type. Distinct from type_pretty's
+/// spelling on purpose: that one is the surface language, this one is the
+/// prompt dialect an agent carries in a few characters.
+pub fn schema_builtin_name(bt: BuiltinType) -> str {
+    match bt {
+        BuiltinType.IntType => "int"
+        BuiltinType.FloatType => "float"
+        BuiltinType.TextType => "string"
+        BuiltinType.BoolType => "bool"
+        BuiltinType.ListType => "list"
+        BuiltinType.HandlerType => "handler"
+    }
+}
+
+priv fn schema_join(types: Vec<Type>, resolver: Map<str, str>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < types.len() {
+        parts.push(schema_print_with(types[i], resolver.clone()))
+        i += 1
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn schema_app(name: DefinitionRef, args: Vec<Type>, resolver: Map<str, str>) -> str {
+    let label = match resolver.lookup(ref_hex(name)) {
+        .Some(found) => found
+        .None => "type@${schema_short_hex(name)}"
+    }
+    if args.len() == 0 {
+        label
+    } else {
+        let rendered = schema_join(args, resolver)
+        "$label<$rendered>"
+    }
+}
+
+/// A stable, content-addressed token an agent can still look up: the first
+/// eight hex digits of the reference. Never the full 64 — a prompt pays for
+/// every character it carries.
+pub fn schema_short_hex(r: DefinitionRef) -> str {
+    let hex = ref_hex(r)
+    let head = hex[0..8]
+    "$head"
+}
+
+// --- read model ------------------------------------------------------------
+
+/// Where an entry came from. Stored entries always carry their branch, so a
+/// label can never be printed without the branch that produced it.
+@derive(Eq)
+pub enum AgentOrigin {
+    Bootstrap
+    Scratch
+    Branch(str)
+}
+
+/// One name in the read model: either an overlay supplied in this session, or a
+/// definition the branch actually stores.
+@derive(Eq)
+pub enum AgentEntry {
+    Source {
+        name: str
+        definition: SurfaceDef
+        origin: AgentOrigin
+    }
+    Stored {
+        name: str
+        ref: DefinitionRef
+        definition: Definition
+        branch: str
+    }
+}
+
+/// The wire projection of an origin: its label, plus the branch name for Branch
+/// origins and none for the others. Owned here so no two renderers can disagree
+/// about the labels.
+@derive(Eq)
+pub struct AgentOriginLabel {
+    pub label: str
+    pub branch: Option<str>
+}
+
+/// The consistent view a read model was built from: one branch, one set of
+/// bindings, taken in the same breath as the entries beside them.
+@derive(Eq)
+pub struct AgentSelection {
+    pub branch: str
+    pub names: Namespace
+}
+
+/// Entries plus the selection they were read under.
+@derive(Eq)
+pub struct AgentReadModel {
+    pub selection: AgentSelection
+    pub entries: Vec<AgentEntry>
+}
+
+pub fn agent_name(entry: AgentEntry) -> str {
+    match entry {
+        AgentEntry.Source { name, .. } => name.clone()
+        AgentEntry.Stored { name, .. } => name.clone()
+    }
+}
+
+pub fn agent_origin(entry: AgentEntry) -> AgentOrigin {
+    match entry {
+        AgentEntry.Source { origin, .. } => origin.clone()
+        AgentEntry.Stored { branch, .. } => AgentOrigin.Branch(branch.clone())
+    }
+}
+
+pub fn agent_origin_label(entry: AgentEntry) -> AgentOriginLabel {
+    match agent_origin(entry) {
+        AgentOrigin.Bootstrap => AgentOriginLabel {
+            label: "bootstrap"
+            branch: .None
+        }
+        AgentOrigin.Scratch => AgentOriginLabel {
+            label: "scratch"
+            branch: .None
+        }
+        AgentOrigin.Branch(name) => AgentOriginLabel {
+            label: "branch"
+            branch: .Some(name)
+        }
+    }
+}
+
+pub fn agent_stored_ref(entry: AgentEntry) -> Option<DefinitionRef> {
+    match entry {
+        AgentEntry.Stored { ref, .. } => .Some(ref)
+        AgentEntry.Source { .. } => .None
+    }
+}
+
+/// The surface projection an elaborator consumes. Stored terms project to a
+/// reference to their content address — a projection is for elaboration only
+/// and is never presented as the original source.
+pub fn agent_projection(entry: AgentEntry) -> Option<NamedSurfaceDef> {
+    match entry {
+        AgentEntry.Source { name, definition, .. } => .Some(NamedSurfaceDef {
+            name: name.clone()
+            def: definition.clone()
+        })
+        AgentEntry.Stored { name, ref, definition, .. } => {
+            match definition {
+                Definition.TermDef { .. } => .Some(NamedSurfaceDef {
+                    name: name.clone()
+                    def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SRef(ref))
+                })
+                _ => .None
+            }
+        }
+    }
+}
+
+pub fn agent_definitions(entries: Vec<AgentEntry>) -> Vec<NamedSurfaceDef> {
+    let out = Vec.new<NamedSurfaceDef>()
+    let i: u64 = 0
+    while i < entries.len() {
+        match agent_projection(entries[i].clone()) {
+            .Some(found) => out.push(found)
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+/// The types every stored entry contributes, cached under both the content ref
+/// and the name-derived ref — the two spellings inference may ask with. Source
+/// overlays contribute nothing: they have no content address to key on.
+pub fn agent_cache(entries: Vec<AgentEntry>, baseline: TypeCache) -> TypeCache {
+    let out = Vec.new<CacheEntry>()
+    let i: u64 = 0
+    while i < baseline.entries.len() {
+        out.push(baseline.entries[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < entries.len() {
+        match entries[j].clone() {
+            AgentEntry.Source { .. } => {}
+            AgentEntry.Stored { name, ref, definition, .. } => {
+                match definition {
+                    Definition.TermDef { typ, .. } => {
+                        agent_put_term(mut out, ref, typ.clone())
+                        agent_put_term(mut out, name_ref(name), typ)
+                    }
+                    Definition.AbilityDecl(decl) => {
+                        let ops = agent_operation_types(decl)
+                        agent_put_ability(mut out, ref, ops.clone())
+                        agent_put_ability(mut out, name_ref(name), ops)
+                    }
+                    // No cache slot exists for a type declaration: a type is
+                    // checked structurally, never looked up by reference.
+                    Definition.TypeDef(_) => {}
+                }
+            }
+        }
+        j += 1
+    }
+    TypeCache { entries: out }
+}
+
+priv fn agent_put_term(mut out: Vec<CacheEntry>, r: DefinitionRef, move typ: Type) {
+    out.push(CacheEntry {
+        def_ref: r
+        computed: ComputedType.CTTerm(typ)
+    })
+}
+
+priv fn agent_put_ability(mut out: Vec<CacheEntry>, r: DefinitionRef, move ops: Vec<OperationType>) {
+    out.push(CacheEntry {
+        def_ref: r
+        computed: ComputedType.CTAbility(ops)
+    })
+}
+
+priv fn agent_operation_types(decl: AbilityDeclaration) -> Vec<OperationType> {
+    let ops = Vec.new<OperationType>()
+    let i: u64 = 0
+    while i < decl.operations.len() {
+        let operation = decl.operations[i]
+        ops.push(OperationType {
+            inputs: agent_lower_inputs(operation.inputs)
+            output: type_ref_to_type(operation.output)
+        })
+        i += 1
+    }
+    ops
+}
+
+priv fn agent_lower_inputs(refs: Vec<TypeRef>) -> Vec<Type> {
+    let out = Vec.new<Type>()
+    let i: u64 = 0
+    while i < refs.len() {
+        out.push(type_ref_to_type(refs[i]))
+        i += 1
+    }
+    out
+}
+
+/// Read one branch: bindings and entries from the same snapshot, with every
+/// bound ref proven present in `cb` before anything is handed out.
+pub fn agent_load(cb: Codebase, ns: Namespace, branch: str) -> Result<AgentReadModel, AgentRefusal> {
+    let entries = Vec.new<AgentEntry>()
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        let binding = ns.entries[i]
+        match cb.lookup(binding.def_ref) {
+            .None => return .Err(agent_refuse(agent_missing_sentence(binding.path.clone(), binding.def_ref)))
+            .Some(definition) => entries.push(AgentEntry.Stored {
+                name: binding.path.clone()
+                ref: binding.def_ref
+                definition: definition
+                branch: branch.clone()
+            })
+        }
+        i += 1
+    }
+    .Ok(AgentReadModel {
+        selection: AgentSelection {
+            branch: branch.clone()
+            names: ns.clone()
+        }
+        entries: entries
+    })
+}
+
+priv fn agent_missing_sentence(name: str, r: DefinitionRef) -> str {
+    "read: no definition in the codebase for $name (${ref_hex(r)})"
+}
+
+// --- controlled publication -----------------------------------------------
+
+/// One definition as the agent's caller sees it once admitted.
+@derive(Eq)
+pub struct AgentPublished {
+    pub name: str
+    pub content_ref: str
+}
+
+/// The wire shape of a publication result.
+@derive(Eq)
+pub struct AgentPublication {
+    pub branch: str
+    pub definitions: Vec<AgentPublished>
+    pub admitted: u64
+}
+
+/// What the caller pinned the signature to: the only subject, or one named
+/// target among the admitted helpers.
+@derive(Eq)
+pub enum AgentSignatureCheck {
+    Single(str)
+    Target { name: str, signature: str }
+}
+
+/// The gate every publication passes before a byte is written. An untrusted
+/// profile cannot write at all, and an empty source is a refusal rather than a
+/// quiet no-op, so the writer downstream never has to guess whether it ran.
+pub fn agent_gate_entry(source: str, untrusted: bool) -> Result<str, AgentRefusal> {
+    if untrusted {
+        .Err(agent_refuse("agent_publish_refused: untrusted profile cannot write"))
+    } else if source.is_empty() {
+        .Err(agent_refuse("publish: no source supplied"))
+    } else {
+        .Ok(source.clone())
+    }
+}
+
+/// The names a publication would carry: term definitions only, minus the tests.
+/// An empty selection is a refusal, not an empty success — publishing nothing
+/// while reporting success is the one lie a write path must not tell.
+pub fn agent_publish_names(defs: Vec<NamedSurfaceDef>) -> Result<Vec<str>, AgentRefusal> {
+    let terms = term_names(defs)
+    let kept = Vec.new<str>()
+    let i: u64 = 0
+    while i < terms.len() {
+        if !terms[i].starts_with("test_") {
+            kept.push(terms[i].clone())
+        }
+        i += 1
+    }
+    if kept.len() == 0 {
+        .Err(agent_refuse("publish: no non-test term definitions supplied"))
+    } else {
+        .Ok(kept)
+    }
+}
+
+/// A target-selected request may admit helpers, but only the named target
+/// supplies the signature contract.
+pub fn agent_signature_for_target(name: str, signature: str) -> AgentSignatureCheck {
+    AgentSignatureCheck.Target {
+        name: name.clone()
+        signature: signature.clone()
+    }
+}
+
+pub fn agent_check_signature(
+    subjects: Vec<Subject>,
+    resolver: Map<str, str>,
+    check: AgentSignatureCheck,
+) -> Result<Vec<Subject>, AgentRefusal> {
+    match check {
+        AgentSignatureCheck.Single(wanted) => {
+            if subjects.len() != 1 {
+                return .Err(agent_refuse("publish: signature-constrained generation requires one target term"))
+            }
+            agent_check_subject(move subjects[0].clone(), wanted, resolver)
+        }
+        AgentSignatureCheck.Target { name, signature } => {
+            let i: u64 = 0
+            while i < subjects.len() {
+                if subjects[i].name == name {
+                    return agent_check_subject(move subjects[i].clone(), signature, resolver)
+                }
+                i += 1
+            }
+            .Err(agent_refuse("publish: generation target not supplied: $name"))
+        }
+    }
+}
+
+/// The inferred schema must match the request exactly, and the mismatch
+/// sentence names both sides: a refusal that hides the inferred signature
+/// makes the caller guess at the same question twice.
+priv fn agent_check_subject(
+    move subject: Subject,
+    wanted: str,
+    resolver: Map<str, str>,
+) -> Result<Vec<Subject>, AgentRefusal> {
+    let name = subject.name.clone()
+    match subject.definition.clone() {
+        Definition.TermDef { typ, .. } => {
+            let inferred = schema_print_with(typ, resolver)
+            if inferred == wanted {
+                let admitted = Vec.new<Subject>()
+                admitted.push(subject)
+                .Ok(admitted)
+            } else {
+                .Err(agent_refuse("publish: signature mismatch for $name: inferred $inferred, requested $wanted"))
+            }
+        }
+        _ => .Err(agent_refuse("publish: signature-constrained generation requires a term")),
+    }
+}
+
+/// The admitted subjects in wire order, with their content refs rendered once.
+pub fn agent_published(subjects: Vec<Subject>) -> Vec<AgentPublished> {
+    let out = Vec.new<AgentPublished>()
+    let i: u64 = 0
+    while i < subjects.len() {
+        out.push(AgentPublished {
+            name: subjects[i].name.clone()
+            content_ref: ref_hex(subjects[i].content_ref)
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn agent_publication(branch: str, subjects: Vec<Subject>) -> AgentPublication {
+    AgentPublication {
+        branch: branch.clone()
+        definitions: agent_published(subjects.clone())
+        admitted: subjects.len()
+    }
+}
+
+/// JSON string quoting for the wire, kept local so the published shape does not
+/// depend on which json helper shipped last.
+pub fn agent_json_quote(value: str) -> str {
+    let backslashes = value.replace("\\", "\\\\")
+    let quotes = backslashes.replace("\"", "\\\"")
+    let newlines = quotes.replace("\n", "\\n")
+    "\"$newlines\""
+}
+
+pub fn agent_publication_json(p: AgentPublication) -> str {
+    let items = Vec.new<str>()
+    let i: u64 = 0
+    while i < p.definitions.len() {
+        let item = p.definitions[i]
+        items.push("{\"name\":${agent_json_quote(item.name)},\"content_ref\":${agent_json_quote(item.content_ref)}}")
+        i += 1
+    }
+    let rendered = std.text.join(items, ",")
+    "{\"branch\":${agent_json_quote(p.branch)},\"admitted\":${p.admitted},\"definitions\":[$rendered]}"
+}
+
+// --- tests ----------------------------------------------------------------
+
+priv fn agent_test_term(move typ: Type) -> Definition {
+    Definition.TermDef {
+        term: Term.Int(1)
+        typ: typ
+    }
+}
+
+priv fn agent_test_ability_def() -> Definition {
+    let operation = Operation {
+        name: LocalVar { index: 0 }
+        inputs: Vec.new<TypeRef>()
+        output: TypeRef.TypeRefBuiltin(BuiltinType.TextType)
+    }
+    let operations = Vec.new<Operation>()
+    operations.push(operation)
+    Definition.AbilityDecl(AbilityDeclaration {
+        name: LocalVar { index: 0 }
+        operations: operations
+    })
+}
+
+priv fn agent_test_subject(name: str, move typ: Type) -> Subject {
+    let definition = agent_test_term(typ)
+    Subject {
+        name: name.clone()
+        content_ref: DefinitionRef { hash: hash_of_definition(definition.clone()) }
+        definition: definition
+    }
+}
+
+priv fn agent_refusal_of_model(move r: Result<AgentReadModel, AgentRefusal>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(refusal) => refusal.message
+    }
+}
+
+priv fn agent_refusal_of_str(move r: Result<str, AgentRefusal>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(refusal) => refusal.message
+    }
+}
+
+priv fn agent_refusal_of_names(move r: Result<Vec<str>, AgentRefusal>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(refusal) => refusal.message
+    }
+}
+
+priv fn agent_refusal_of_subjects(move r: Result<Vec<Subject>, AgentRefusal>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(refusal) => refusal.message
+    }
+}
+
+priv fn agent_model_or_empty(move r: Result<AgentReadModel, AgentRefusal>) -> AgentReadModel {
+    match r {
+        .Ok(found) => found
+        .Err(_) => AgentReadModel {
+            selection: AgentSelection {
+                branch: ""
+                names: empty_namespace()
+            }
+            entries: Vec.new<AgentEntry>()
+        }
+    }
+}
+
+priv fn agent_names_or_empty(move r: Result<Vec<str>, AgentRefusal>) -> Vec<str> {
+    match r {
+        .Ok(found) => found
+        .Err(_) => Vec.new<str>()
+    }
+}
+
+priv fn agent_subjects_or_empty(move r: Result<Vec<Subject>, AgentRefusal>) -> Vec<Subject> {
+    match r {
+        .Ok(found) => found
+        .Err(_) => Vec.new<Subject>()
+    }
+}
+
+test "lisp_text escapes only backslash, quote and newline" {
+    assert lisp_text("plain") == "\"plain\""
+    assert lisp_text("a\"b") == "\"a\\\"b\""
+    assert lisp_text("a\\b") == "\"a\\\\b\""
+    assert lisp_text("a\nb") == "\"a\\nb\""
+    // A tab is not escaped: the reader accepts it inside a literal.
+    assert lisp_text("a\tb") == "\"a\tb\""
+    assert lisp_text("") == "\"\""
+}
+
+test "schema print spells builtins, vars, functions and applications" {
+    assert schema_print(Type.Builtin(BuiltinType.TextType)) == "string"
+    assert schema_print(Type.Builtin(BuiltinType.IntType)) == "int"
+    assert schema_print(Type.TypeVar(2)) == "t2"
+    assert schema_print(Type.AbilityVar(1)) == "e1"
+
+    let params = Vec.new<Type>()
+    params.push(Type.Builtin(BuiltinType.IntType))
+    params.push(Type.Builtin(BuiltinType.BoolType))
+    let arrow = Type.Fn {
+        params: params.clone()
+        result: Type.Builtin(BuiltinType.TextType)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    assert schema_print(arrow) == "(int, bool) -> string"
+
+    // Requirements are elided: a schema describes a shape, not its effects.
+    let effectful = Type.Fn {
+        params: Vec.new<Type>()
+        result: Type.TypeVar(0)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    assert schema_print(effectful) == "() -> t0"
+}
+
+test "unresolved constructors fall back to a content-addressed token" {
+    let other = name_ref("Other")
+    let argless = Type.App { name: other, args: Vec.new<Type>() }
+    assert schema_print(argless) == "type@${schema_short_hex(other)}"
+    assert schema_short_hex(other).len() == 8
+
+    let resolved = Map.new<str, str>()
+    resolved.insert(ref_hex(other), "Other")
+    let args = Vec.new<Type>()
+    args.push(Type.Builtin(BuiltinType.IntType))
+    let applied = Type.App { name: other, args: args }
+    assert schema_print_with(applied, resolved) == "Other<int>"
+}
+
+test "origin labels carry a branch name only for branch origins" {
+    let bootstrap = AgentEntry.Source {
+        name: "core"
+        definition: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(0))
+        origin: AgentOrigin.Bootstrap
+    }
+    let scratch = AgentEntry.Source {
+        name: "draft"
+        definition: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(1))
+        origin: AgentOrigin.Scratch
+    }
+    let stored = AgentEntry.Stored {
+        name: "seven"
+        ref: name_ref("seven")
+        definition: agent_test_term(Type.Builtin(BuiltinType.IntType))
+        branch: "main"
+    }
+
+    assert agent_name(bootstrap.clone()) == "core"
+    assert agent_origin_label(bootstrap.clone()).label == "bootstrap"
+    assert agent_origin_label(bootstrap).branch.is_none()
+    assert agent_origin_label(scratch).label == "scratch"
+    let labelled = agent_origin_label(stored.clone())
+    assert labelled.label == "branch"
+    match labelled.branch {
+        .Some(name) => assert name == "main"
+        .None => assert false
+    }
+    match agent_stored_ref(stored) {
+        .Some(found) => assert found == name_ref("seven")
+        .None => assert false
+    }
+    assert agent_stored_ref(scratch).is_none()
+}
+
+test "projections keep stored terms as content refs and drop other definitions" {
+    let term_def = agent_test_term(Type.Builtin(BuiltinType.TextType))
+    let r = DefinitionRef { hash: hash_of_definition(term_def.clone()) }
+    let stored = AgentEntry.Stored {
+        name: "greeting"
+        ref: r
+        definition: term_def
+        branch: "main"
+    }
+    match agent_projection(stored.clone()) {
+        .Some(found) => {
+            assert found.name == "greeting"
+            assert found.def == SurfaceDef.SurfaceTermDef(SurfaceTerm.SRef(r))
+        }
+        .None => assert false
+    }
+
+    let ability = AgentEntry.Stored {
+        name: "Console"
+        ref: name_ref("Console")
+        definition: agent_test_ability_def()
+        branch: "main"
+    }
+    assert agent_projection(ability.clone()).is_none()
+
+    let overlay = AgentEntry.Source {
+        name: "draft"
+        definition: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(9))
+        origin: AgentOrigin.Scratch
+    }
+    let entries = Vec.new<AgentEntry>()
+    entries.push(stored)
+    entries.push(ability)
+    entries.push(overlay)
+    let defs = agent_definitions(entries)
+    assert defs.len() == 2
+    assert defs[1].name == "draft"
+}
+
+test "cache keys stored terms by content ref and by name, never for overlays" {
+    let term_def = agent_test_term(Type.Builtin(BuiltinType.TextType))
+    let r = DefinitionRef { hash: hash_of_definition(term_def.clone()) }
+    let entries = Vec.new<AgentEntry>()
+    entries.push(AgentEntry.Stored {
+        name: "greeting"
+        ref: r
+        definition: term_def
+        branch: "main"
+    })
+    entries.push(AgentEntry.Source {
+        name: "draft"
+        definition: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(0))
+        origin: AgentOrigin.Scratch
+    })
+    let cache = agent_cache(entries, empty_type_cache())
+    assert cache.entries.len() == 2
+    match cache.lookup(r) {
+        .Some(ComputedType.CTTerm(found)) => assert found == Type.Builtin(BuiltinType.TextType)
+        _ => assert false
+    }
+    assert cache.lookup(name_ref("greeting")).is_some()
+    // An overlay has no content address, so it seeds no cache slot.
+    assert cache.lookup(name_ref("draft")).is_none()
+}
+
+test "cache records ability operations with lowered signatures" {
+    let ability_def = agent_test_ability_def()
+    let r = DefinitionRef { hash: hash_of_definition(ability_def.clone()) }
+    let entries = Vec.new<AgentEntry>()
+    entries.push(AgentEntry.Stored {
+        name: "Console"
+        ref: r
+        definition: ability_def
+        branch: "main"
+    })
+    let cache = agent_cache(entries, empty_type_cache())
+    match cache.lookup(name_ref("Console")) {
+        .Some(ComputedType.CTAbility(ops)) => {
+            assert ops.len() == 1
+            assert ops[0].inputs.len() == 0
+            assert ops[0].output == Type.Builtin(BuiltinType.TextType)
+        }
+        _ => assert false
+    }
+}
+
+test "load returns entries and selection together, and names what it cannot find" {
+    let cb = empty_codebase()
+    let r = cb.insert(agent_test_term(Type.Builtin(BuiltinType.IntType)))
+    let ns = empty_namespace().bind("seven", r)
+
+    let model = agent_model_or_empty(agent_load(cb.clone(), ns.clone(), "main"))
+    assert model.selection.branch == "main"
+    assert model.selection.names.len() == 1
+    assert model.entries.len() == 1
+    assert agent_name(model.entries[0].clone()) == "seven"
+    assert agent_origin_label(model.entries[0].clone()).label == "branch"
+
+    // A binding whose ref the codebase does not hold is the one failure a
+    // consistent snapshot can still produce, and it is reported, not mapped.
+    let broken_ns = empty_namespace().bind("ghost", r)
+    let sentence = agent_refusal_of_model(agent_load(empty_codebase(), broken_ns, "main"))
+    assert sentence == "read: no definition in the codebase for ghost (${ref_hex(r)})"
+}
+
+test "gate refuses untrusted sources and empty source, admits the rest" {
+    assert agent_refusal_of_str(agent_gate_entry("x", true)) == "agent_publish_refused: untrusted profile cannot write"
+    assert agent_refusal_of_str(agent_gate_entry("", false)) == "publish: no source supplied"
+    assert agent_gate_entry("let x = 1", false) == .Ok("let x = 1")
+}
+
+test "publication names are the non-test terms, and an empty selection refuses" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(NamedSurfaceDef {
+        name: "answer"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(1))
+    })
+    defs.push(NamedSurfaceDef {
+        name: "test_answer"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(2))
+    })
+    defs.push(NamedSurfaceDef {
+        name: "Pair"
+        def: SurfaceDef.SurfaceTypeDef(Typ.TBuiltin(BuiltinName.TInt))
+    })
+    let names = agent_names_or_empty(agent_publish_names(defs))
+    assert names.len() == 1
+    assert names[0] == "answer"
+
+    let only_tests = Vec.new<NamedSurfaceDef>()
+    only_tests.push(NamedSurfaceDef {
+        name: "test_case"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(1))
+    })
+    assert agent_refusal_of_names(agent_publish_names(only_tests)) == "publish: no non-test term definitions supplied"
+    assert agent_refusal_of_names(agent_publish_names(Vec.new<NamedSurfaceDef>())) == "publish: no non-test term definitions supplied"
+}
+
+test "signature check enforces one target, or the named one among helpers" {
+    let resolver = Map.new<str, str>()
+    let single = Vec.new<Subject>()
+    single.push(agent_test_subject("answer", Type.Builtin(BuiltinType.TextType)))
+    let admitted = agent_subjects_or_empty(agent_check_signature(
+        single.clone(),
+        resolver.clone(),
+        AgentSignatureCheck.Single("string"),
+    ))
+    assert admitted.len() == 1
+    assert admitted[0].name == "answer"
+
+    let mismatch = agent_check_signature(
+        single.clone(),
+        resolver.clone(),
+        AgentSignatureCheck.Single("int"),
+    )
+    assert agent_refusal_of_subjects(mismatch) == "publish: signature mismatch for answer: inferred string, requested int"
+
+    // Two subjects cannot both supply a single contract.
+    let two = Vec.new<Subject>()
+    two.push(agent_test_subject("answer", Type.Builtin(BuiltinType.TextType)))
+    two.push(agent_test_subject("helper", Type.Builtin(BuiltinType.IntType)))
+    let ambiguous = agent_check_signature(
+        two.clone(),
+        resolver.clone(),
+        AgentSignatureCheck.Single("string"),
+    )
+    assert agent_refusal_of_subjects(ambiguous) == "publish: signature-constrained generation requires one target term"
+
+    let kept = agent_subjects_or_empty(agent_check_signature(
+        two.clone(),
+        resolver.clone(),
+        agent_signature_for_target("helper", "int"),
+    ))
+    assert kept.len() == 1
+    assert kept[0].name == "helper"
+
+    let absent = agent_check_signature(
+        two.clone(),
+        resolver.clone(),
+        agent_signature_for_target("missing", "int"),
+    )
+    assert agent_refusal_of_subjects(absent) == "publish: generation target not supplied: missing"
+
+    // A non-term cannot satisfy a signature contract.
+    let ability = Vec.new<Subject>()
+    let ability_def = agent_test_ability_def()
+    ability.push(Subject {
+        name: "Console"
+        content_ref: DefinitionRef { hash: hash_of_definition(ability_def.clone()) }
+        definition: ability_def
+    })
+    let not_term = agent_check_signature(ability, resolver, AgentSignatureCheck.Single("int"))
+    assert agent_refusal_of_subjects(not_term) == "publish: signature-constrained generation requires a term"
+}
+
+test "publication result carries refs and renders stable JSON" {
+    let subjects = Vec.new<Subject>()
+    subjects.push(agent_test_subject("answer", Type.Builtin(BuiltinType.TextType)))
+    let published = agent_publication("main", subjects.clone())
+    assert published.branch == "main"
+    assert published.admitted == 1
+    assert published.definitions[0].name == "answer"
+    assert published.definitions[0].content_ref == ref_hex(subjects[0].content_ref)
+
+    let rendered = agent_publication_json(published)
+    assert rendered.starts_with("{\"branch\":\"main\",\"admitted\":1,\"definitions\":[{\"name\":\"answer\",\"content_ref\":\"")
+    assert rendered.ends_with("\"}]}")
+    assert rendered.contains(ref_hex(subjects[0].content_ref))
+
+    let empty = agent_publication_json(agent_publication("scratch", Vec.new<Subject>()))
+    assert empty == "{\"branch\":\"scratch\",\"admitted\":0,\"definitions\":[]}"
+}

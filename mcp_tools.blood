@@ -1,0 +1,855 @@
+namespace bloodunison
+
+// Port of /Users/moe/gleamunison/src/gleamunison/{mcp_search,mcp_definition,mcp_write}.gleam.
+// All top-level helpers are prefixed `mcp_t_` because bloodunison is one flat
+// namespace shared by every module in the package.
+//
+// Deliberate divergences from the Gleam originals:
+//   * There is no agent read model here. An entry is codebase_index.IndexEntry
+//     (Source | Stored) instead of agent_read_model.Entry, so origin has no
+//     provenance to report: every entry is labelled "index" with no branch.
+//   * The index carries no source text for a stored entry, so stored entries
+//     expose metadata only — no body tokens are invented for them.
+//   * Content identity of a stored entry is derived here from
+//     codebase.hash_of_definition (the store's own content address) rather than
+//     read off a carried stored_ref field, which IndexEntry does not have.
+//   * rank.blood ports the caller in-degree ranking, not BM25; scoring is
+//     ported here as a log-free BM25 term-match (idf = (n+1)/(df+1), tf
+//     saturation at k1 = 1.2, b = 0.75). Tokenization is ASCII-alnum only.
+//   * mcp_write's owner RPC (@external publish) has no counterpart in this
+//     package: the admission gate and the argument surface are ported, and the
+//     publish effect enters as an injected `(str) -> Result<str, str>`.
+
+// ---------------------------------------------------------------------------
+// JSON wire shape (mcp_definition.gleam)
+// ---------------------------------------------------------------------------
+
+/// The MCP definition identity wire shape: name, kind, ref, name_ref, origin
+/// and branch, with an optional trailing score. One owner, so the definitions
+/// surface and the search surface cannot drift on key order, key set, or
+/// escaping.
+pub fn mcp_t_identity_json(
+    name: str,
+    kind: str,
+    ref: Option<str>,
+    name_ref_hex: str,
+    origin: str,
+    branch: Option<str>,
+    score: Option<str>,
+) -> str {
+    let score_field = match score {
+        .None => ""
+        .Some(s) => ",\"score\":$s"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    b.push_str(mcp_t_json_quote(name))
+    b.push_str(",\"kind\":")
+    b.push_str(mcp_t_json_quote(kind))
+    b.push_str(",\"ref\":")
+    b.push_str(mcp_t_quote_option(ref))
+    b.push_str(",\"name_ref\":")
+    b.push_str(mcp_t_json_quote(name_ref_hex))
+    b.push_str(",\"origin\":")
+    b.push_str(mcp_t_json_quote(origin))
+    b.push_str(",\"branch\":")
+    b.push_str(mcp_t_quote_option(branch))
+    b.push_str(score_field)
+    b.push_str("}")
+    mcp_t_bytes_str(b)
+}
+
+/// JSON string literal, escaped by the stdlib encoder so the MCP surfaces never
+/// hand-roll an escape table.
+pub fn mcp_t_json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// `null` or a JSON string literal. Never an empty string for a missing value.
+pub fn mcp_t_quote_option(o: Option<str>) -> str {
+    match o {
+        .None => "null"
+        .Some(s) => mcp_t_json_quote(s)
+    }
+}
+
+pub fn mcp_t_json_array(parts: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(parts[i])
+        i += 1
+    }
+    b.push_str("]")
+    mcp_t_bytes_str(b)
+}
+
+/// Provenance label for an index entry. The index carries none, so the origin
+/// is always "index" and the branch is absent — explicit, never invented.
+@derive(Eq)
+pub struct McpOrigin {
+    pub origin: str
+    pub branch: Option<str>
+}
+
+pub fn mcp_t_origin_label(entry: IndexEntry) -> McpOrigin {
+    match entry {
+        IndexEntry.Source(_) => McpOrigin { origin: "index".clone(), branch: .None }
+        IndexEntry.Stored(_) => McpOrigin { origin: "index".clone(), branch: .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Definition identity (mcp_definition.gleam)
+// ---------------------------------------------------------------------------
+
+/// The content address of an entry: the store ref for a stored definition, or
+/// the elaborated definition's structural hash for a surface definition that
+/// elaborates. `None` when a surface definition cannot be elaborated — the
+/// answer is absent, not a fabricated hash.
+pub fn mcp_t_content_hex(
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+    entry: IndexEntry,
+) -> Option<str> {
+    match entry {
+        IndexEntry.Stored(s) => .Some(ref_hex(DefinitionRef {
+            hash: hash_of_definition(s.def)
+        }))
+        IndexEntry.Source(d) => match elaborated_def_for(d.name, defs, cache) {
+            .Err(_) => .None
+            .Ok(definition) => .Some(ref_hex(DefinitionRef {
+                hash: hash_of_definition(definition)
+            }))
+        }
+    }
+}
+
+pub fn mcp_t_def_json(defs: Vec<NamedSurfaceDef>, cache: TypeCache, entry: IndexEntry) -> str {
+    let o = mcp_t_origin_label(entry)
+    mcp_t_identity_json(
+        entry_name(entry)
+        kind_of_entry(entry)
+        mcp_t_content_hex(defs, cache, entry)
+        ref_hex_of_entry(entry)
+        o.origin
+        o.branch
+        .None
+    )
+}
+
+pub fn mcp_t_defs_json(
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+    entries: Vec<IndexEntry>,
+) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        parts.push(mcp_t_def_json(defs, cache, entries[i]))
+        i += 1
+    }
+    mcp_t_json_array(parts)
+}
+
+// ---------------------------------------------------------------------------
+// Tokenization + search (mcp_search.gleam)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct McpSearchHit {
+    pub name: str
+    pub kind: str
+    pub ref_hex: str
+    pub content_ref_hex: Option<str>
+    pub origin: str
+    pub branch: Option<str>
+    pub score: f64
+}
+
+pub fn mcp_t_hits_json(hits: Vec<McpSearchHit>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < hits.len() {
+        parts.push(mcp_t_identity_json(
+            hits[i].name
+            hits[i].kind
+            hits[i].content_ref_hex
+            hits[i].ref_hex
+            hits[i].origin
+            hits[i].branch
+            .Some(std.text.show(hits[i].score))
+        ))
+        i += 1
+    }
+    mcp_t_json_array(parts)
+}
+
+/// Bytes back to text. Tokens are built from ASCII alnum bytes only, so the
+/// Malformed arm is unreachable; it returns "" rather than panicking.
+priv fn mcp_t_bytes_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_slice(b.view_of()) catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Lowercase ASCII-alnum tokens. Non-ASCII bytes are separators: a token is a
+/// run of [a-z0-9] after ASCII lowercasing.
+pub fn mcp_t_tokenize(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let lower: u8 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) {
+            buf.push_byte(lower)
+        } else {
+            if buf.len() > 0 {
+                out.push(mcp_t_bytes_str(buf))
+                buf.clear()
+            }
+        }
+        i += 1
+    }
+    if buf.len() > 0 {
+        out.push(mcp_t_bytes_str(buf))
+    }
+    out
+}
+
+priv fn mcp_t_append(mut out: Vec<str>, items: Vec<str>) {
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+}
+
+/// One case arm's guard and body. A guard is reachable input (the parser builds
+/// a three-element match form), and the dep walker in codebase_index already
+/// walks it; skipping it here made a definition indexed but unsearchable.
+priv fn mcp_t_collect_case(case_: SCase, mut out: Vec<str>) {
+    match case_.guard {
+        .Some(guard) => mcp_t_collect_term(guard, mut out)
+        .None => ()
+    }
+    mcp_t_collect_term(case_.body, mut out)
+}
+
+/// Search program words, never serialized refs or source spans.
+priv fn mcp_t_collect_term(term: SurfaceTerm, mut out: Vec<str>) {
+    match term {
+        SurfaceTerm.SLoc { inner, .. } => mcp_t_collect_term(inner, mut out)
+        SurfaceTerm.SVar(name) => mcp_t_append(mut out, mcp_t_tokenize(name))
+        SurfaceTerm.SText(text) => mcp_t_append(mut out, mcp_t_tokenize(text))
+        SurfaceTerm.SApply { function, arg } => {
+            mcp_t_collect_term(function, mut out)
+            mcp_t_collect_term(arg, mut out)
+        }
+        SurfaceTerm.SLambda { param, body } => {
+            mcp_t_append(mut out, mcp_t_tokenize(param))
+            mcp_t_collect_term(body, mut out)
+        }
+        SurfaceTerm.SLet { name, value, body } => {
+            mcp_t_append(mut out, mcp_t_tokenize(name))
+            mcp_t_collect_term(value, mut out)
+            mcp_t_collect_term(body, mut out)
+        }
+        SurfaceTerm.SMatch { scrutinee, cases } => {
+            mcp_t_collect_term(scrutinee, mut out)
+            let i: u64 = 0
+            while i < cases.len() {
+                mcp_t_collect_case(cases[i], mut out)
+                i += 1
+            }
+        }
+        SurfaceTerm.SDo { ability, operation, args } => {
+            mcp_t_append(mut out, mcp_t_tokenize(ability))
+            mcp_t_append(mut out, mcp_t_tokenize(operation))
+            let i: u64 = 0
+            while i < args.len() {
+                mcp_t_collect_term(args[i], mut out)
+                i += 1
+            }
+        }
+        SurfaceTerm.SConstruct { name, args } => {
+            mcp_t_append(mut out, mcp_t_tokenize(name))
+            let i: u64 = 0
+            while i < args.len() {
+                mcp_t_collect_term(args[i], mut out)
+                i += 1
+            }
+        }
+        SurfaceTerm.SHandle { computation, handler, ability } => {
+            mcp_t_collect_term(computation, mut out)
+            mcp_t_collect_term(handler, mut out)
+            mcp_t_append(mut out, mcp_t_tokenize(ability))
+        }
+        SurfaceTerm.SLabeledFn { params, body } => {
+            let i: u64 = 0
+            while i < params.len() {
+                mcp_t_append(mut out, mcp_t_tokenize(params[i].name))
+                mcp_t_collect_term(params[i].term, mut out)
+                i += 1
+            }
+            mcp_t_collect_term(body, mut out)
+        }
+        SurfaceTerm.SUse { binder, call, body } => {
+            mcp_t_append(mut out, mcp_t_tokenize(binder))
+            mcp_t_collect_term(call, mut out)
+            mcp_t_collect_term(body, mut out)
+        }
+        SurfaceTerm.SList(items) => {
+            let i: u64 = 0
+            while i < items.len() {
+                mcp_t_collect_term(items[i], mut out)
+                i += 1
+            }
+        }
+        SurfaceTerm.SRef(_) => ()
+        SurfaceTerm.SInt(_) => ()
+        SurfaceTerm.SFloat(_) => ()
+        SurfaceTerm.SHole => ()
+        SurfaceTerm.SGuardGuard(guard) => mcp_t_collect_term(guard, mut out)
+    }
+}
+
+/// Body tokens of a surface definition. Only term definitions have a body to
+/// walk; types, abilities and aliases expose none.
+pub fn mcp_t_def_tokens(def: SurfaceDef) -> Vec<str> {
+    let out = Vec.new<str>()
+    match def {
+        SurfaceDef.SurfaceTermDef(term) => mcp_t_collect_term(term, mut out)
+        _ => ()
+    }
+    out
+}
+
+/// One document: its name (weighted by appearing twice, as the Gleam rank text
+/// does) plus the body tokens it exposes.
+@derive(Eq)
+pub struct McpDoc {
+    pub entry: IndexEntry
+    pub name: str
+    pub tokens: Vec<str>
+}
+
+priv fn mcp_t_doc(entry: IndexEntry) -> McpDoc {
+    let name = entry_name(entry)
+    let tokens = Vec.new<str>()
+    // The name is indexed twice: once as the handle a query types, once as the
+    // term it contributes to body relevance — the same weighting the Gleam
+    // rank text `name <> " " <> name <> ...` produced.
+    let name_tokens = mcp_t_tokenize(name)
+    let ni: u64 = 0
+    while ni < 2 {
+        mcp_t_append(mut tokens, name_tokens)
+        ni += 1
+    }
+    match entry {
+        IndexEntry.Source(d) => mcp_t_append(mut tokens, mcp_t_def_tokens(d.def))
+        IndexEntry.Stored(_) => ()
+    }
+    McpDoc { entry: entry.clone(), name: name, tokens: tokens }
+}
+
+priv fn mcp_t_tf(term: str, tokens: Vec<str>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i] == term {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn mcp_t_df(term: str, docs: Vec<McpDoc>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < docs.len() {
+        if mcp_t_tf(term, docs[i].tokens) > 0 {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Byte-wise str ordering, used to break score ties deterministically.
+priv fn mcp_t_str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return a.byte(i) < b.byte(i)
+        }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+/// Search one visible definition catalog, with identity and origin intact.
+/// Returns hits ordered by descending score, ties by ascending name, zero-score
+/// entries dropped. Empty query or empty corpus yields nothing.
+pub fn mcp_t_search(
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+    entries: Vec<IndexEntry>,
+    query: str,
+) -> Vec<McpSearchHit> {
+    let hits = Vec.new<McpSearchHit>()
+    let qterms = mcp_t_tokenize(query)
+    if qterms.len() == 0 || entries.len() == 0 {
+        return hits
+    }
+    let docs = Vec.new<McpDoc>()
+    let i: u64 = 0
+    while i < entries.len() {
+        docs.push(mcp_t_doc(entries[i]))
+        i += 1
+    }
+    let total: u64 = 0
+    let j: u64 = 0
+    while j < docs.len() {
+        total += docs[j].tokens.len()
+        j += 1
+    }
+    let n = docs.len()
+    let avgdl = if total > 0 { total.to_f64() / n.to_f64() } else { 1.0 }
+
+    let scores = Vec.new<f64>()
+    let k: u64 = 0
+    while k < docs.len() {
+        let dl = docs[k].tokens.len().to_f64()
+        let score: f64 = 0.0
+        let ti: u64 = 0
+        while ti < qterms.len() {
+            let tf = mcp_t_tf(qterms[ti], docs[k].tokens)
+            if tf > 0 {
+                let df = mcp_t_df(qterms[ti], docs)
+                // Log-free idf: a term present everywhere still scores, but a
+                // rare term scores higher. Order and scale are all a constant
+                // ranking needs.
+                let idf = (n + 1).to_f64() / (df + 1).to_f64()
+                let tf_f = tf.to_f64()
+                let denom = tf_f + 1.2 * (0.25 + 0.75 * dl / avgdl)
+                score += idf * tf_f * 2.2 / denom
+            }
+            ti += 1
+        }
+        scores.push(score)
+        k += 1
+    }
+
+    let used = Vec.filled<bool>(docs.len(), false)
+    let step: u64 = 0
+    while step < docs.len() {
+        let best: u64 = 0
+        let found = false
+        let c: u64 = 0
+        while c < docs.len() {
+            if !used[c] && scores[c] > 0.0 {
+                if !found {
+                    best = c
+                    found = true
+                } else {
+                    if scores[c] > scores[best] {
+                        best = c
+                    } else {
+                        if scores[c] == scores[best]
+                            && mcp_t_str_less(docs[c].name, docs[best].name) {
+                            best = c
+                        }
+                    }
+                }
+            }
+            c += 1
+        }
+        if found {
+            used[best] = true
+            let entry = docs[best].entry
+            let o = mcp_t_origin_label(entry)
+            hits.push(McpSearchHit {
+                name: docs[best].name.clone()
+                kind: kind_of_entry(entry)
+                ref_hex: ref_hex_of_entry(entry)
+                content_ref_hex: mcp_t_content_hex(defs, cache, entry)
+                origin: o.origin
+                branch: o.branch
+                score: scores[best]
+            })
+        }
+        step += 1
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Write admission + the supervised owner effect (mcp_write.gleam)
+// ---------------------------------------------------------------------------
+
+/// A tool the MCP server can advertise. bloodunison has no MCP tool struct, so
+/// name and description travel as data; the handler stays a caller binding.
+@derive(Eq)
+pub struct McpToolSpec {
+    pub name: str
+    pub description: str
+}
+
+@derive(Eq)
+pub enum McpStringArgError {
+    McpMissing(str)
+    McpEmpty(str)
+}
+
+/// The one owner of "read a required String argument" error wording. The
+/// not-a-string arm is gone: arguments arrive as `Map<str, str>`, so the type
+/// already excludes it rather than reporting it.
+pub fn mcp_t_describe_string_arg(error: McpStringArgError) -> str {
+    match error {
+        McpStringArgError.McpMissing(k) => "missing argument: $k"
+        McpStringArgError.McpEmpty(k) => "empty argument: $k"
+    }
+}
+
+/// A required argument, returned untrimmed.
+pub fn mcp_t_string_arg(args: Map<str, str>, key: str) -> Result<str, McpStringArgError> {
+    match args.get_cloned(key) {
+        .Some(value) => .Ok(value)
+        .None => .Err(McpStringArgError.McpMissing(key.clone()))
+    }
+}
+
+/// A required argument that must also carry text once trimmed. The value is
+/// returned untrimmed: the caller decides whether to normalize it.
+pub fn mcp_t_non_empty_string_arg(
+    args: Map<str, str>,
+    key: str,
+) -> Result<str, McpStringArgError> {
+    match args.get_cloned(key) {
+        .None => .Err(McpStringArgError.McpMissing(key.clone()))
+        .Some(value) => {
+            if value.trim().is_empty() {
+                .Err(McpStringArgError.McpEmpty(key.clone()))
+            } else {
+                .Ok(value)
+            }
+        }
+    }
+}
+
+/// The advertised write tool, verbatim from the Gleam original.
+pub fn mcp_t_write_tool() -> McpToolSpec {
+    McpToolSpec {
+        name: "agent_publish"
+        description: "Test, attest, and publish source on the server-selected branch; returns runnable content refs"
+    }
+}
+
+/// Admission gate: an untrusted profile cannot write. The profile arrives by
+/// name and is compared against the sandbox policy's own label, so the two
+/// vocabularies cannot drift.
+pub fn mcp_t_check_writable(profile: str) -> Result<str, str> {
+    if denies_untrusted_execution(profile) {
+        .Err("agent_publish_refused: untrusted profile cannot write")
+    } else {
+        .Ok("writable")
+    }
+}
+
+/// Publish is gated before the effect runs, and the effect is injected: this
+/// package has no Erlang `gleamunison_web_session.publish` to reach for, and a
+/// boundary that owned the effect itself would be the thing it is guarding.
+pub fn mcp_t_publish(
+    profile: str,
+    source: str,
+    owner_publish: (str) -> Result<str, str>,
+) -> Result<str, str> {
+    match mcp_t_check_writable(profile) {
+        .Err(refusal) => .Err(refusal)
+        .Ok(_) => owner_publish(source)
+    }
+}
+
+/// The whole `agent_publish` handler: read the argument, then publish. No
+/// storage key, branch, or store path crosses this boundary.
+pub fn mcp_t_publish_arguments(
+    profile: str,
+    args: Map<str, str>,
+    owner_publish: (str) -> Result<str, str>,
+) -> Result<str, str> {
+    match mcp_t_non_empty_string_arg(args, "source") {
+        .Err(error) => .Err(mcp_t_describe_string_arg(error))
+        .Ok(source) => mcp_t_publish(profile, source, owner_publish)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+pub fn mcp_t_test_def(name: str, term: SurfaceTerm) -> NamedSurfaceDef {
+    NamedSurfaceDef { name: name.clone(), def: SurfaceDef.SurfaceTermDef(term.clone()) }
+}
+
+pub fn mcp_t_test_source(d: NamedSurfaceDef) -> IndexEntry {
+    IndexEntry.Source(d.clone())
+}
+
+test "json_quote and quote_option never emit a bare empty string" {
+    assert mcp_t_quote_option(.None) == "null"
+    assert mcp_t_quote_option(.Some("x")) == "\"x\""
+    assert mcp_t_json_quote("plain") == "\"plain\""
+    assert mcp_t_json_array(Vec.new<str>()) == "[]"
+    let parts = Vec.new<str>()
+    parts.push("1")
+    parts.push("2")
+    assert mcp_t_json_array(parts) == "[1,2]"
+}
+
+test "identity_json pins key order, null handling and the optional score" {
+    let plain = mcp_t_identity_json("add", "term", .Some("cafe"), "beef", "index", .None, .None)
+    assert plain ==
+        "{\"name\":\"add\",\"kind\":\"term\",\"ref\":\"cafe\",\"name_ref\":\"beef\",\"origin\":\"index\",\"branch\":null}"
+    let scored = mcp_t_identity_json("add", "term", .None, "beef", "index", .Some("main"), .Some("1.5"))
+    assert scored ==
+        "{\"name\":\"add\",\"kind\":\"term\",\"ref\":null,\"name_ref\":\"beef\",\"origin\":\"index\",\"branch\":\"main\",\"score\":1.5}"
+    // Escaping is the stdlib encoder's job on both sides: a quote in the name
+    // must survive as a single JSON token.
+    let quoted = mcp_t_identity_json("a\"b", "term", .None, "beef", "index", .None, .None)
+    assert quoted.starts_with("{\"name\":\"a\\\"b\",")
+}
+
+test "tokenize lowercases and splits on anything that is not ASCII alnum" {
+    let toks = mcp_t_tokenize("Retry-After, 3x!")
+    assert toks.len() == 3
+    assert toks[0] == "retry"
+    assert toks[1] == "after"
+    assert toks[2] == "3x"
+    assert mcp_t_tokenize("").is_empty()
+    assert mcp_t_tokenize("  ...  ").is_empty()
+    // Non-ASCII bytes are separators, never token bytes.
+    assert mcp_t_tokenize("naïve").len() == 2
+}
+
+test "content_hex comes from the store hash, and is absent when a def will not elaborate" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    let answer = mcp_t_test_def("answer", SurfaceTerm.SInt(41))
+    defs.push(answer.clone())
+    let cache = default_type_cache()
+    let entry = mcp_t_test_source(answer)
+    let hex = mcp_t_content_hex(defs.clone(), cache.clone(), entry)
+    match elaborated_def_for("answer", defs.clone(), cache.clone()) {
+        .Ok(d) => assert hex == .Some(ref_hex(DefinitionRef { hash: hash_of_definition(d) }))
+        .Err(_) => assert false
+    }
+
+    let dangling = mcp_t_test_def("dangling", SurfaceTerm.SVar("nope"))
+    let dangling_entry = mcp_t_test_source(dangling)
+    // `nope` is unbound, so elaboration fails: the answer is absent, not a guess.
+    assert mcp_t_content_hex(defs, cache, dangling_entry) == .None
+}
+
+test "a stored entry exposes its own store hash as content identity" {
+    let stored = IndexEntry.Stored(StoredEntry {
+        name: "kept"
+        def_ref: name_ref("handle")
+        def: Definition.TermDef {
+            term: Term.Int(7)
+            typ: Type.Builtin(BuiltinType.IntType)
+        }
+    })
+    let hex = mcp_t_content_hex(Vec.new<NamedSurfaceDef>(), default_type_cache(), stored)
+    match hex {
+        .Some(h) => {
+            assert h.len() == 64
+            assert h ==
+                ref_hex(DefinitionRef {
+                    hash: hash_of_definition(Definition.TermDef {
+                        term: Term.Int(7)
+                        typ: Type.Builtin(BuiltinType.IntType)
+                    })
+                })
+        }
+        .None => assert false
+    }
+}
+
+test "defs_json carries one identity per entry with origin intact" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    let only = mcp_t_test_def("only", SurfaceTerm.SInt(1))
+    defs.push(only.clone())
+    let entries = Vec.new<IndexEntry>()
+    entries.push(mcp_t_test_source(only))
+    let json = mcp_t_defs_json(defs, default_type_cache(), entries)
+    assert json.starts_with("[{\"name\":\"only\",\"kind\":\"term\",\"ref\":")
+    assert json.contains("\"name_ref\":\"")
+    assert json.contains("\"origin\":\"index\"")
+    assert json.contains("\"branch\":null}")
+    assert !json.contains("\"score\"")
+}
+
+test "search ranks by term match and drops zero-score entries" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    let alpha = mcp_t_test_def("alpha", SurfaceTerm.SVar("retry"))
+    let beta = mcp_t_test_def("beta", SurfaceTerm.SVar("unrelated"))
+    defs.push(alpha.clone())
+    defs.push(beta.clone())
+    let entries = Vec.new<IndexEntry>()
+    entries.push(mcp_t_test_source(alpha))
+    entries.push(mcp_t_test_source(beta))
+    let cache = default_type_cache()
+
+    let hits = mcp_t_search(defs.clone(), cache.clone(), entries.clone(), "retry")
+    assert hits.len() == 1
+    assert hits[0].name == "alpha"
+    assert hits[0].kind == "term"
+    assert hits[0].origin == "index"
+    assert hits[0].branch == .None
+    assert hits[0].ref_hex == ref_hex(name_ref("alpha"))
+    assert hits[0].score > 0.0
+
+    // A name hit is a hit; a term absent from every document is nothing.
+    let by_name = mcp_t_search(defs.clone(), cache.clone(), entries.clone(), "beta")
+    assert by_name.len() == 1
+    assert by_name[0].name == "beta"
+    assert mcp_t_search(defs.clone(), cache.clone(), entries, "zzz").is_empty()
+    // Empty query and empty corpus both yield nothing.
+    assert mcp_t_search(defs.clone(), cache.clone(), Vec.new<IndexEntry>(), "retry").is_empty()
+}
+
+test "equal scores break by ascending name, never by input order" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    let b = mcp_t_test_def("b", SurfaceTerm.SVar("shared"))
+    let a = mcp_t_test_def("a", SurfaceTerm.SVar("shared"))
+    defs.push(b.clone())
+    defs.push(a.clone())
+    let entries = Vec.new<IndexEntry>()
+    // `b` first in input order: the tie must still surface `a` first.
+    entries.push(mcp_t_test_source(b))
+    entries.push(mcp_t_test_source(a))
+    let hits = mcp_t_search(defs, default_type_cache(), entries, "shared")
+    assert hits.len() == 2
+    assert hits[0].name == "a"
+    assert hits[1].name == "b"
+    assert hits[0].score == hits[1].score
+}
+
+test "a match guard is reachable input, so the definition stays searchable" {
+    let cases = Vec.new<SCase>()
+    cases.push(SCase {
+        pattern: SPattern.SPInt(1)
+        guard: .Some(SurfaceTerm.SVar("unseen_guard"))
+        body: SurfaceTerm.SInt(0)
+    })
+    let guarded = mcp_t_test_def("guarded", SurfaceTerm.SMatch {
+        scrutinee: SurfaceTerm.SVar("x")
+        cases: cases
+    })
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(guarded.clone())
+    let entries = Vec.new<IndexEntry>()
+    entries.push(mcp_t_test_source(guarded))
+    let hits = mcp_t_search(defs, default_type_cache(), entries, "unseen_guard")
+    assert hits.len() == 1
+    assert hits[0].name == "guarded"
+}
+
+test "stored entries are searchable by name and expose no invented body" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    let entries = Vec.new<IndexEntry>()
+    entries.push(IndexEntry.Stored(StoredEntry {
+        name: "kept"
+        def_ref: name_ref("handle")
+        def: Definition.TermDef {
+            term: Term.Int(7)
+            typ: Type.Builtin(BuiltinType.IntType)
+        }
+    }))
+    let cache = default_type_cache()
+    let hits = mcp_t_search(defs.clone(), cache.clone(), entries.clone(), "kept")
+    assert hits.len() == 1
+    assert hits[0].name == "kept"
+    assert hits[0].kind == "term"
+    // def/hash is the name ref, not the handle it was filed under.
+    assert hits[0].ref_hex == ref_hex(name_ref("kept"))
+    match hits[0].content_ref_hex {
+        .Some(h) => assert h.len() == 64
+        .None => assert false
+    }
+    // Nothing but the name exists to match: a stored definition has no source.
+    assert mcp_t_search(defs.clone(), cache.clone(), entries, "handle").is_empty()
+}
+
+test "hits_json renders one identity per hit with a trailing score" {
+    let hits = Vec.new<McpSearchHit>()
+    hits.push(McpSearchHit {
+        name: "alpha"
+        kind: "term"
+        ref_hex: "aa"
+        content_ref_hex: .None
+        origin: "index"
+        branch: .None
+        score: 1.5
+    })
+    let json = mcp_t_hits_json(hits)
+    assert json.starts_with("[{\"name\":\"alpha\",\"kind\":\"term\",\"ref\":null,\"name_ref\":\"aa\",")
+    assert json.contains("\"score\":1.5}")
+}
+
+test "string argument helpers name which thing went wrong" {
+    let args = Map.new<str, str>()
+    args.insert("source", "  ")
+    match mcp_t_non_empty_string_arg(args, "source") {
+        .Ok(_) => assert false
+        .Err(e) => assert mcp_t_describe_string_arg(e) == "empty argument: source"
+    }
+    match mcp_t_string_arg(args, "source") {
+        // The string_arg owner returns the value untrimmed.
+        .Ok(v) => assert v == "  "
+        .Err(_) => assert false
+    }
+    match mcp_t_non_empty_string_arg(args, "other") {
+        .Ok(_) => assert false
+        .Err(e) => assert mcp_t_describe_string_arg(e) == "missing argument: other"
+    }
+}
+
+pub fn mcp_t_test_effect(src: str) -> Result<str, str> {
+    .Ok("ran:$src")
+}
+
+test "publish is refused on an untrusted profile before the effect can run" {
+    let args = Map.new<str, str>()
+    args.insert("source", "(def x 1)")
+
+    // The effect answers "ran:..." whenever it runs, so a refusal here proves
+    // the gate stopped the call before it reached the effect.
+    match mcp_t_publish_arguments("untrusted-execution", args.clone(), mcp_t_test_effect) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "agent_publish_refused: untrusted profile cannot write"
+    }
+
+    match mcp_t_publish_arguments("local", args.clone(), mcp_t_test_effect) {
+        .Ok(out) => assert out == "ran:(def x 1)"
+        .Err(_) => assert false
+    }
+
+    let empty = Map.new<str, str>()
+    empty.insert("source", "   ")
+    match mcp_t_publish_arguments("local", empty, mcp_t_test_effect) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "empty argument: source"
+    }
+    assert mcp_t_write_tool().name == "agent_publish"
+    assert mcp_t_check_writable("authenticated-remote") == .Ok("writable")
+    assert mcp_t_publish("untrusted-execution", "src", mcp_t_test_effect) ==
+        .Err("agent_publish_refused: untrusted profile cannot write")
+}

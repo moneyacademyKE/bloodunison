@@ -1,0 +1,758 @@
+// Opinionated formatter for the bloodunison surface language. Ports
+// /Users/moe/gleamunison/src/gleamunison/formatter.gleam.
+//
+// One rule, no configuration:
+//   * a form is flat when it fits in 72 columns at its indent;
+//   * otherwise it breaks after its head, children one per line at +2;
+//   * when the head is an atom, the first child joins the opening line if it
+//     fits flat (the `(define name ...)` convention).
+//
+// Formatting is a pure function of the parse tree, so it is idempotent by
+// construction. Comments are data, not casualties: a comment before a form
+// stays before it, a comment on a form's line trails that line, and a comment
+// written inside a form stays inside it, on the line above the child that
+// followed it. A comment inside a form forces that form to break, because flat
+// text has nowhere to put one and dropping it is not an option.
+//
+// Deliberate divergences from the Gleam original:
+//   * A position is a Span (ast.blood), so the open -> close index is a Vec
+//     compared field by field rather than a Dict keyed on a tuple.
+//   * Closers are recorded while the tree is built instead of in a second
+//     token scan: the recursive descent is standing on the opening paren when
+//     it meets its partner, so the index falls out for free and needs no
+//     bookkeeping stack of its own.
+//   * Columns count Unicode scalar values. Gleam counts grapheme clusters; the
+//     one cluster whose grouping changes meaning here is CRLF, and the lexer
+//     already matches that pair explicitly, so a Windows file formats exactly
+//     like its LF twin.
+namespace bloodunison
+
+/// The column a flat form may not cross.
+priv fn max_width() -> u64 {
+    72
+}
+
+/// A source position: line, then column.
+@derive(Copy, Eq)
+priv struct Pos {
+    pub line: u64
+    pub col: u64
+}
+
+/// Where one list form ends, paired with where it opens.
+@derive(Copy, Eq)
+priv struct SpanPair {
+    pub open: Pos
+    pub close: Pos
+}
+
+/// Where every list form ends, keyed by where it opens. A list's span is not
+/// derivable from its children — the last child ends before the closer — and
+/// that difference decides whether a comment sits inside a form or after it.
+@derive(Eq)
+priv struct Closers {
+    pub entries: Vec<SpanPair>
+}
+
+/// A source comment with its original position, kept in source order.
+@derive(Eq)
+priv struct Cmt {
+    pub text: str
+    pub line: u64
+    pub col: u64
+}
+
+/// The shape of a comment placement test: which side of a position claims it.
+@derive(Copy, Eq)
+priv enum Split {
+    Before { pos: Pos }
+    Trails { pos: Pos }
+}
+
+/// Both halves of a comment partition, each in source order.
+priv struct CmtSplit {
+    pub kept: Vec<Cmt>
+    pub rest: Vec<Cmt>
+}
+
+/// A child's comments, attributed by position: `before` its first line,
+/// `inside` its span, or `trailing` the line it ends on. `later` is everything
+/// that belongs after this child.
+priv struct Placed {
+    pub before: Vec<Cmt>
+    pub inside: Vec<Cmt>
+    pub trailing: Option<Cmt>
+    pub later: Vec<Cmt>
+}
+
+/// A parsed file: the top-level forms and the closer index they were read with.
+priv struct Forms {
+    pub exprs: Vec<SExpr>
+    pub closers: Closers
+}
+
+priv struct SexprOut {
+    pub expr: SExpr
+    pub next: u64
+}
+
+/// The rendered lines of a broken form's children, plus the comments left over
+/// after the last child — which are still inside the form.
+priv struct ChildLines {
+    pub lines: Vec<str>
+    pub remaining: Vec<Cmt>
+}
+
+/// Format a whole source file: every top-level form on its own line(s), forms
+/// separated by single newlines, comments preserved in place, trailing newline
+/// at the end.
+pub fn format_source(input: str) -> str fails { ParseError } {
+    let tokens = tokenize(input)
+    let comments = collect_comments(tokens)
+    let code = drop_comments(tokens)
+    let forms = parse_forms(code)?
+    if forms.exprs.is_empty() && comments.is_empty() {
+        return ""
+    }
+    let lines = merge(move comments, forms.exprs, forms.closers)
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The comments out of a token stream, in source order, positions attached.
+/// Nothing is dropped on the way to the parser: the parser's copy is made
+/// separately with `drop_comments`.
+priv fn collect_comments(tokens: Vec<TokenInfo>) -> Vec<Cmt> {
+    let out = Vec.new<Cmt>()
+    for t in tokens {
+        if t.token is .Comment(text) {
+            out.push(Cmt {
+                text: "$text",
+                line: t.span.line,
+                col: t.span.col,
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_forms(tokens: Vec<TokenInfo>) -> Forms fails { ParseError } {
+    let closers = Closers { entries: Vec.new<SpanPair>() }
+    let exprs = Vec.new<SExpr>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        let out = parse_one(tokens, i, mut closers)?
+        exprs.push(out.expr)
+        i = out.next
+    }
+    Forms { exprs: exprs, closers: closers }
+}
+
+priv fn parse_one(
+    tokens: Vec<TokenInfo>,
+    at: u64,
+    mut closers: Closers,
+) -> SexprOut fails { ParseError } {
+    let n = tokens.len()
+    if at >= n {
+        fail ParseError {
+            message: "Missing form",
+            span: Span { line: 0, col: 0 },
+        }
+    }
+    let tok = tokens[at]
+    let open = Pos { line: tok.span.line, col: tok.span.col }
+    match tok.token {
+        .LParen => {
+            let items = Vec.new<SExpr>()
+            let j = at + 1
+            let closed = false
+            let after = j
+            while !closed {
+                if j >= n {
+                    fail ParseError { message: "Unclosed (", span: tok.span }
+                }
+                if tokens[j].token is .RParen {
+                    let here = tokens[j].span
+                    closers.entries.push(SpanPair {
+                        open: open,
+                        close: Pos { line: here.line, col: here.col },
+                    })
+                    after = j + 1
+                    closed = true
+                } else {
+                    let out = parse_one(tokens, j, mut closers)?
+                    items.push(out.expr)
+                    j = out.next
+                }
+            }
+            SexprOut {
+                expr: SExpr.SListExpr { items: items, span: tok.span },
+                next: after,
+            }
+        },
+        .RParen => {
+            fail ParseError { message: "Unexpected )", span: tok.span }
+        },
+        .Quote => {
+            // A quote has no closer of its own, so the synthetic (quote x) it
+            // builds is deliberately absent from the closer index.
+            let inner = parse_one(tokens, at + 1, mut closers)?
+            let items = Vec.new<SExpr>()
+            items.push(SExpr.SAtom {
+                token: Token.Symbol("quote"),
+                span: tok.span,
+            })
+            items.push(inner.expr)
+            SexprOut {
+                expr: SExpr.SListExpr { items: items, span: tok.span },
+                next: inner.next,
+            }
+        },
+        .Symbol(s) => SexprOut {
+            expr: SExpr.SAtom {
+                token: Token.Symbol("$s"),
+                span: tok.span,
+            },
+            next: at + 1,
+        },
+        .IntVal(v) => SexprOut {
+            expr: SExpr.SAtom { token: Token.IntVal(v), span: tok.span },
+            next: at + 1,
+        },
+        .FloatVal(t) => SexprOut {
+            expr: SExpr.SAtom {
+                token: Token.FloatVal("$t"),
+                span: tok.span,
+            },
+            next: at + 1,
+        },
+        // A surviving comment is whitespace to the tree and content to the
+        // merge pass, which already took its copy before the drop.
+        .Comment(_) => parse_one(tokens, at + 1, mut closers)?,
+        .AdmissionRefused(reason) => {
+            fail ParseError { message: "$reason", span: tok.span }
+        },
+        .UnterminatedString(text) => {
+            fail ParseError {
+                message: "Unterminated string: $text",
+                span: tok.span,
+            }
+        },
+    }
+}
+
+priv fn span_of(e: SExpr) -> Span {
+    match e {
+        SExpr.SAtom { span, .. } => span,
+        SExpr.SListExpr { span, .. } => span,
+    }
+}
+
+priv fn start_of(e: SExpr) -> Pos {
+    let s = span_of(e)
+    Pos { line: s.line, col: s.col }
+}
+
+/// Where a form ends: a list ends at its closing paren. The synthetic
+/// `(quote x)` a `'x` becomes has no paren of its own, so it ends where the
+/// quoted form does.
+priv fn end_of(e: SExpr, closers: Closers) -> Pos {
+    match e {
+        SExpr.SAtom { span, .. } => Pos { line: span.line, col: span.col },
+        SExpr.SListExpr { items, span } => {
+            let open = Pos { line: span.line, col: span.col }
+            match closer_of(closers, open) {
+                .Some(close) => close,
+                .None => {
+                    if items.len() > 0 {
+                        end_of(items[items.len() - 1], closers)
+                    } else {
+                        open
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn closer_of(closers: Closers, open: Pos) -> Option<Pos> {
+    let i: u64 = 0
+    while i < closers.entries.len() {
+        let entry = closers.entries[i]
+        if entry.open.line == open.line && entry.open.col == open.col {
+            return .Some(entry.close)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Strictly before a position, in reading order.
+priv fn before_pos(c: Cmt, pos: Pos) -> bool {
+    c.line < pos.line || (c.line == pos.line && c.col < pos.col)
+}
+
+/// A comment trails a form when it sits after the form ends, on the line where
+/// it ends. Anything earlier is inside the form.
+priv fn trails(c: Cmt, end: Pos) -> bool {
+    c.line == end.line && !before_pos(c, end)
+}
+
+/// Divide comments into those a position claim and those it does not, keeping
+/// source order on both sides. A trailing comment sits *after* the interior
+/// ones on the same line as the closer, so this is a partition and not a
+/// prefix take — one pass, and every comment lands on exactly one side.
+priv fn partition_cmts(items: Vec<Cmt>, how: Split) -> CmtSplit {
+    let kept = Vec.new<Cmt>()
+    let rest = Vec.new<Cmt>()
+    for c in items {
+        let hit = match how {
+            Split.Before { pos } => before_pos(c, pos),
+            Split.Trails { pos } => trails(c, pos),
+        }
+        if hit {
+            kept.push(c.clone())
+        } else {
+            rest.push(c.clone())
+        }
+    }
+    CmtSplit { kept: kept, rest: rest }
+}
+
+/// Interleave comments and rendered forms into output lines.
+priv fn merge(
+    move comments: Vec<Cmt>,
+    exprs: Vec<SExpr>,
+    closers: Closers,
+) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let pending = comments
+    let i: u64 = 0
+    while i < exprs.len() {
+        let e = exprs[i]
+        let above = partition_cmts(pending, Split.Before { pos: start_of(e) })
+        let end = end_of(e, closers)
+        // A comment trails the form only when it sits after the form's closer,
+        // on the closer's line. A comment on the *opening* line of a form that
+        // spans several lines is inside it: that is where it was written, and
+        // moving it out was the bug.
+        let after_closer = partition_cmts(above.rest, Split.Trails { pos: end })
+        let within = partition_cmts(after_closer.rest, Split.Before { pos: end })
+        pending = within.rest
+        let body = append_trailing(
+            render(e, 0, within.kept, closers),
+            leading(after_closer.kept),
+        )
+        for c in above.kept {
+            lines.push("${c.text}")
+        }
+        lines.push(body)
+        i += 1
+    }
+    for c in pending {
+        lines.push("${c.text}")
+    }
+    lines
+}
+
+priv fn leading(items: Vec<Cmt>) -> Option<Cmt> {
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(items[0].clone())
+    }
+}
+
+priv fn render(
+    e: SExpr,
+    indent: u64,
+    comments: Vec<Cmt>,
+    closers: Closers,
+) -> str {
+    match e {
+        SExpr.SAtom { token, .. } => token_text(token),
+        SExpr.SListExpr { items, .. } => {
+            let flat = flat_text(e)
+            // A comment has nowhere to live in flat text, so any comment
+            // inside this form breaks it.
+            if comments.is_empty() && indent + width(flat) <= max_width() {
+                flat
+            } else {
+                break_list(items, indent, comments, closers)
+            }
+        },
+    }
+}
+
+priv fn break_list(
+    items: Vec<SExpr>,
+    indent: u64,
+    comments: Vec<Cmt>,
+    closers: Closers,
+) -> str {
+    if items.is_empty() {
+        return "()"
+    }
+    let first = items[0]
+    let head = place(comments, first, closers)
+    // A comment can only precede the head when the source put a line break
+    // straight after the opening paren. It stays where it was written: under
+    // the paren, with the head below it.
+    let head_inline = head.before.is_empty()
+    let opening = if head_inline {
+        let beside = append_trailing(
+            render(first, indent + 1, head.inside, closers),
+            head.trailing,
+        )
+        "($beside"
+    } else {
+        let stacked = "("
+        for c in head.before {
+            stacked = "$stacked\n${pad(indent + 2)}${c.text}"
+        }
+        let below = append_trailing(
+            render(first, indent + 2, head.inside, closers),
+            head.trailing,
+        )
+        "$stacked\n${pad(indent + 2)}$below"
+    }
+    let tail = items.slice(1, items.len())
+    let pending = head.later
+    // The `(define name ...)` convention: when the head is an atom and the
+    // first child fits flat on the opening line, keep them together. A child
+    // carrying a comment needs lines of its own, so it stays out.
+    if head_inline && tail.len() > 0 && is_atom(first) {
+        let second = tail[0]
+        let next = place(pending, second, closers)
+        let flat2 = flat_text(second)
+        let fits = indent + width(opening) + 1 + width(flat2) <= max_width()
+        let clean = next.before.is_empty()
+            && next.inside.is_empty()
+            && next.trailing.is_none()
+        if fits && clean {
+            opening = "$opening $flat2"
+            pending = next.later
+            tail = tail.slice(1, tail.len())
+        }
+    }
+    let kids = place_children(tail, indent, move pending, closers)
+    let body = opening
+    for line in kids.lines {
+        body = "$body$line"
+    }
+    "$body${closing(kids.remaining, indent)}"
+}
+
+priv fn place_children(
+    children: Vec<SExpr>,
+    indent: u64,
+    move comments: Vec<Cmt>,
+    closers: Closers,
+) -> ChildLines {
+    let lines = Vec.new<str>()
+    let pending = comments
+    for child in children {
+        let placed = place(pending, child, closers)
+        let text = append_trailing(
+            render(child, indent + 2, placed.inside, closers),
+            placed.trailing,
+        )
+        for c in placed.before {
+            lines.push("\n${pad(indent + 2)}${c.text}")
+        }
+        lines.push("\n${pad(indent + 2)}$text")
+        pending = placed.later
+    }
+    ChildLines { lines: lines, remaining: pending }
+}
+
+/// Comments after the last child are still inside the form: they go above the
+/// closer, which then needs a line of its own.
+priv fn closing(leftover: Vec<Cmt>, indent: u64) -> str {
+    if leftover.is_empty() {
+        return ")"
+    }
+    let above = ""
+    for c in leftover {
+        above = "$above\n${pad(indent + 2)}${c.text}"
+    }
+    "$above\n${pad(indent)})"
+}
+
+/// Attribute the comments around one child, returning what belongs after it.
+/// Three partitions walk outward from the child's span: everything before the
+/// closer, of that the comments written after the closer (at most one, since a
+/// `;` owns the rest of its line), and of the remainder those written above the
+/// child's first line. Comments and children are both in source order, so one
+/// left-to-right pass places every comment exactly once.
+priv fn place(comments: Vec<Cmt>, child: SExpr, closers: Closers) -> Placed {
+    let start = start_of(child)
+    let end = end_of(child, closers)
+    let within = partition_cmts(comments, Split.Before { pos: end })
+    let on_end = partition_cmts(within.kept, Split.Trails { pos: end })
+    // Only the line number decides it: a comment above the child's first line
+    // goes before it, one within its span stays inside.
+    let first_line = Pos { line: start.line, col: 0 }
+    let around = partition_cmts(on_end.rest, Split.Before { pos: first_line })
+    Placed {
+        before: around.kept,
+        inside: around.rest,
+        trailing: leading(on_end.kept),
+        later: within.rest,
+    }
+}
+
+priv fn append_trailing(body: str, trailing: Option<Cmt>) -> str {
+    match trailing {
+        .Some(c) => append_to_last_line(body, "${c.text}"),
+        .None => "$body",
+    }
+}
+
+/// A trailing comment is written after the form's closer, on the line that
+/// holds it. Appending it to the first line of a *broken* form puts it inside
+/// the form, where the next pass reads it as an interior comment and moves it
+/// again — so the formatter would not be a fixed point. For a flat form the
+/// first and last line are the same line, so this is the same output the
+/// single-line case always had.
+priv fn append_to_last_line(body: str, text: str) -> str {
+    let lines = body.split("\n")
+    if lines.len() < 2 {
+        return "$body $text"
+    }
+    let last = lines[lines.len() - 1]
+    let head = lines.slice(0, lines.len() - 1)
+    let joined = std.text.join(head, "\n")
+    "$joined\n$last $text"
+}
+
+priv fn flat_text(e: SExpr) -> str {
+    match e {
+        SExpr.SAtom { token, .. } => token_text(token),
+        SExpr.SListExpr { items, .. } => {
+            let parts = Vec.new<str>()
+            for item in items {
+                parts.push(flat_text(item))
+            }
+            let inner = std.text.join(parts, " ")
+            "($inner)"
+        },
+    }
+}
+
+priv fn is_atom(e: SExpr) -> bool {
+    match e {
+        SExpr.SAtom { .. } => true,
+        SExpr.SListExpr { .. } => false,
+    }
+}
+
+priv fn token_text(tok: Token) -> str {
+    match tok {
+        Token.Symbol(s) => "$s",
+        Token.IntVal(n) => {
+            let out = ""
+            std.text.push_i64(mut out, n)
+            out
+        },
+        // FloatVal carries its source text, so a number prints as written.
+        Token.FloatVal(f) => "$f",
+        // LParen, RParen and Quote never reach here: parsing has already
+        // structured them, and an unterminated string never parses.
+        Token.LParen => "",
+        Token.RParen => "",
+        Token.Quote => "",
+        Token.Comment(_) => "",
+        Token.AdmissionRefused(_) => "",
+        Token.UnterminatedString(_) => "",
+    }
+}
+
+/// Columns a string occupies: Unicode scalar values, the closest Blood reading
+/// of Gleam's grapheme count.
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// `n` spaces. Built a character at a time rather than by decoding a byte
+/// buffer: the content is spaces, so there is no decode step to fail.
+priv fn pad(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out = "$out "
+    }
+    out
+}
+
+test "a form that fits stays flat" {
+    assert formatted("(add 1 2)") == "(add 1 2)\n"
+    assert formatted("(add 1.5 2)") == "(add 1.5 2)\n"
+    assert formatted("(add 1\n 2)") == "(add 1 2)\n"
+}
+
+test "empty and comment-only sources keep their shape" {
+    assert formatted("") == ""
+    assert formatted("   \n\t ") == ""
+    assert formatted("; nothing here") == "; nothing here\n"
+}
+
+test "a quote prints as the form it parses to" {
+    assert formatted("'x") == "(quote x)\n"
+    assert formatted("(id 'x)") == "(id (quote x))\n"
+}
+
+test "a wide form breaks after its head and keeps the first child inline" {
+    let src = "(define calc (fn (a b) (add (mul a b) (sub a b) (mul b b) (add a a) (sub b b))))"
+    let want = "(define calc\n  (fn (a b) (add (mul a b) (sub a b) (mul b b) (add a a) (sub b b))))\n"
+    assert formatted(src) == want
+    assert formatted(want) == want
+}
+
+test "nested wide forms break recursively" {
+    let src = "(define calc (fn (a b) (add (mul a b) (sub a b) (mul b b) (add a a) (sub b b) (mul a a) (div b a))))"
+    let want = "(define calc\n  (fn (a b)\n    (add (mul a b)\n      (sub a b)\n      (mul b b)\n      (add a a)\n      (sub b b)\n      (mul a a)\n      (div b a))))\n"
+    let out = formatted(src)
+    assert out == want
+    assert formatted(want) == want
+}
+
+test "a comment above a form stays above it" {
+    assert formatted("; header\n(add 1 2)") == "; header\n(add 1 2)\n"
+}
+
+test "a comment after a flat form trails its closer" {
+    assert formatted("(add 1 2) ; keeps") == "(add 1 2) ; keeps\n"
+}
+
+test "a comment inside a form breaks it and sits above the next child" {
+    assert formatted("(add 1 ; mid\n  2)") == "(add 1\n  ; mid\n  2)\n"
+}
+
+test "a comment on an opening line stays inside a broken form" {
+    let src = "(add 1\n  ; note\n  2) ; after"
+    let want = "(add 1\n  ; note\n  2) ; after\n"
+    assert formatted(src) == want
+    assert formatted(want) == want
+}
+
+test "a comment under the opening paren keeps the head on its own line" {
+    let src = "(\n  ; leading\n  add 1 2)"
+    assert formatted(src) == "(\n  ; leading\n  add\n  1\n  2)\n"
+    // A comment cannot share a line with the closer that follows it: `;` runs to
+    // end of line and would swallow the paren, leaving the form open.
+    assert formatted("(add\n  ; note\n)") == "(add\n  ; note\n)\n"
+}
+
+test "formatting reaches a fixed point over a comment-heavy file" {
+    let src = "; top\n(define calc (fn (a b) (add (mul a b) (sub a b) (mul b b) (add a a) (sub b b) (mul a a) (div b a)))) ; tail"
+    let once = formatted(src)
+    assert once.starts_with("; top\n(define calc\n  (fn (a b)\n")
+    assert once.ends_with("(div b a)))) ; tail\n")
+    assert formatted(once) == once
+}
+
+test "a parse failure is reported rather than swallowed" {
+    assert formatted("(add 1") == "! Unclosed ("
+    assert formatted(")") == "! Unexpected )"
+    assert formatted("'") == "! Missing form"
+}
+
+// ---- Ported from the Gleam suite: formatter_test.gleam ----
+
+test "redundant whitespace collapses into a flat define" {
+    let src = "(define   (add2   x y)\n(add x y))\n"
+    assert formatted(src) == "(define (add2 x y) (add x y))\n"
+}
+
+test "a form wider than the budget breaks after the head" {
+    let src = "(define (long-function-name alpha beta gamma) (chain ((a alpha) (b beta) (c gamma)) (add a (add b c))))"
+    let want = "(define (long-function-name alpha beta gamma)\n  (chain ((a alpha) (b beta) (c gamma)) (add a (add b c))))\n"
+    assert formatted(src) == want
+}
+
+test "children that still overflow break recursively at four" {
+    let src = "(define prog (chain ((aaaaaaaaaaaaaaaa state-get) (bbbbbbbbbbbbbbbb state-get) (cccccccccccccccc state-get)) (state-returns aaaaaaaaaaaaaaaa)))"
+    let want = "(define prog\n  (chain\n    ((aaaaaaaaaaaaaaaa state-get)\n      (bbbbbbbbbbbbbbbb state-get)\n      (cccccccccccccccc state-get))\n    (state-returns aaaaaaaaaaaaaaaa)))\n"
+    assert formatted(src) == want
+}
+
+test "several top-level forms land one per line with no blanks" {
+    let src = "(define one 1)\n\n\n\n(define two 2)\n\n"
+    assert formatted(src) == "(define one 1)\n(define two 2)\n"
+    let messy = "(define   (add2   x y)\n(add x y))\n\n\n(define one 1)"
+    assert formatted(formatted(messy)) == formatted(messy)
+}
+
+test "quote sugar normalizes to the explicit form" {
+    assert formatted("(define xs '(1 2))") == "(define xs (quote (1 2)))\n"
+}
+
+test "a string atom keeps its text verbatim" {
+    let src = "(define greeting \"hello, (world)  foo\")"
+    assert formatted(src) == "(define greeting \"hello, (world)  foo\")\n"
+}
+
+// ---- Ported from the Gleam suite: formatter_comment_test.gleam ----
+
+test "a trailing comment survives a broken form" {
+    let src = "(define some-rather-long-function-name-here (lam some-argument-name (add some-argument-name 1000))) ; doc"
+    let out = formatted(src)
+    assert out.ends_with("; doc\n")
+    assert formatted(out) == out
+}
+
+test "an interior comment stays on the line it was written above" {
+    let src = "(define answer\n  ; the meaning of life\n  42)\n"
+    assert formatted(src) == "(define answer\n  ; the meaning of life\n  42)\n"
+}
+
+test "a comment belongs to the form that encloses it" {
+    let src = "(define (shout)\n  (do Console print\n    ; louder\n    \"hi\"))\n"
+    assert formatted(src) == "(define (shout)\n  (do Console\n    print\n    ; louder\n    \"hi\"))\n"
+}
+
+test "several comment placements reach a fixed point together" {
+    let src = "(define answer\n  ; meaning\n  42\n  ; why\n)\n(define (shout)\n  (do Console print\n    ; louder\n    \"hi\"))\n"
+    let once = formatted(src)
+    assert formatted(once) == once
+}
+
+test "a semicolon inside a string is string content" {
+    let out = formatted("(define s \"a;b\")\n")
+    assert out.contains("\"a;b\"")
+}
+
+test "a comment-only file is returned unchanged" {
+    let src = "; nothing here\n; move along\n"
+    assert formatted(src) == src
+    let head_foot = "; head\n(define answer 42) ; tail\n; foot\n"
+    assert formatted(head_foot) == head_foot
+}
+
+test "a comment inside a quoted form does not escape it" {
+    let out = formatted("(define xs (quote (1 ; the one\n  2)))\n")
+    assert out.contains("; the one\n")
+    assert !out.contains(")) ; the one")
+}
+
+test "a comment inside a multi-line child survives the next pass" {
+    let src = "(define (f x) (add x (chain ((a x)) ; why a\n (add a 1))))\n"
+    let once = formatted(src)
+    assert once.contains("; why a")
+    assert formatted(once) == once
+}
+
+test "a CRLF file formats with its line endings normalized" {
+    let src = "(define x\r\n  ; why\r\n  1)\r\n"
+    assert formatted(src) == "(define x\n  ; why\n  1)\n"
+}
+
+/// Format, or say why the source would not parse — so a failure in the tests
+/// above reads as a message instead of a skipped assertion.
+priv fn formatted(src: str) -> str {
+    try { format_source(src)? } catch { ParseError { message, .. } => "! $message" }
+}

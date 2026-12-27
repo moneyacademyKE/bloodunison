@@ -1,0 +1,151 @@
+namespace bloodunison
+
+/// Evidence-gated publication pipeline ported from gleamunison/publication.gleam,
+/// composing effect_evidence.blood, turnstile.blood, trust.blood, codebase.blood,
+/// and store.blood (namespace-prefixed to avoid flat-namespace collisions).
+@derive(Eq)
+pub struct Subject {
+    pub name: str
+    pub content_ref: DefinitionRef
+    pub definition: Definition
+}
+
+@derive(Eq)
+pub enum AdmitError {
+    MissingEvidence(Vec<Subject>)
+    Failed(str)
+}
+
+priv fn refused_names(missing: Vec<Subject>) -> str {
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < missing.len() {
+        names.push(missing[i].name.clone())
+        i += 1
+    }
+    std.text.join(names, ", ")
+}
+
+pub fn describe_admit_error(err: AdmitError) -> str {
+    match err {
+        AdmitError.MissingEvidence(missing) => "publish: REFUSED — no evidence for: ${refused_names(missing)}"
+        AdmitError.Failed(reason) => "publish: FAILED — $reason"
+    }
+}
+
+pub fn refusal_report(path: str, missing: Vec<Subject>) -> str {
+    "publish: REFUSED — no evidence for: ${refused_names(missing)} ($path)"
+}
+
+pub fn term_names(defs: Vec<NamedSurfaceDef>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < defs.len() {
+        if defs[i].def is SurfaceDef.SurfaceTermDef(_) {
+            out.push(defs[i].name.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Build publication subjects from elaborated definitions + compute their canonical hashes.
+pub fn build_subjects(entries: Vec<StoredEntry>) -> Vec<Subject> {
+    let out = Vec.new<Subject>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        let h = hash_of_definition(e.def)
+        out.push(Subject {
+            name: e.name.clone()
+            content_ref: DefinitionRef { hash: h }
+            definition: e.def.clone()
+        })
+        i += 1
+    }
+    out
+}
+
+/// Admit `subjects` against `ledger` (using `batch_effectful` + `turnstile.passes_gate`),
+/// then bind admitted refs onto `branch` in `store.blood`.
+pub fn admit_publication(
+    root: str,
+    branch: str,
+    ledger: Vec<Evidence>,
+    subjects: Vec<Subject>,
+    predicate: Evidence -> bool,
+) -> Vec<Subject> needs { std.sys.Fs } fails { AdmitError } {
+    let batch = Vec.new<BatchEntry>()
+    let i: u64 = 0
+    while i < subjects.len() {
+        let s = subjects[i]
+        if s.definition is Definition.TermDef { term, .. } {
+            batch.push(new_batch_entry(s.name, ref_hex(s.content_ref), term))
+        }
+        i += 1
+    }
+    let eff_names = batch_effectful(batch)
+    let missing = Vec.new<Subject>()
+    let j: u64 = 0
+    while j < subjects.len() {
+        let s = subjects[j]
+        let is_eff = eff_names.contains(s.name)
+        if !passes_gate(ledger, ref_hex(s.content_ref), is_eff, predicate) {
+            missing.push(s.clone())
+        }
+        j += 1
+    }
+    if missing.len() > 0 {
+        fail AdmitError.MissingEvidence(missing)
+    }
+    let k: u64 = 0
+    while k < subjects.len() {
+        let s = subjects[k]
+        let _ = try {
+            put_ref(root, branch, s.name, s.content_ref)?
+        } catch {
+            _ => fail AdmitError.Failed("store write failed for ${s.name}")
+        }
+        k += 1
+    }
+    subjects.clone()
+}
+
+test "publication refuses missing evidence and commits admitted subjects to store" {
+    let pure_def = Definition.TermDef { term: Term.Int(42), typ: Type.Builtin(BuiltinType.IntType) }
+    let eff_def = Definition.TermDef { term: Term.RefTo(name_ref("file-read")), typ: Type.Builtin(BuiltinType.TextType) }
+    let pure_ref = DefinitionRef { hash: hash_of_definition(pure_def) }
+    let eff_ref = DefinitionRef { hash: hash_of_definition(eff_def) }
+
+    let subs = Vec.new<Subject>()
+    subs.push(Subject { name: "answer", content_ref: pure_ref, definition: pure_def })
+    subs.push(Subject { name: "reader", content_ref: eff_ref, definition: eff_def })
+
+    let ok = provide { std.sys.MemFs } {
+        let root = "/mem/pub-test"
+        // Empty ledger -> both refused
+        let err_msg = try {
+            let _ = admit_publication(root, "main", Vec.new<Evidence>(), subs, fixtures_only)?
+            ""
+        } catch {
+            e => describe_admit_error(e)
+        }
+        assert err_msg == "publish: REFUSED — no evidence for: answer, reader"
+
+        // Provide Test for pure + Io for effectful -> both admitted & bound in store
+        let signer = new_signer("ci", "k")
+        let ledger = Vec.new<Evidence>()
+        ledger.push(sign(signer, ref_hex(pure_ref), Kind.Test, "pass", "", 100))
+        ledger.push(sign(signer, ref_hex(eff_ref), Kind.Io, "pass", "", 100))
+        let admitted = try {
+            admit_publication(root, "main", ledger, subs, fixtures_only)?
+        } catch {
+            _ => Vec.new<Subject>()
+        }
+        assert admitted.len() == 2
+        let bound = try { get_ref(root, "main", "answer")? } catch { _ => .None }
+        assert bound == .Some(pure_ref)
+        true
+    }
+    assert ok
+}

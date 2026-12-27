@@ -1,0 +1,781 @@
+namespace bloodunison
+
+// Package installation: the registry's read path, ported from
+// /Users/moe/gleamunison/src/gleamunison/pkg.gleam onto bloodunison's
+// manifest / store / namespace / turnstile / trust seams.
+//
+// install_from_store composes the shipped pieces: manifest fetch (the store's
+// digest is re-verified on every read), the evidence turnstile (no passing test
+// evidence on a dependency's content hash, no install), and the versioned
+// namespace (dependency bindings land on the target branch).
+//
+// Deliberate divergences from the Gleam original, each one because the Blood
+// side has a different shape — never because behaviour was quietly dropped:
+//   * `storage.StorageAdapter` is gone (as in dependency_snapshot.blood and
+//     store_deps.blood): the readers take `root: str` and carry
+//     `needs { std.sys.Fs }`. Failures flatten to `str` the way the Gleam
+//     module's `Result(_, String)` did; the CLI is the only consumer and it
+//     prints them.
+//   * `manifest.Manifest` here carries `deps: Vec<ManifestDep>` (name, version,
+//     content_ref) with no `defs` list and no `require_evidence` flag
+//     (manifest.blood). Consequences, each mechanical:
+//       - a manifest's content address is `manifest_hash`, and the canonical
+//         text `pkg_manifest_text` hashes to exactly that digest, so a manifest
+//         is stored and fetched as an ordinary store object (`put_object` /
+//         `get_object`, which re-hashes on read);
+//       - `PkgClosure.manifests` is every manifest hex the walk reaches and
+//         `PkgClosure.deps` every distinct dependency content-ref hex, so a
+//         peer transfer moves exactly that ref set;
+//       - the evidence gate always runs — there is no "trust me" manifest —
+//         and the rows it gates are a manifest's dependency refs. `ManifestDep`
+//         has no effectful flag, so the rows are built with `effectful = false`:
+//         an Io attestation never substitutes for a passing Test record here.
+//   * `turnstile.check_with_policy` does not exist on the Blood side: turnstile
+//     takes a ledger plus an admission predicate. Admission is therefore
+//     injected exactly as turnstile.blood documents it — `ledger: Vec<Evidence>`
+//     plus `accept: (Evidence) -> bool` (pass `fixtures_only` for unsigned
+//     fixtures, or a predicate built from `trust.admit_at` with a real policy).
+//   * `namespace.load_current_or_empty` / `namespace.commit` do not exist in
+//     namespace.blood: loading a branch is `store.list_refs` folded into a
+//     `Namespace`, committing is one `store.put_ref` per binding. That commit is
+//     an upsert, never a delete — retraction is a mutation this read path does
+//     not own.
+//   * `pull_closure`'s transport hands back BYTES (`Vec<PkgChunk>`), and this
+//     module verifies each chunk against the ref it was asked for before the
+//     chunk lands (`pkg_apply_chunks`). The Gleam transport wrote straight into
+//     the adapter; here a lying or confused peer cannot inject an object under
+//     a hash it does not have.
+//   * A true cycle in the dep graph is unconstructible under content addressing
+//     (a manifest would have to contain its own hash), so cycle-safety is kept
+//     as a seen-set anyway: the diamond — one dep reached by two edges — is the
+//     case that actually happens, and that is what the tests pin.
+
+/// The transitive ref set a package needs: every manifest in its dep graph
+/// (reachable manifest hexes, discovery order, root first) plus every distinct
+/// dependency content-ref hex those manifests carry.
+pub struct PkgClosure {
+    pub manifests: Vec<str>
+    pub deps: Vec<str>
+}
+
+/// One chunk a peer handed over: the 64-hex ref it claims to be and the bytes.
+pub struct PkgChunk {
+    pub hex: str
+    pub body: str
+}
+
+/// The canonical text of a manifest. Its SHA-256 IS `manifest.manifest_hash`,
+/// which is why a manifest can be stored as an ordinary object and addressed by
+/// the same hex the DAG keys on. Pinned by test.
+pub fn pkg_manifest_text(m: Manifest) -> str {
+    let parts = Vec.new<str>()
+    parts.push("manifest:${m.name}@${m.version}")
+    let i: u64 = 0
+    while i < m.deps.len() {
+        let d = m.deps[i]
+        parts.push("${d.name}@${d.version}=${ref_hex(d.content_ref)}")
+        i += 1
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Position of `needle` in `s`, or `.None`. The one place `str.find`'s
+/// `NotFound` failure becomes data, so callers parse without a failure row.
+priv fn pkg_index_of(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// A ref from its 64-hex text, or `.None` when the text is not a ref.
+priv fn pkg_ref_from_hex(hex: str) -> Option<DefinitionRef> {
+    try {
+        .Some(parse_ref_hex("$hex")?)
+    } catch {
+        RefParseError { .. } => .None
+    }
+}
+
+/// Read a manifest back from its own text. Every malformed shape is refused by
+/// name rather than guessed at: a header that is not `manifest:<name>@<version>`
+/// or a dependency line that is not `<name>@<version>=<64 hex>`.
+pub fn pkg_parse_manifest_text(text: str) -> Result<Manifest, str> {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return .Err("pkg: empty manifest text")
+    }
+    let header = lines[0]
+    if !header.starts_with("manifest:") {
+        return .Err("pkg: manifest header missing: $header")
+    }
+    let hv = header[9..header.len()]
+    let .Some(at_pos) = pkg_index_of(hv, "@") else {
+        return .Err("pkg: manifest header has no version: $header")
+    }
+    let pkg_name = hv[0..at_pos]
+    let pkg_version = hv[(at_pos + 1)..hv.len()]
+    let deps = Vec.new<ManifestDep>()
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i]
+        let n = line.len()
+        if n < 66 {
+            return .Err("pkg: malformed dependency line: $line")
+        }
+        let sep = line[(n - 65)..n]
+        if !sep.starts_with("=") {
+            return .Err("pkg: malformed dependency line: $line")
+        }
+        let hex = line[(n - 64)..n]
+        let lhs = line[0..(n - 65)]
+        let .Some(dep_at) = pkg_index_of(lhs, "@") else {
+            return .Err("pkg: dependency line has no version: $line")
+        }
+        let dep_name = lhs[0..dep_at]
+        let dep_version = lhs[(dep_at + 1)..lhs.len()]
+        let .Some(cr) = pkg_ref_from_hex(hex) else {
+            return .Err("pkg: invalid dependency ref in: $line")
+        }
+        deps.push(ManifestDep {
+            name: "$dep_name"
+            version: "$dep_version"
+            content_ref: cr
+        })
+        i += 1
+    }
+    .Ok(Manifest { name: "$pkg_name", version: "$pkg_version", deps: deps })
+}
+
+priv fn pkg_contains(xs: [str], s: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// First-seen dedupe that keeps the walk's order.
+priv fn pkg_push_unique(mut xs: Vec<str>, s: str) {
+    if !pkg_contains(xs.view_of(), s) {
+        xs.push(s.clone())
+    }
+}
+
+priv fn pkg_names_text(names: Vec<str>) -> str {
+    std.text.join(names, ", ")
+}
+
+/// Fetch one object and verify its digest, with every store failure rendered as
+/// the sentence an operator can act on. A missing manifest is named as missing —
+/// never as "corrupt" and never as "store failed".
+priv fn pkg_read_text(root: str, hex: str) -> Result<str, str> needs { std.sys.Fs } {
+    match pkg_ref_from_hex(hex) {
+        .None => .Err("pkg: invalid manifest ref $hex"),
+        .Some(r) => try {
+            .Ok(get_object(root, r)?)
+        } catch {
+            StoreError.NotFound { .. } => .Err("pkg: manifest $hex is not in the store"),
+            StoreError.Corrupt { expected, actual } =>
+                .Err("pkg: corrupt object $expected (digest $actual)"),
+            StoreError.InvalidRefEntry { line } => .Err("pkg: invalid ref entry $line"),
+            _ => .Err("pkg: store read failed for $hex"),
+        }
+    }
+}
+
+/// Is this ref present AND intact locally? A corrupt object counts as absent, so
+/// a pull refetches it instead of trusting bytes that no longer hash to their
+/// address. (The Gleam version tested presence only.)
+priv fn pkg_is_local(root: str, hex: str) -> bool needs { std.sys.Fs } {
+    match pkg_ref_from_hex(hex) {
+        .None => false,
+        .Some(r) => try {
+            let _ = get_object(root, r)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}
+
+/// The gate rows for one manifest: one per dependency ref, effectful = false
+/// (a `ManifestDep` carries no effect flag, so Io attestation cannot stand in
+/// for a passing Test record on the Blood side).
+priv fn pkg_gate_rows(m: Manifest) -> Vec<GateDef> {
+    let rows = Vec.new<GateDef>()
+    let i: u64 = 0
+    while i < m.deps.len() {
+        let d = m.deps[i]
+        rows.push(gate_def(d.name, ref_hex(d.content_ref), false))
+        i += 1
+    }
+    rows
+}
+
+/// Walk the dep graph from a root manifest hash, collecting manifests and
+/// dependency refs. A manifest is visited once even under repeated edges.
+pub fn pkg_manifest_closure(root: str, root_hex: str) -> Result<PkgClosure, str> needs { std.sys.Fs } {
+    let queue = Vec.new<str>()
+    queue.push(root_hex.clone())
+    let manifests = Vec.new<str>()
+    let deps = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let i: u64 = 0
+    while i < queue.len() {
+        let hex = queue[i]
+        if !pkg_contains(seen.view_of(), hex) {
+            seen.push(hex.clone())
+            let text = pkg_read_text(root, hex)?
+            let m = pkg_parse_manifest_text(text)?
+            manifests.push(hex.clone())
+            let j: u64 = 0
+            while j < m.deps.len() {
+                let dhex = ref_hex(m.deps[j].content_ref)
+                pkg_push_unique(mut deps, dhex)
+                queue.push(dhex)
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .Ok(PkgClosure { manifests: manifests, deps: deps })
+}
+
+/// Land peer-supplied chunks in the local store, verifying each one against the
+/// ref it claims before it is written. Returns how many chunks landed.
+pub fn pkg_apply_chunks(root: str, chunks: Vec<PkgChunk>) -> Result<u64, str> needs { std.sys.Fs } {
+    let applied: u64 = 0
+    let i: u64 = 0
+    while i < chunks.len() {
+        let chunk = chunks[i]
+        let bad_ref = match pkg_ref_from_hex(chunk.hex) {
+            .Some(_) => false,
+            .None => true
+        }
+        if bad_ref {
+            return .Err("pkg: invalid wire ref ${chunk.hex}")
+        }
+        let actual = hash_to_hex(hash_str(chunk.body))
+        if actual != chunk.hex {
+            return .Err("pkg: hash conflict for ${chunk.hex} (got $actual)")
+        }
+        let written = try {
+            let _ = put_object(root, chunk.body)?
+            true
+        } catch {
+            _ => false
+        }
+        if !written {
+            return .Err("pkg: store write failed for ${chunk.hex}")
+        }
+        applied += 1
+        i += 1
+    }
+    .Ok(applied)
+}
+
+/// Pull exactly a package's closure through `fetch_batch` (a transport that
+/// hands back the bytes for a requested ref set). Manifests are walked
+/// iteratively — a dep manifest only becomes readable once it lands — then every
+/// dep chunk still missing locally is fetched in one batch. Returns the closure
+/// that was transferred.
+pub fn pkg_pull_closure(
+    root: str,
+    root_hex: str,
+    fetch_batch: (Vec<str>) -> Result<Vec<PkgChunk>, str>,
+) -> Result<PkgClosure, str> needs { std.sys.Fs } {
+    let queue = Vec.new<str>()
+    queue.push(root_hex.clone())
+    let manifests = Vec.new<str>()
+    let deps = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let i: u64 = 0
+    while i < queue.len() {
+        let hex = queue[i]
+        if !pkg_contains(seen.view_of(), hex) {
+            seen.push(hex.clone())
+            if !pkg_is_local(root, hex) {
+                let want = Vec.new<str>()
+                want.push(hex.clone())
+                let chunks = fetch_batch(want)?
+                let _ = pkg_apply_chunks(root, chunks)?
+            }
+            let text = pkg_read_text(root, hex)?
+            let m = pkg_parse_manifest_text(text)?
+            manifests.push(hex.clone())
+            let j: u64 = 0
+            while j < m.deps.len() {
+                let dhex = ref_hex(m.deps[j].content_ref)
+                pkg_push_unique(mut deps, dhex)
+                queue.push(dhex)
+                j += 1
+            }
+        }
+        i += 1
+    }
+    let missing = Vec.new<str>()
+    let k: u64 = 0
+    while k < deps.len() {
+        if !pkg_is_local(root, deps[k]) {
+            missing.push(deps[k].clone())
+        }
+        k += 1
+    }
+    if missing.len() > 0 {
+        let chunks = fetch_batch(missing)?
+        let _ = pkg_apply_chunks(root, chunks)?
+    }
+    .Ok(PkgClosure { manifests: manifests, deps: deps })
+}
+
+/// Fold a branch's stored bindings into a `Namespace`.
+priv fn pkg_namespace_of(entries: Vec<NamedRef>) -> Namespace {
+    let ns = empty_namespace()
+    let i: u64 = 0
+    while i < entries.len() {
+        ns = ns.bind(entries[i].name, entries[i].def_ref)
+        i += 1
+    }
+    ns
+}
+
+/// The namespace a branch currently holds, read off its `<branch>.ns` file.
+priv fn pkg_load_namespace(root: str, branch: str) -> Result<Namespace, str> needs { std.sys.Fs } {
+    try {
+        .Ok(pkg_namespace_of(list_refs(root, branch)?))
+    } catch {
+        StoreError.InvalidRefEntry { line } => .Err("pkg: invalid ref entry $line on branch $branch"),
+        _ => .Err("pkg: cannot read branch $branch"),
+    }
+}
+
+/// Commit a namespace onto a branch. Upsert only: every binding is written, none
+/// is removed — retraction is not this read path's job.
+priv fn pkg_commit_namespace(root: str, branch: str, ns: Namespace) -> Result<u64, str> needs { std.sys.Fs } {
+    let written: u64 = 0
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        let e = ns.entries[i]
+        let ok = try {
+            put_ref(root, branch, e.path, e.def_ref)?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok {
+            return .Err("pkg: cannot write binding ${e.path} to branch $branch")
+        }
+        written += 1
+        i += 1
+    }
+    .Ok(written)
+}
+
+/// Install a package from the local store onto a branch. Deps install first,
+/// each manifest in the graph installs once even under repeated dep edges, and
+/// the manifest's dependency names land as bindings on the branch. Returns the
+/// installed package names, deps first.
+///
+/// The root manifest is fetched before any evidence question is asked, so a
+/// missing manifest is named as missing rather than as unevidenced. A gated
+/// manifest whose deps lack passing Test evidence refuses the whole install with
+/// the offending names.
+pub fn pkg_install_from_store(
+    root: str,
+    manifest_hex: str,
+    branch: str,
+    ledger: Vec<Evidence>,
+    accept: (Evidence) -> bool,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let closure = pkg_manifest_closure(root, manifest_hex)?
+    let names = Vec.new<str>()
+    let total = closure.manifests.len()
+    let n: u64 = 0
+    // Reverse discovery order: a manifest is always discovered before its deps,
+    // so walking backwards installs every dep before the manifest that needs it.
+    while n < total {
+        let hex = closure.manifests[(total - 1) - n]
+        let text = pkg_read_text(root, hex)?
+        let m = pkg_parse_manifest_text(text)?
+        let refused = match check_with(ledger, pkg_gate_rows(m), accept) {
+            .Err(missing) => missing,
+            .Ok(_) => Vec.new<str>(),
+        }
+        if refused.len() > 0 {
+            return .Err("install REFUSED — no passing test evidence for: ${pkg_names_text(refused)}")
+        }
+        let ns = pkg_load_namespace(root, branch)?
+        let j: u64 = 0
+        while j < m.deps.len() {
+            let d = m.deps[j]
+            ns = ns.bind(d.name, d.content_ref)
+            j += 1
+        }
+        let _ = pkg_commit_namespace(root, branch, ns)?
+        pkg_push_unique(mut names, m.name)
+        n += 1
+    }
+    .Ok(names)
+}
+
+/// Store a manifest's canonical text and return its address, with a write
+/// failure rendered as the sentence an operator can act on.
+priv fn pkg_store_manifest(root: str, text: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(ref_hex(put_object(root, text)?))
+    } catch {
+        _ => .Err("pkg: store write failed for manifest $label"),
+    }
+}
+
+/// Publish a manifest into the DAG: validate it, gate every dependency ref
+/// against the evidence ledger, then store its canonical text and return its
+/// hex — the shareable name of the package, equal to
+/// `hash_to_hex(manifest_hash(m))`.
+///
+/// Any unevidenced dep refuses the whole publish (`Err` names them, in dep
+/// order); an invalid manifest refuses with the manifest error sentence.
+pub fn pkg_publish_to_store(
+    root: str,
+    name: str,
+    version: str,
+    deps: Vec<ManifestDep>,
+    ledger: Vec<Evidence>,
+    accept: (Evidence) -> bool,
+) -> Result<str, Vec<str>> needs { std.sys.Fs } {
+    let m = Manifest { name: name.clone(), version: version.clone(), deps: deps.clone() }
+    let invalid = try {
+        validate_manifest(m)?
+        ""
+    } catch {
+        e => describe_manifest_error(e),
+    }
+    if invalid != "" {
+        let one = Vec.new<str>()
+        one.push(invalid)
+        return .Err(one)
+    }
+    match check_with(ledger, pkg_gate_rows(m), accept) {
+        .Err(missing) => .Err(missing),
+        .Ok(_) => match pkg_store_manifest(root, pkg_manifest_text(m), "$name@$version") {
+            .Err(reason) => {
+                let one = Vec.new<str>()
+                one.push(reason)
+                .Err(one)
+            }
+            .Ok(hex) => .Ok(hex),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn pkg_dep(name: str, version: str, r: DefinitionRef) -> ManifestDep {
+    ManifestDep { name: name.clone(), version: version.clone(), content_ref: r }
+}
+
+/// A deterministic two-package catalogue (core <- app), so a peer transport can
+/// be a named pure function instead of a closure. Content addressing makes this
+/// reproduce byte-identical chunks every time.
+priv fn pkg_catalogue() -> Vec<PkgChunk> {
+    let core = Manifest { name: "core", version: "1.0.0", deps: Vec.new<ManifestDep>() }
+    let core_text = pkg_manifest_text(core)
+    let core_hex = hash_to_hex(hash_str(core_text))
+    let app_deps = Vec.new<ManifestDep>()
+    app_deps.push(pkg_dep("core", "1.0.0", DefinitionRef { hash: hash_str(core_text) }))
+    let app_text = pkg_manifest_text(Manifest { name: "app", version: "0.1.0", deps: app_deps })
+    let out = Vec.new<PkgChunk>()
+    out.push(PkgChunk { hex: core_hex, body: core_text })
+    out.push(PkgChunk { hex: hash_to_hex(hash_str(app_text)), body: app_text })
+    out
+}
+
+priv fn pkg_fetch_offline(hexes: Vec<str>) -> Result<Vec<PkgChunk>, str> {
+    .Err("pkg: transport offline for ${hexes.len()} refs")
+}
+
+priv fn pkg_fetch_nothing(hexes: Vec<str>) -> Result<Vec<PkgChunk>, str> {
+    let _ = hexes.len()
+    .Ok(Vec.new<PkgChunk>())
+}
+
+priv fn pkg_fetch_catalogue(hexes: Vec<str>) -> Result<Vec<PkgChunk>, str> {
+    let cat = pkg_catalogue()
+    let out = Vec.new<PkgChunk>()
+    let i: u64 = 0
+    while i < hexes.len() {
+        let want = hexes[i]
+        let found = false
+        let j: u64 = 0
+        while j < cat.len() && found == false {
+            if cat[j].hex == want {
+                out.push(PkgChunk { hex: cat[j].hex.clone(), body: cat[j].body.clone() })
+                found = true
+            }
+            j += 1
+        }
+        if found == false {
+            return .Err("pkg: peer does not hold $want")
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+test "pkg manifest text roundtrips and hashes to manifest_hash" {
+    let deps = Vec.new<ManifestDep>()
+    deps.push(pkg_dep("core", "1.0.0", name_ref("core")))
+    let m = Manifest { name: "app", version: "0.1.0", deps: deps }
+    let text = pkg_manifest_text(m)
+    assert text == "manifest:app@0.1.0\ncore@1.0.0=${ref_hex(name_ref("core"))}"
+    // The stored object's address IS manifest_hash: one identity, not two.
+    assert hash_str(text) == manifest_hash(m)
+    let ok = match pkg_parse_manifest_text(text) {
+        .Ok(back) => back == m && pkg_manifest_text(back) == text,
+        .Err(_) => false,
+    }
+    assert ok
+    // Malformed text is refused by name, never guessed at.
+    assert pkg_parse_manifest_text("").is_err()
+    assert pkg_parse_manifest_text("nonsense").is_err()
+    assert pkg_parse_manifest_text("manifest:app").is_err()
+    assert pkg_parse_manifest_text("manifest:app@0.1.0\ncore@1.0.0=xyz").is_err()
+    assert pkg_parse_manifest_text("manifest:app@0.1.0\ncore@1.0.0=${ref_hex(name_ref("core"))}0").is_err()
+}
+
+test "pkg closure walks deps transitively and visits a shared dep once" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/pkg-closure"
+            // Diamond: app -> (a, b), a -> c, b -> c.
+            let c = Manifest { name: "c", version: "1.0.0", deps: Vec.new<ManifestDep>() }
+            let rc = put_object(root, pkg_manifest_text(c))?
+            let a_deps = Vec.new<ManifestDep>()
+            a_deps.push(pkg_dep("c", "1.0.0", rc))
+            let ra = put_object(root, pkg_manifest_text(Manifest { name: "a", version: "1.0.0", deps: a_deps }))?
+            let b_deps = Vec.new<ManifestDep>()
+            b_deps.push(pkg_dep("c", "1.0.0", rc))
+            let rb = put_object(root, pkg_manifest_text(Manifest { name: "b", version: "1.0.0", deps: b_deps }))?
+            let app_deps = Vec.new<ManifestDep>()
+            app_deps.push(pkg_dep("a", "1.0.0", ra))
+            app_deps.push(pkg_dep("b", "1.0.0", rb))
+            let rapp = put_object(root, pkg_manifest_text(Manifest { name: "app", version: "0.1.0", deps: app_deps }))?
+            let app_hex = ref_hex(rapp)
+
+            let closed = match pkg_manifest_closure(root, app_hex) {
+                .Ok(cl) => cl,
+                .Err(_) => PkgClosure { manifests: Vec.new<str>(), deps: Vec.new<str>() },
+            }
+            // Root first, then its deps, then the shared leaf once.
+            assert closed.manifests.len() == 4
+            assert closed.manifests[0] == app_hex
+            assert closed.manifests[1] == ref_hex(ra)
+            assert closed.manifests[2] == ref_hex(rb)
+            assert closed.manifests[3] == ref_hex(rc)
+            assert closed.deps.len() == 3
+
+            // A ref that is not in the store is named as missing, not as corrupt.
+            let ghost = hash_to_hex(hash_str("no such manifest"))
+            let missing = match pkg_manifest_closure(root, ghost) {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert missing.contains("is not in the store")
+            // A ref that is not a ref at all is refused before the store is asked.
+            let bogus = match pkg_manifest_closure(root, "deadbeef") {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert bogus.contains("invalid manifest ref")
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "pkg pull fetches manifests then def chunks and verifies every chunk it lands" {
+    let ok = provide { std.sys.MemFs } {
+            let root = "/mem/pkg-pull"
+            let cat = pkg_catalogue()
+            let core_hex = cat[0].hex.clone()
+            let app_hex = cat[1].hex.clone()
+
+            // Nothing is local: an offline transport refuses rather than half-installing.
+            let offline = match pkg_pull_closure(root, app_hex, pkg_fetch_offline) {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert offline.contains("transport offline")
+
+            // A transport that hands over nothing cannot make a closure appear.
+            let empty = match pkg_pull_closure(root, app_hex, pkg_fetch_nothing) {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert empty.contains("is not in the store")
+
+            // The real pull: manifests walked, then missing dep chunks in one batch.
+            let pulled = match pkg_pull_closure(root, app_hex, pkg_fetch_catalogue) {
+                .Ok(cl) => cl,
+                .Err(_) => PkgClosure { manifests: Vec.new<str>(), deps: Vec.new<str>() },
+            }
+            assert pulled.manifests.len() == 2
+            assert pulled.manifests[0] == app_hex
+            assert pulled.manifests[1] == core_hex
+            assert pulled.deps.len() == 1
+            // The transfer landed for real: the closure re-walks off local bytes.
+            let again = match pkg_manifest_closure(root, app_hex) {
+                .Ok(cl) => cl.manifests.len(),
+                .Err(_) => 0,
+            }
+            assert again == 2
+            // A pull now finds everything local; the transport is never asked again.
+            let cached = match pkg_pull_closure(root, app_hex, pkg_fetch_offline) {
+                .Ok(cl) => cl.manifests.len(),
+                .Err(_) => 0,
+            }
+            assert cached == 2
+
+            // A chunk that does not hash to the ref it claims never lands.
+            let tampered = Vec.new<PkgChunk>()
+            tampered.push(PkgChunk { hex: core_hex.clone(), body: "manifest:evil@9.9.9" })
+            let conflict = match pkg_apply_chunks(root, tampered) {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert conflict.contains("hash conflict")
+            let landed = Vec.new<PkgChunk>()
+            landed.push(PkgChunk { hex: core_hex, body: cat[0].body.clone() })
+            let counted = match pkg_apply_chunks(root, landed) {
+                .Ok(n) => n,
+                .Err(_) => 0,
+            }
+            assert counted == 1
+            // A peer that does not hold a requested ref fails the pull loudly.
+            let absent = match pkg_pull_closure(root, hash_to_hex(hash_str("elsewhere")), pkg_fetch_catalogue) {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert absent.contains("peer does not hold")
+            true
+    }
+    assert ok
+}
+
+test "pkg install binds dep names branch-locally and refuses unevidenced manifests" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/pkg-install"
+            let core = Manifest { name: "core", version: "1.0.0", deps: Vec.new<ManifestDep>() }
+            let r_core = put_object(root, pkg_manifest_text(core))?
+            let core_hex = ref_hex(r_core)
+            let app_deps = Vec.new<ManifestDep>()
+            app_deps.push(pkg_dep("core", "1.0.0", r_core))
+            let r_app = put_object(root, pkg_manifest_text(Manifest { name: "app", version: "0.1.0", deps: app_deps }))?
+            let app_hex = ref_hex(r_app)
+
+            // No evidence: refused, and the refusal names the unevidenced dep.
+            let refused = match pkg_install_from_store(root, app_hex, "main", Vec.new<Evidence>(), fixtures_only) {
+                .Err(reason) => reason,
+                .Ok(_) => "installed",
+            }
+            assert refused == "install REFUSED — no passing test evidence for: core"
+            // ... and nothing was bound on the branch by the refused install.
+            assert get_ref(root, "main", "core")? == .None
+
+            // Passing Test evidence on the dep's content hash admits the whole graph.
+            let ledger = Vec.new<Evidence>()
+            ledger.push(sign(new_signer("ci", "k"), core_hex, Kind.Test, "pass", "ok", 100))
+            let names = match pkg_install_from_store(root, app_hex, "main", ledger, fixtures_only) {
+                .Ok(names) => names,
+                .Err(_) => Vec.new<str>(),
+            }
+            assert names.len() == 2
+            assert names[0] == "core"
+            assert names[1] == "app"
+            assert get_ref(root, "main", "core")? == .Some(r_core)
+
+            // Branch-local: another branch is untouched by the same install.
+            assert get_ref(root, "feature", "core")? == .None
+
+            // A missing manifest is named as missing, before any evidence question.
+            let ghost = hash_to_hex(hash_str("no such package"))
+            let absent = match pkg_install_from_store(root, ghost, "main", Vec.new<Evidence>(), fixtures_only) {
+                .Err(reason) => reason,
+                .Ok(_) => "",
+            }
+            assert absent.contains("is not in the store")
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "pkg publish gates dep refs, validates the manifest, and returns its own address" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/pkg-publish"
+            // A dependency's content_ref addresses that dependency's manifest, so
+            // the closure walk can follow it; the leaf here is a bare manifest.
+            let core_manifest = Manifest { name: "core", version: "1.0.0", deps: Vec.new<ManifestDep>() }
+            let r_core = put_object(root, pkg_manifest_text(core_manifest))?
+            let deps = Vec.new<ManifestDep>()
+            deps.push(pkg_dep("core", "1.0.0", r_core))
+            let ledger = Vec.new<Evidence>()
+            ledger.push(sign(new_signer("ci", "k"), ref_hex(r_core), Kind.Test, "pass", "ok", 100))
+
+            // Unevidenced dep refuses the whole publish and names it.
+            let refused = match pkg_publish_to_store(root, "app", "0.1.0", deps.clone(), Vec.new<Evidence>(), fixtures_only) {
+                .Err(missing) => missing,
+                .Ok(_) => Vec.new<str>(),
+            }
+            assert refused.len() == 1
+            assert refused[0] == "core"
+
+            // Invalid manifests are refused before the gate is consulted.
+            let bad_name = match pkg_publish_to_store(root, "", "0.1.0", deps.clone(), ledger, fixtures_only) {
+                .Err(missing) => missing,
+                .Ok(_) => Vec.new<str>(),
+            }
+            assert bad_name.len() == 1
+            assert bad_name[0] == "manifest: package name must not be empty"
+            let dup = deps.clone()
+            dup.push(pkg_dep("core", "1.0.0", r_core))
+            let bad_dup = match pkg_publish_to_store(root, "app", "0.1.0", dup, ledger, fixtures_only) {
+                .Err(missing) => missing,
+                .Ok(_) => Vec.new<str>(),
+            }
+            assert bad_dup.len() == 1
+            assert bad_dup[0] == "manifest: duplicate dependency core"
+
+            // Evidenced: stored, and the returned hex IS the manifest's own hash.
+            let hex = match pkg_publish_to_store(root, "app", "0.1.0", deps.clone(), ledger, fixtures_only) {
+                .Ok(hex) => hex,
+                .Err(_) => "",
+            }
+            assert hex.len() == 64
+            assert hex == hash_to_hex(manifest_hash(Manifest { name: "app", version: "0.1.0", deps: deps }))
+            let walk = match pkg_manifest_closure(root, hex) {
+                .Ok(cl) => cl.manifests.len() == 2
+                    && cl.manifests[0] == hex
+                    && cl.manifests[1] == ref_hex(r_core)
+                    && cl.deps.len() == 1,
+                .Err(_) => false,
+            }
+            assert walk
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}

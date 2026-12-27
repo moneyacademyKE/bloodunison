@@ -1,0 +1,445 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/turnstile.gleam
+//
+// The evidence turnstile: a pure gate between "code exists" and "code ships".
+// Every definition carries a content hash, every test run attests evidence onto
+// that hash, and `check` answers one question: which of these defs are
+// evidenced? Pure defs require a passing Test attestation; effectful defs (a
+// non-empty requirement row) may alternatively carry a human Io attestation —
+// the only honest evidence for IO a suite cannot drive. Io never substitutes for
+// Test on a pure def: tests are cheap there, so they are mandatory. Publishing
+// composes this gate with a manifest write — no evidence, no entry.
+//
+// Deliberate divergences from the Gleam original:
+//   * No StorageAdapter, no `evidence.Snapshot`. evidence.blood dropped the
+//     adapter protocol (the store keys refs by name in one `<branch>.ns` file,
+//     so there is no all-chunks enumeration to scan), and the Gleam gate existed
+//     only to read that scan. Here the ledger is the first argument: the
+//     `Vec<Evidence>` that `evidence.snapshot(adapter)` produced. Storage
+//     composition stays at the call site, exactly as evidence.blood documents.
+//   * No `trust.TrustPolicy` value. trust.gleam owns "does this record count,
+//     right now" (key window, revocation, attestation age, HMAC) and has no
+//     Blood port yet, so this file refuses to smuggle a second copy of that
+//     decision into the gate: admission is injected as a predicate
+//     `(Evidence) -> bool`. `fixtures_only` is the port of `trust.FixturesOnly`
+//     (believe the record as stored) and `check` uses it, as the original does.
+//     When trust.blood lands it supplies the predicate and the gate rule below
+//     does not change — which is the whole reason the rule is public.
+//   * The passing-verdict vocabulary ("pass", "approved") lives inside
+//     trust.verified_in on the Gleam side. With no trust port, `passing_verdict`
+//     is the only spelling of it here; move it when trust.blood moves in.
+//   * trust.verified_in's newest-first walk collapses to an existential. The
+//     ordering exists to choose WHICH record's refusal to report; a bool gate
+//     reports none, so "newest admitted, else some older one admitted" and "some
+//     record the policy admits exists" are the same answer. What is NOT dropped:
+//     a newer failing verdict cannot erase an older passing one, because trust
+//     filters verdicts before it sorts — pinned by test below.
+//   * `admits/4` is `passes_gate/4`. Blood package namespaces are flat per
+//     package and sandbox_policy.blood already owns the short name `admits`.
+//   * `#(String, String, Bool)` becomes the `GateDef` struct: Blood has no
+//     tuples, and a named field beats `d.1` for "which hash is this".
+//   * `SandboxPolicy` is deliberately NOT imported. The Gleam turnstile has no
+//     execution-boundary dependency — its inputs are evidence and defs — and
+//     reading a profile inside the gate would fuse two independent release
+//     contracts (ADR 0067 boundaries vs. evidence admission) and let one
+//     silently gate the other. The identity it does reuse is DefinitionRef /
+//     ref_hex from identity.blood, via `gate_def_for`, so a caller gates on the
+//     same hex the store holds instead of hand-copied text.
+namespace bloodunison
+
+/// One definition the gate is asked about: its name, the content hash its
+/// evidence must attest to (64 hex digits, as `ref_hex` renders it), and whether
+/// it performs effects.
+@derive(Eq)
+pub struct GateDef {
+    pub name: str
+    pub subject: str
+    pub effectful: bool
+}
+
+/// A gated row from already-rendered hex. Prefer `gate_def_for` when the caller
+/// has the `DefinitionRef`: hand-copied hash text is how a def gets published
+/// under one identity and executed under another.
+pub fn gate_def(name: str, subject: str, effectful: bool) -> GateDef {
+    GateDef { name: name.clone(), subject: subject.clone(), effectful: effectful }
+}
+
+/// The row a caller holding a definition reference should build: the subject is
+/// the ref's canonical hex, derived here rather than pasted.
+pub fn gate_def_for(name: str, r: DefinitionRef, effectful: bool) -> GateDef {
+    GateDef { name: name.clone(), subject: ref_hex(r), effectful: effectful }
+}
+
+/// The verdicts that count as evidence. A Test run reports "pass"; a human Io
+/// attestation reports "approved". Anything else — "fail", "", a capitalised
+/// near-miss — is not evidence, so a suite that reported failures cannot be read
+/// as a green gate.
+pub fn passing_verdict(verdict: str) -> bool {
+    verdict == "pass" || verdict == "approved"
+}
+
+/// The port of `trust.FixturesOnly`: believe the record exactly as stored.
+/// Correct for in-memory fixtures, and the reason `check` is documented
+/// unsigned-fixtures-only — a production caller injects a predicate that
+/// actually checks something.
+pub fn fixtures_only(record: Evidence) -> bool {
+    record.verdict == record.verdict
+}
+
+/// Is there a passing record of `kind` for `subject` that the policy admits? The
+/// bool form of trust.verified_in; the refusal-carrying form belongs with the
+/// trust port, not here.
+pub fn verified_in(
+    ledger: Vec<Evidence>,
+    subject: str,
+    kind: Kind,
+    accept: (Evidence) -> bool
+) -> bool {
+    let i: u64 = 0
+    while i < ledger.len() {
+        let record = ledger[i]
+        if record.subject == subject && record.kind == kind {
+            if passing_verdict(record.verdict) && accept(record) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The gate rule for one definition, public because the same rule has to hold
+/// where content is ADMITTED (`publish`) and where it is EXECUTED (`run`). Two
+/// spellings of "is this evidenced" is how a definition gets published by one
+/// gate and refused by the other.
+///
+/// Test admits anything; Io admits only what is genuinely effectful.
+pub fn passes_gate(
+    ledger: Vec<Evidence>,
+    subject: str,
+    effectful: bool,
+    accept: (Evidence) -> bool
+) -> bool {
+    if verified_in(ledger, subject, Kind.Test, accept) {
+        return true
+    }
+    effectful && verified_in(ledger, subject, Kind.Io, accept)
+}
+
+/// Check gated defs against an evidence ledger under the fixtures policy.
+/// `Ok(all names)` when every gated def is evidenced per the rule above;
+/// `Error(just the unevidenced names)` otherwise. `test_` defs produce evidence,
+/// they do not consume it — gating them would be a chicken-and-egg loop, so they
+/// pass by construction, and they are still listed in `Ok`: the caller ships the
+/// batch, not the subset it had to prove.
+///
+/// Unsigned fixtures only: every production path passes an explicit policy.
+pub fn check(ledger: Vec<Evidence>, defs: Vec<GateDef>) -> Result<Vec<str>, Vec<str>> {
+    check_with(ledger, defs, fixtures_only)
+}
+
+/// `check` with a real trust policy injected. The refusal list keeps batch order
+/// and names exactly the unevidenced defs, so a caller reports every gap in one
+/// pass instead of one per run.
+pub fn check_with(
+    ledger: Vec<Evidence>,
+    defs: Vec<GateDef>,
+    accept: (Evidence) -> bool
+) -> Result<Vec<str>, Vec<str>> {
+    let passed = Vec.new<str>()
+    let missing = Vec.new<str>()
+    let i: u64 = 0
+    while i < defs.len() {
+        let def = defs[i]
+        passed.push(def.name.clone())
+        if def.name.starts_with("test_") == false {
+            if passes_gate(ledger, def.subject, def.effectful, accept) == false {
+                missing.push(def.name.clone())
+            }
+        }
+        i += 1
+    }
+    if missing.is_empty() {
+        .Ok(passed)
+    } else {
+        .Err(missing)
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn names_1(a: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out
+}
+
+priv fn names_2(a: str, b: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn defs_1(move a: GateDef) -> Vec<GateDef> {
+    let out = Vec.new<GateDef>()
+    out.push(a)
+    out
+}
+
+priv fn defs_2(move a: GateDef, move b: GateDef) -> Vec<GateDef> {
+    let out = Vec.new<GateDef>()
+    out.push(a)
+    out.push(b)
+    out
+}
+
+priv fn defs_3(move a: GateDef, move b: GateDef, move c: GateDef) -> Vec<GateDef> {
+    let out = Vec.new<GateDef>()
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out
+}
+
+priv fn defs_4(move a: GateDef, move b: GateDef, move c: GateDef, move d: GateDef) -> Vec<GateDef> {
+    let out = Vec.new<GateDef>()
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+    out
+}
+
+/// An unsigned fixture record: what the `FixturesOnly` gate reads.
+priv fn rec(subject: str, kind: Kind, verdict: str) -> Evidence {
+    rec_at(subject, kind, verdict, 1)
+}
+
+priv fn rec_at(subject: str, kind: Kind, verdict: str, ts: i64) -> Evidence {
+    Evidence {
+        subject: subject.clone()
+        kind: kind
+        verdict: verdict.clone()
+        payload: "test_parse: 3 passed, 0 failed"
+        ts: ts
+        signer: ""
+        signature: ""
+    }
+}
+
+priv fn ledger_1(move a: Evidence) -> Vec<Evidence> {
+    let out = Vec.new<Evidence>()
+    out.push(a)
+    out
+}
+
+priv fn ledger_2(move a: Evidence, move b: Evidence) -> Vec<Evidence> {
+    let out = Vec.new<Evidence>()
+    out.push(a)
+    out.push(b)
+    out
+}
+
+/// A key-bound trust policy, in the shape `verified_in` expects. Passing a named
+/// function rather than an inline closure is also how this port shows the seam is
+/// usable by a real policy, not only by fixtures.
+priv fn ci_key(record: Evidence) -> bool {
+    verify(new_signer("ci", "key"), record)
+}
+
+/// A shape-only policy: the record claims a signer and carries a 64-hex
+/// signature. Not trust — no key is consulted — but enough to prove an injected
+/// predicate that refuses actually refuses, so the seam is not decorative.
+priv fn claims_signature(record: Evidence) -> bool {
+    record.signer.is_empty() == false && record.signature.len() == 64
+}
+
+test "missing evidence is refused" {
+    let defs = defs_2(
+        gate_def("parse-json", "abc123", false),
+        gate_def("render", "def456", false)
+    )
+    let unrelated = ledger_1(rec("unrelated", Kind.Test, "pass"))
+    assert check(unrelated, defs) == .Err(names_2("parse-json", "render"))
+    assert check(Vec.new<Evidence>(), defs) == .Err(names_2("parse-json", "render"))
+}
+
+test "passing evidence admits the batch, in batch order" {
+    let defs = defs_2(
+        gate_def("parse-json", "abc123", false),
+        gate_def("render", "def456", false)
+    )
+    let ledger = ledger_2(
+        rec("def456", Kind.Test, "pass"),
+        rec("abc123", Kind.Test, "pass")
+    )
+    assert check(ledger, defs) == .Ok(names_2("parse-json", "render"))
+}
+
+test "a failing verdict is not evidence" {
+    let defs = defs_1(gate_def("parse-json", "abc123", false))
+    assert check(ledger_1(rec("abc123", Kind.Test, "fail")), defs) == .Err(names_1("parse-json"))
+    assert check(ledger_1(rec("abc123", Kind.Test, "")), defs) == .Err(names_1("parse-json"))
+    assert passing_verdict("pass")
+    assert passing_verdict("approved")
+    assert passing_verdict("Pass") == false
+    assert passing_verdict("passed") == false
+}
+
+test "a mixed batch names exactly the unevidenced defs" {
+    let defs = defs_3(
+        gate_def("good", "good", false),
+        gate_def("bad", "bad", false),
+        gate_def("ugly", "ugly", false)
+    )
+    assert check(ledger_1(rec("good", Kind.Test, "pass")), defs) == .Err(names_2("bad", "ugly"))
+}
+
+test "test defs are not gated" {
+    // Test defs produce evidence; requiring evidence FOR them is a
+    // chicken-and-egg loop. The turnstile excludes them by name prefix.
+    let defs = defs_2(
+        gate_def("test_parse-json", "anyhash", false),
+        gate_def("parse-json", "none", false)
+    )
+    assert check(Vec.new<Evidence>(), defs) == .Err(names_1("parse-json"))
+    // The ungated def is still reported as shipped, and its unhashed subject is
+    // never consulted at all.
+    let shipped = defs_2(gate_def("test_io", "zzz", false), gate_def("main", "h", false))
+    assert check(ledger_1(rec("h", Kind.Test, "pass")), shipped) == .Ok(names_2("test_io", "main"))
+}
+
+test "a batch of only test defs passes the gate" {
+    let defs = defs_2(gate_def("test_a", "h1", false), gate_def("test_b", "h2", false))
+    assert check(Vec.new<Evidence>(), defs) == .Ok(names_2("test_a", "test_b"))
+    assert check(Vec.new<Evidence>(), Vec.new<GateDef>()) == .Ok(Vec.new<str>())
+}
+
+test "io attestation admits an effectful def" {
+    // The only honest evidence for IO a suite cannot drive.
+    let ledger = ledger_1(rec("gamehash", Kind.Io, "approved"))
+    assert check(ledger, defs_1(gate_def("main", "gamehash", true))) == .Ok(names_1("main"))
+    assert passes_gate(ledger, "gamehash", true, fixtures_only)
+    assert verified_in(ledger, "gamehash", Kind.Io, fixtures_only)
+}
+
+test "io attestation never admits a pure def" {
+    // A pure def can never slip past the gate on Io alone: tests are cheap for
+    // pure code, so they are mandatory.
+    let ledger = ledger_1(rec("purehash", Kind.Io, "approved"))
+    assert check(ledger, defs_1(gate_def("verdict", "purehash", false))) == .Err(names_1("verdict"))
+    assert passes_gate(ledger, "purehash", false, fixtures_only) == false
+    // The same record does carry an effectful def: the flag is the whole gate.
+    assert passes_gate(ledger, "purehash", true, fixtures_only)
+}
+
+test "effectful without evidence is still refused" {
+    assert check(Vec.new<Evidence>(), defs_1(gate_def("main", "nope", true))) == .Err(names_1("main"))
+    assert passes_gate(Vec.new<Evidence>(), "nope", true, fixtures_only) == false
+}
+
+/// The class, not the instance: the gate reads Test and Io and nothing else, for
+/// any subject, under either effectfulness flag. Review and PropertyCheck are
+/// real evidence with no place in this rule, and a record for a different hash
+/// can never stand in.
+test "the gate reads only Test and Io, for exactly this subject" {
+    let reviewed = ledger_2(
+        rec("h", Kind.Review, "approved"),
+        rec("h", Kind.PropertyCheck, "pass")
+    )
+    assert passes_gate(reviewed, "h", true, fixtures_only) == false
+    assert passes_gate(reviewed, "h", false, fixtures_only) == false
+    assert check(reviewed, defs_1(gate_def("main", "h", true))) == .Err(names_1("main"))
+
+    let exact = ledger_1(rec("abc123", Kind.Test, "pass"))
+    assert verified_in(exact, "abc123", Kind.Test, fixtures_only)
+    assert verified_in(exact, "abc124", Kind.Test, fixtures_only) == false
+    assert verified_in(exact, "abc123", Kind.Io, fixtures_only) == false
+    assert verified_in(exact, "", Kind.Test, fixtures_only) == false
+    // Both passing verdicts count for both kinds, as in trust.verified_in.
+    assert verified_in(ledger_1(rec("h", Kind.Test, "approved")), "h", Kind.Test, fixtures_only)
+    assert verified_in(ledger_1(rec("h", Kind.Io, "pass")), "h", Kind.Io, fixtures_only)
+}
+
+/// `check` is `passes_gate` applied to the batch. If the two ever disagree, a
+/// def is published by one rule and refused by the other — the exact defect this
+/// module exists to prevent, so the equivalence is checked, not asserted in a
+/// comment.
+test "check and the gate rule cannot disagree" {
+    let ledger = ledger_2(
+        rec("tested", Kind.Test, "pass"),
+        rec("attested", Kind.Io, "approved")
+    )
+    let cases = defs_4(
+        gate_def("a", "tested", false),
+        gate_def("b", "tested", true),
+        gate_def("c", "attested", false),
+        gate_def("d", "attested", true)
+    )
+    let expected = names_2("c", "d")
+    let i: u64 = 0
+    while i < cases.len() {
+        let def = cases[i]
+        let gated = passes_gate(ledger, def.subject, def.effectful, fixtures_only)
+        let refused = match check(ledger, defs_1(def.clone())) {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+        assert gated != refused
+        i += 1
+    }
+    assert expected.len() == 2
+}
+
+test "a newer failing verdict does not erase an older passing one" {
+    // trust.verified_in filters verdicts BEFORE sorting newest-first, so a newer
+    // "fail" is not the candidate: the older pass still admits the def. The
+    // existential scan has to keep that behaviour, not just the sort.
+    let ledger = ledger_2(
+        rec_at("h", Kind.Test, "pass", 1),
+        rec_at("h", Kind.Test, "fail", 2)
+    )
+    assert verified_in(ledger, "h", Kind.Test, fixtures_only)
+    assert check(ledger, defs_1(gate_def("main", "h", false))) == .Ok(names_1("main"))
+    // The converse, so the rule is not simply "ignore verdicts": a passing record
+    // the policy refuses admits nothing.
+    assert verified_in(ledger, "h", Kind.Test, ci_key) == false
+}
+
+/// The injected predicate IS the trust decision, and it bites: one ledger is
+/// green under FixturesOnly and red under a key-bound policy.
+test "the policy seam decides what the gate believes" {
+    let defs = defs_1(gate_def("parse-json", "abc123", false))
+    // An unsigned fixture record counts under FixturesOnly and nowhere else.
+    let fixture = ledger_1(rec("abc123", Kind.Test, "pass"))
+    assert check(fixture, defs) == .Ok(names_1("parse-json"))
+    assert check_with(fixture, defs, ci_key) == .Err(names_1("parse-json"))
+    assert check_with(fixture, defs, claims_signature) == .Err(names_1("parse-json"))
+    // A record signed by the trusted key clears the key-bound policy too.
+    let signed = ledger_1(sign(new_signer("ci", "key"), "abc123", Kind.Test, "pass", "ok", 1))
+    assert check_with(signed, defs, ci_key) == .Ok(names_1("parse-json"))
+    assert check_with(signed, defs, claims_signature) == .Ok(names_1("parse-json"))
+    // A signature earned under another key does not transfer: strict policy
+    // refuses, fixtures still believe it. That asymmetry is the seam working.
+    let forged = ledger_1(sign(new_signer("ci", "other"), "abc123", Kind.Test, "pass", "ok", 1))
+    assert check_with(forged, defs, ci_key) == .Err(names_1("parse-json"))
+    assert check(forged, defs) == .Ok(names_1("parse-json"))
+}
+
+test "a DefinitionRef gates on the hex the store holds" {
+    let r = name_ref("add")
+    let ledger = ledger_1(rec(ref_hex(r), Kind.Test, "pass"))
+    assert check(ledger, defs_1(gate_def_for("add", r, false))) == .Ok(names_1("add"))
+    // The ref-derived subject is the full 64 hex digits, never the short form:
+    // gating on short_ref_hex would admit nothing while looking correct.
+    assert gate_def_for("add", r, true).subject == ref_hex(r)
+    assert gate_def_for("add", r, true).effectful
+    assert gate_def_for("add", r, false).subject.len() == 64
+    // A name is not a content hash: the same def gated on its own name fails.
+    assert check(ledger, defs_1(gate_def("add", "add", false))) == .Err(names_1("add"))
+    assert gate_def("x", "abc123", true) == GateDef {
+        name: "x"
+        subject: "abc123"
+        effectful: true
+    }
+}

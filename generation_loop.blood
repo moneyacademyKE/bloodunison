@@ -1,0 +1,1091 @@
+// Bounded generation over the one admitted verification path, ported from
+// /Users/moe/gleamunison/src/gleamunison/generation_request.gleam,
+// generation_candidate.gleam, and generation_loop.gleam.
+//
+// Providers propose candidate text; the signature parser, the closed JSON
+// envelope, verify_definition_source, and the LLM settlement ledger decide.
+// Storage, branch, credentials, and provider selection never enter as data.
+//
+// Every top-level name is prefixed `gen_` / `Gen` — Blood's namespace is flat.
+//
+// Deliberate divergences from the Gleam originals:
+//   * The MCP dynamic-argument decoder is not ported: bloodunison has no
+//     `Dynamic` lane, so a plan is assembled from `GenVar` values and the
+//     allowlist survives as data (`gen_plan_fields_ok`).
+//   * `Result<_, String>` becomes `fails { GenError }` with ONE enum and ONE
+//     renderer (`gen_error_name`) that reproduces the Gleam sentences, so a
+//     caller can branch on a name instead of parsing prose.
+//   * The provider is not a closure parked in a context struct: Blood closures
+//     cannot live in structs, so the loop is a state machine — `gen_request`
+//     says what to send, `gen_submit` judges what came back. `GenContext` is
+//     policy, `GenState` is position, and neither carries a provider.
+//   * `agent_publish.publish_target_with_signature` has no Blood counterpart
+//     yet; admission is `verify_definition_source` (parse -> elaborate ->
+//     infer), whose receipt signs its own Evidence. Dependents come back as
+//     sorted short content refs because `DefinitionEntry` carries no read-model
+//     name table to map them back to names.
+//   * One submitted candidate is one admitted LLM call, so the attempt ceiling
+//     rides llm_controls' settlement ledger instead of a second counter. Tokens
+//     are not metered here (usage 0): the call ceiling is the bounded resource.
+//   * `\uXXXX` escapes in the candidate envelope are refused rather than half
+//     implemented: code text needs none, and a half-done escape would silently
+//     mangle a surrogate pair.
+namespace bloodunison
+
+/// Ceilings. Each has one owner: the refusal sentence reads the same constant
+/// the check enforces, so raising a limit cannot leave prose advertising a
+/// bound nobody enforces.
+pub const gen_max_attempts: u64 = 8
+pub const gen_max_prompt_bytes: u64 = 65536
+pub const gen_max_source_bytes: u64 = 262144
+pub const gen_max_signature_params: u64 = 8
+
+/// The token ceiling this seam meters: 0 means tokens are unmetered here and
+/// the call ceiling (plan.max_attempts) is what bounds the loop.
+priv const gen_token_ceiling: u64 = 0
+
+/// The signature placeholder is reserved: the loop fills it from the parsed
+/// signature, so a caller-supplied variable of that name would be a lie.
+priv const gen_signature_variable: str = "signature"
+
+/// The name a receipt carries when the plan names no target term.
+priv const gen_fallback_target: str = "gen_candidate"
+
+/// One template variable. Gleam used `List(#(String, String))`; a named pair
+/// says at every call site which half is the key.
+@derive(Eq)
+pub struct GenVar {
+    pub key: str
+    pub value: str
+}
+
+/// The validated input a generation run is allowed to see.
+pub struct GenPlan {
+    pub template: str
+    pub variables: Vec<GenVar>
+    pub signature: Type
+    pub max_attempts: u64
+    pub target: Option<str>
+}
+
+/// One provider attempt: the rendered prompt plus what the last refusal said.
+pub struct GenRequest {
+    pub prompt: str
+    pub number: u64
+    pub previous_error: Option<str>
+}
+
+/// Every refusal this module can raise. One vocabulary on purpose: the loop's
+/// retry decision reads the rendered sentence (llm_ctrl_retryable), so a
+/// refusal that could not name itself would be a refusal nobody can act on.
+pub enum GenError {
+    UnknownArgument
+    MissingString { field: str }
+    EmptyArgument { field: str }
+    MaxAttemptsNotInt
+    BadSignature { text: str }
+    UnparenthesizedParams
+    SignatureTooWide { limit: u64, got: u64 }
+    AttemptsOutOfRange { limit: u64, got: u64 }
+    EmptyTemplate
+    ReservedVariable { name: str }
+    EmptyTarget
+    PromptTooLarge { limit: u64, got: u64 }
+    CandidateNotObject
+    CandidateMissingField { field: str }
+    CandidateFieldNotString { field: str }
+    CandidateExtraField
+    CandidateSignatureMismatch
+    CandidateEmptySource
+    CandidateSourceTooLarge { limit: u64, got: u64 }
+    CandidateUnterminated
+    CandidateBadEscape
+    BudgetRefused { detail: str }
+    VerificationFailed { detail: str }
+    Terminal { reason: str }
+    Exhausted { limit: u64, reason: str }
+}
+
+/// The operator-facing sentence for a refusal, in the Gleam original's words.
+pub fn gen_error_name(e: GenError) -> str {
+    match e {
+        GenError.UnknownArgument => "agent_generate: unknown argument; expected template, variables, signature, max_attempts, target"
+        GenError.MissingString { field } => "agent_generate: missing string argument: $field"
+        GenError.EmptyArgument { field } => "agent_generate: empty argument: $field"
+        GenError.MaxAttemptsNotInt => "agent_generate: max_attempts must be an integer"
+        GenError.BadSignature { text } => "agent_generate: signature must use int, float, string, bool, list, or (parameters) -> result; received $text"
+        GenError.UnparenthesizedParams => "agent_generate: function parameters must be parenthesized"
+        GenError.SignatureTooWide { limit, got } => "agent_generate: function signature exceeds $limit parameters (got $got)"
+        GenError.AttemptsOutOfRange { limit, got } => "generation attempts must be between 1 and $limit (got $got)"
+        GenError.EmptyTemplate => "generation prompt template is empty"
+        GenError.ReservedVariable { name } => "generation variable $name is reserved"
+        GenError.EmptyTarget => "generation target is empty"
+        GenError.PromptTooLarge { limit, got } => "generation prompt exceeds $limit bytes (got $got)"
+        GenError.CandidateNotObject => "generation candidate must be a JSON object"
+        GenError.CandidateMissingField { field } => "generation candidate is missing $field"
+        GenError.CandidateFieldNotString { field } => "generation candidate $field must be a string"
+        GenError.CandidateExtraField => "generation candidate must contain only source and signature"
+        GenError.CandidateSignatureMismatch => "generation candidate signature does not match the prompt"
+        GenError.CandidateEmptySource => "generation candidate source is empty"
+        GenError.CandidateSourceTooLarge { limit, got } => "generation candidate source exceeds $limit bytes (got $got)"
+        GenError.CandidateUnterminated => "generation candidate JSON string is unterminated"
+        GenError.CandidateBadEscape => "generation candidate JSON string has an unsupported escape"
+        GenError.BudgetRefused { detail } => "generation budget refused: $detail"
+        GenError.VerificationFailed { detail } => "generation candidate failed verification: $detail"
+        GenError.Terminal { reason } => "generation refused: $reason"
+        GenError.Exhausted { limit, reason } => {
+            let suffix = if limit == 1 { "" } else { "s" }
+            "generation exhausted $limit attempt${suffix}: $reason"
+        }
+    }
+}
+
+// ------------------------------------------------------------------ request
+
+/// The closed argument vocabulary of generation_request's MCP surface.
+pub fn gen_plan_fields_ok(fields: Vec<str>) -> bool {
+    let i: u64 = 0
+    let ok = true
+    while i < fields.len() {
+        if !gen_is_plan_field(fields[i]) {
+            ok = false
+        }
+        i += 1
+    }
+    ok
+}
+
+priv fn gen_is_plan_field(name: str) -> bool {
+    name == "template" || name == "variables" || name == "signature" || name == "max_attempts" || name == "target"
+}
+
+/// Everything validate_plan checked in the original, in the same order.
+pub fn gen_validate_plan(plan: GenPlan) -> () fails { GenError } {
+    if plan.max_attempts < 1 || plan.max_attempts > gen_max_attempts {
+        fail GenError.AttemptsOutOfRange { limit: gen_max_attempts, got: plan.max_attempts }
+    }
+    if plan.template.trim().is_empty() {
+        fail GenError.EmptyTemplate
+    }
+    let i: u64 = 0
+    while i < plan.variables.len() {
+        if plan.variables[i].key == gen_signature_variable {
+            fail GenError.ReservedVariable { name: gen_signature_variable }
+        }
+        i += 1
+    }
+    match plan.target {
+        .Some(name) => if name.trim().is_empty() {
+            fail GenError.EmptyTarget
+        },
+        .None => ()
+    }
+    ()
+}
+
+/// The deliberately small external schema vocabulary. Internal callers can
+/// still construct the full Type directly; no speculative parser here.
+pub fn gen_signature_type(text: str) -> Type fails { GenError } {
+    let trimmed = text.trim()
+    match gen_find(trimmed, " -> ") {
+        .None => gen_signature_scalar(trimmed)?
+        .Some(idx) => {
+            let inputs = gen_signature_params(trimmed[0..idx])?
+            let output = gen_signature_type(trimmed[(idx + 4)..trimmed.len()])?
+            if inputs.len() > gen_max_signature_params {
+                fail GenError.SignatureTooWide { limit: gen_max_signature_params, got: inputs.len() }
+            }
+            Type.Fn { params: inputs, result: output, reqs: gen_empty_requirement() }
+        }
+    }
+}
+
+priv fn gen_signature_params(text: str) -> Vec<Type> fails { GenError } {
+    let trimmed = text.trim()
+    if !(trimmed.starts_with("(") && trimmed.ends_with(")")) {
+        fail GenError.UnparenthesizedParams
+    }
+    let inner = trimmed[1..(trimmed.len() - 1)].trim()
+    let out = Vec.new<Type>()
+    if !inner.is_empty() {
+        let parts = inner.split(",")
+        let i: u64 = 0
+        while i < parts.len() {
+            out.push(gen_signature_type(parts[i])?)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn gen_signature_scalar(text: str) -> Type fails { GenError } {
+    if text == "int" {
+        Type.Builtin(BuiltinType.IntType)
+    } else if text == "float" {
+        Type.Builtin(BuiltinType.FloatType)
+    } else if text == "string" {
+        Type.Builtin(BuiltinType.TextType)
+    } else if text == "bool" {
+        Type.Builtin(BuiltinType.BoolType)
+    } else if text == "list" {
+        Type.Builtin(BuiltinType.ListType)
+    } else {
+        fail GenError.BadSignature { text: text.clone() }
+    }
+}
+
+priv fn gen_empty_requirement() -> Requirement {
+    Requirement { abilities: Vec.new<ReqElement>() }
+}
+
+/// The one rendering of a signature: the prompt's `{{signature}}` value and the
+/// candidate's expected signature both come from here, so they cannot drift.
+pub fn gen_signature_text(t: Type) -> str {
+    pretty_print(t)
+}
+
+/// The first index of `needle`, or None — `str.find` fails and the callers here
+/// want a branch, not a failure.
+priv fn gen_find(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(text.find(needle)?)
+    } catch {
+        _ => .None
+    }
+}
+
+// ------------------------------------------------------------------- prompt
+
+/// Render `{{signature}}` first and then every caller variable. A placeholder
+/// with no variable stays literal rather than expanding to nothing.
+pub fn gen_render_prompt(template: str, variables: Vec<GenVar>, signature: str) -> str {
+    let out = gen_render_one(template, gen_signature_variable, signature)
+    let i: u64 = 0
+    while i < variables.len() {
+        out = gen_render_one(out, variables[i].key, variables[i].value)
+        i += 1
+    }
+    out
+}
+
+priv fn gen_render_one(text: str, key: str, value: str) -> str {
+    if key.is_empty() {
+        text.clone()
+    } else {
+        let placeholder = "{{$key}}"
+        let out = ""
+        let rest = text.clone()
+        let scanning = true
+        while scanning {
+            match gen_find(rest, placeholder) {
+                .None => {
+                    out = "$out$rest"
+                    scanning = false
+                }
+                .Some(idx) => {
+                    let before = rest[0..idx]
+                    let after = rest[(idx + placeholder.len())..rest.len()]
+                    out = "$out$before$value"
+                    rest = after.clone()
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The prompt ceiling is its own policy: one limit, one sentence. The candidate
+/// ceiling is `gen_max_source_bytes`, measured over the decoded source rather
+/// than the envelope.
+pub fn gen_check_prompt_size(text: str) -> () fails { GenError } {
+    if text.len() > gen_max_prompt_bytes {
+        fail GenError.PromptTooLarge { limit: gen_max_prompt_bytes, got: text.len() }
+    }
+    ()
+}
+
+/// The retry prompt: the same rendered prompt plus the refusal that earned the
+/// next attempt, exactly the sentence the operator will read.
+pub fn gen_prompt_with_feedback(base: str, previous_error: Option<str>) -> str {
+    match previous_error {
+        .None => base.clone(),
+        .Some(reason) => "$base\n\nThe previous candidate was rejected: $reason\nReturn only a corrected JSON object with source and signature."
+    }
+}
+
+// ---------------------------------------------------------------- candidate
+
+/// The decoded text of one JSON string plus the index just past its closing
+/// quote, so the envelope parser never re-scans.
+priv struct GenJsonText {
+    pub text: str
+    pub next: u64
+}
+
+priv fn gen_json_skip_ws(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    let scanning = true
+    while scanning && i < n {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            scanning = false
+        }
+    }
+    i
+}
+
+/// One JSON string, escapes resolved. `\uXXXX` is refused rather than half
+/// implemented: a surrogate pair decoded by guesswork would silently mangle the
+/// candidate, and generated code text needs no escape of that shape.
+priv fn gen_json_string(s: str, from: u64) -> GenJsonText fails { GenError } {
+    let n = s.len()
+    if from >= n || s.byte(from) != 34 {
+        fail GenError.CandidateNotObject
+    }
+    let out = std.bytes.Bytes.new()
+    let i = from + 1
+    let closed: u64 = 0
+    while i < n && closed == 0 {
+        let b = s.byte(i)
+        if b == 34 {
+            closed = i + 1
+        } else if b == 92 {
+            if (i + 1) >= n {
+                fail GenError.CandidateUnterminated
+            }
+            let e = s.byte(i + 1)
+            if e == 34 {
+                out.push_byte(34)
+            } else if e == 92 {
+                out.push_byte(92)
+            } else if e == 47 {
+                out.push_byte(47)
+            } else if e == 98 {
+                out.push_byte(8)
+            } else if e == 102 {
+                out.push_byte(12)
+            } else if e == 110 {
+                out.push_byte(10)
+            } else if e == 114 {
+                out.push_byte(13)
+            } else if e == 116 {
+                out.push_byte(9)
+            } else {
+                fail GenError.CandidateBadEscape
+            }
+            i += 2
+        } else if b < 32 {
+            fail GenError.CandidateBadEscape
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if closed == 0 {
+        fail GenError.CandidateUnterminated
+    }
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail GenError.CandidateBadEscape
+    }
+    GenJsonText { text: text, next: closed }
+}
+
+/// Decode one bounded generation candidate through a closed envelope: exactly
+/// two string fields, `source` and `signature`, and the signature must be the
+/// one the prompt asked for. Nothing is evaluated or stored here; admission
+/// belongs to `gen_admit_candidate`.
+pub fn gen_decode_candidate(raw: str, expected_signature: str) -> str fails { GenError } {
+    let s = raw.clone()
+    let n = s.len()
+    let i = gen_json_skip_ws(s, 0)
+    if i >= n || s.byte(i) != 123 {
+        fail GenError.CandidateNotObject
+    }
+    let cursor = gen_json_skip_ws(s, i + 1)
+    let source_seen = false
+    let source_text = ""
+    let sig_seen = false
+    let sig_text = ""
+    let count: u64 = 0
+    let closed = false
+    if cursor < n && s.byte(cursor) == 125 {
+        cursor += 1
+        closed = true
+    }
+    while !closed {
+        let key = gen_json_string(s, cursor)?
+        cursor = gen_json_skip_ws(s, key.next)
+        if key.text != "source" && key.text != "signature" {
+            fail GenError.CandidateExtraField
+        }
+        if (key.text == "source" && source_seen) || (key.text == "signature" && sig_seen) {
+            fail GenError.CandidateExtraField
+        }
+        if cursor >= n || s.byte(cursor) != 58 {
+            fail GenError.CandidateNotObject
+        }
+        cursor = gen_json_skip_ws(s, cursor + 1)
+        let value = gen_json_string(s, cursor)?
+        cursor = gen_json_skip_ws(s, value.next)
+        count += 1
+        if key.text == "source" {
+            source_seen = true
+            source_text = value.text.clone()
+        } else {
+            sig_seen = true
+            sig_text = value.text.clone()
+        }
+        if cursor >= n {
+            fail GenError.CandidateNotObject
+        }
+        if s.byte(cursor) == 44 {
+            cursor = gen_json_skip_ws(s, cursor + 1)
+        } else if s.byte(cursor) == 125 {
+            cursor += 1
+            closed = true
+        } else {
+            fail GenError.CandidateNotObject
+        }
+    }
+    if gen_json_skip_ws(s, cursor) != n {
+        fail GenError.CandidateNotObject
+    }
+    // A missing field is named before an extra one: "missing signature" tells a
+    // provider what to add, "only source and signature" would only say it erred.
+    if !source_seen {
+        fail GenError.CandidateMissingField { field: "source" }
+    }
+    if !sig_seen {
+        fail GenError.CandidateMissingField { field: "signature" }
+    }
+    if count != 2 {
+        fail GenError.CandidateExtraField
+    }
+    if sig_text != expected_signature {
+        fail GenError.CandidateSignatureMismatch
+    }
+    if source_text.trim().is_empty() {
+        fail GenError.CandidateEmptySource
+    }
+    if source_text.len() > gen_max_source_bytes {
+        fail GenError.CandidateSourceTooLarge { limit: gen_max_source_bytes, got: source_text.len() }
+    }
+    source_text
+}
+
+// -------------------------------------------------------------------- loop
+
+/// What one admitted run produced: how many candidates it took, the prompt
+/// identity, the signed verification receipt, and the terms that referenced the
+/// target — the whole reason a publication is worth anything.
+pub struct GenOutcome {
+    pub attempts: u64
+    pub prompt_ref: str
+    pub rendered_prompt: str
+    pub subject_ref: str
+    pub inferred_type: str
+    pub evidence: Evidence
+    pub dependents: Vec<DefinitionRef>
+    pub target: Option<str>
+}
+
+/// Everything a run decides from: the validated plan, the branch the receipt
+/// names, the rendered prompt, the settlement book, and the read-model entries
+/// whose terms are the dependents of whatever gets admitted. No provider lives
+/// here — a provider is the driver's business, not a value in the policy.
+pub struct GenContext {
+    pub plan: GenPlan
+    pub provider: LlmCtrlProvider
+    pub branch: str
+    pub signature: str
+    pub prompt_ref: str
+    pub rendered_prompt: str
+    pub ledger: LlmSettleBook
+    pub previous: Vec<DefinitionEntry>
+    pub at: i64
+}
+
+/// Where a run stands: how many candidates have been judged, what the last
+/// refusal said, and the settlement book with one admitted slot in flight.
+pub struct GenState {
+    pub attempts: u64
+    pub previous_error: Option<str>
+    pub ledger: LlmSettleBook
+}
+
+/// One request plus the state that comes back with it (slot admitted).
+pub struct GenTurn {
+    pub request: GenRequest
+    pub state: GenState
+}
+
+/// What a submitted candidate did to the run.
+pub enum GenStep {
+    Continue { state: GenState }
+    Done { outcome: GenOutcome, ledger: LlmSettleBook }
+    Faulted { error: GenError, ledger: LlmSettleBook }
+}
+
+/// Validate the plan, render the prompt once, ceiling-check it, and build the
+/// context. The prompt identity is the template's content ref, computed the
+/// same way a store would compute it.
+pub fn gen_start(
+    provider: LlmCtrlProvider,
+    plan: GenPlan,
+    branch: str,
+    untrusted: bool,
+    previous: Vec<DefinitionEntry>,
+    at: i64,
+) -> GenContext fails { GenError } {
+    if untrusted {
+        fail GenError.Terminal { reason: "untrusted profile cannot write" }
+    }
+    gen_validate_plan(plan)?
+    let signature = gen_signature_text(plan.signature)
+    let rendered = gen_render_prompt(plan.template, plan.variables, signature)
+    gen_check_prompt_size(rendered)?
+    let prompt_ref = ref_hex(name_ref(plan.template))
+    let max_attempts = plan.max_attempts
+    GenContext {
+        plan: plan.clone()
+        provider: provider
+        branch: branch.clone()
+        signature: signature
+        prompt_ref: prompt_ref
+        rendered_prompt: rendered
+        ledger: llm_settle_new(provider, gen_token_ceiling, max_attempts)
+        previous: previous.clone()
+        at: at
+    }
+}
+
+/// The first state of a run: nothing judged, nothing refused, nothing in flight.
+pub fn gen_state_start(context: GenContext) -> GenState {
+    GenState {
+        attempts: 0
+        previous_error: .None
+        ledger: llm_settle_new(context.provider, gen_token_ceiling, context.plan.max_attempts)
+    }
+}
+
+/// The next thing to ask a provider, or the refusal that ends the run. The
+/// returned state carries the admitted slot, so `gen_submit` cannot settle a
+/// call that was never admitted.
+pub fn gen_request(context: GenContext, state: GenState) -> GenTurn fails { GenError } {
+    let number = state.attempts + 1
+    if number > context.plan.max_attempts {
+        fail GenError.Exhausted { limit: context.plan.max_attempts, reason: gen_reason_or(state.previous_error) }
+    }
+    let admitted = llm_settle_admit(state.ledger)
+    GenTurn {
+        request: GenRequest {
+            prompt: gen_prompt_with_feedback(context.rendered_prompt, state.previous_error)
+            number: number
+            previous_error: state.previous_error.clone()
+        }
+        state: GenState { attempts: state.attempts, previous_error: .None, ledger: admitted }
+    }
+}
+
+/// Judge one candidate. A rejection is a value that costs an attempt and feeds
+/// the sentence back to the provider; a budget refusal ends the run, because a
+/// run with no spending authority has nothing left to spend.
+pub fn gen_submit(context: GenContext, state: GenState, raw: str) -> GenStep {
+    match gen_judge(context, state.attempts + 1, raw) {
+        GenJudgement.Accepted { outcome } => {
+            try {
+                let settled = llm_settle_success(state.ledger, LlmUsage { input_tokens: 0, output_tokens: 0 })?
+                GenStep.Done { outcome: outcome, ledger: settled }
+            } catch {
+                e => GenStep.Faulted { error: gen_budget_error(e, context.provider), ledger: state.ledger }
+            }
+        }
+        GenJudgement.Rejected { reason } => {
+            try {
+                let released = llm_settle_failure(state.ledger)?
+                if llm_ctrl_retryable(reason) {
+                    GenStep.Continue {
+                        state: GenState {
+                            attempts: state.attempts + 1
+                            previous_error: .Some(reason.clone())
+                            ledger: released
+                        }
+                    }
+                } else {
+                    GenStep.Faulted { error: GenError.Terminal { reason: reason.clone() }, ledger: released }
+                }
+            } catch {
+                e => GenStep.Faulted { error: gen_budget_error(e, context.provider), ledger: state.ledger }
+            }
+        }
+    }
+}
+
+/// The whole synchronous driver: ask, take the next answer the provider gave,
+/// judge it, repeat. Answers are supplied up front because the decision logic
+/// holds no provider — the loop is a pure function of the answers it was given.
+pub fn gen_run(context: GenContext, answers: Vec<str>) -> GenOutcome fails { GenError } {
+    gen_loop(context, gen_state_start(context), answers, 0)?
+}
+
+priv fn gen_loop(
+    context: GenContext,
+    state: GenState,
+    answers: Vec<str>,
+    index: u64,
+) -> GenOutcome fails { GenError } {
+    let turn = gen_request(context, state)?
+    if index >= answers.len() {
+        let _ = llm_settle_failure(turn.state.ledger) catch {
+            e => fail GenError.BudgetRefused { detail: llm_settle_error_name(e, context.provider) }
+        }
+        fail GenError.Exhausted { limit: context.plan.max_attempts, reason: gen_reason_or(turn.request.previous_error) }
+    }
+    match gen_submit(context, turn.state, answers[index]) {
+        GenStep.Done { outcome, .. } => outcome
+        GenStep.Continue { state: next } => gen_loop(context, next, answers, index + 1)?
+        GenStep.Faulted { error, .. } => fail error
+    }
+}
+
+priv enum GenJudgement {
+    Accepted { outcome: GenOutcome }
+    Rejected { reason: str }
+}
+
+priv fn gen_judge(context: GenContext, number: u64, raw: str) -> GenJudgement {
+    try {
+        let source = gen_decode_candidate(raw, context.signature)?
+        let outcome = gen_admit_candidate(context, number, source)?
+        GenJudgement.Accepted { outcome: outcome }
+    } catch {
+        e => GenJudgement.Rejected { reason: gen_error_name(e) }
+    }
+}
+
+/// The one admitted path: parse, elaborate, infer, and sign a receipt over the
+/// definition's content ref. A candidate that does not verify never becomes an
+/// outcome, so no caller can mistake "the provider said so" for evidence.
+priv fn gen_admit_candidate(context: GenContext, number: u64, source: str) -> GenOutcome fails { GenError } {
+    let signer = new_signer("generation_loop", context.branch)
+    let name = match context.plan.target {
+        .Some(named) => named.clone()
+        .None => gen_fallback_target
+    }
+    let receipt = try {
+        verify_definition_source(name, source, default_eval_ctx(), default_type_cache(), signer, context.at)?
+    } catch {
+        VerifyError.ParseFailed(m) => fail GenError.VerificationFailed { detail: m.clone() }
+        VerifyError.ElaborateFailed(m) => fail GenError.VerificationFailed { detail: m.clone() }
+        VerifyError.TypeFailed(m) => fail GenError.VerificationFailed { detail: m.clone() }
+    }
+    let dependents_out = gen_dependents(context, receipt.content_ref)
+    GenOutcome {
+        attempts: number
+        prompt_ref: context.prompt_ref.clone()
+        rendered_prompt: context.rendered_prompt.clone()
+        subject_ref: ref_hex(receipt.content_ref)
+        inferred_type: receipt.inferred_type.clone()
+        evidence: receipt.evidence.clone()
+        dependents: dependents_out
+        target: context.plan.target.clone()
+    }
+}
+
+/// Every term in the read model that references the admitted target, one entry
+/// per referrer — the same list `patch.dependents` hands back, deduplicated
+/// because a caller can mention its dependency twice.
+priv fn gen_dependents(context: GenContext, target: DefinitionRef) -> Vec<DefinitionRef> {
+    let defs = Vec.new<DefinitionEntry>()
+    let i: u64 = 0
+    while i < context.previous.len() {
+        defs.push(context.previous[i].clone())
+        i += 1
+    }
+    let raw = dependents(defs, target)
+    let out = Vec.new<DefinitionRef>()
+    let j: u64 = 0
+    while j < raw.len() {
+        if !out.contains(raw[j]) {
+            out.push(raw[j])
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn gen_reason_or(previous_error: Option<str>) -> str {
+    match previous_error {
+        .Some(reason) => reason.clone()
+        .None => "no candidate was attempted"
+    }
+}
+
+priv fn gen_budget_error(e: LlmSettleError, provider: LlmCtrlProvider) -> GenError {
+    GenError.BudgetRefused { detail: llm_settle_error_name(e, provider) }
+}
+
+// ------------------------------------------------------------------- report
+
+/// Minimal JSON quoting for the fields a report carries: short refs, a type
+/// name, and a target identifier. Backslash and quote are escaped so a name
+/// cannot break the envelope; control bytes are refused by the plan that built
+/// the run, not by this renderer.
+pub fn gen_json_quote(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+/// The outcome as the one JSON object an operator (or the next tool) reads.
+pub fn gen_outcome_json(outcome: GenOutcome) -> str {
+    let target = match outcome.target {
+        .Some(name) => gen_json_quote(name)
+        .None => "null"
+    }
+    let refs = Vec.new<str>()
+    let i: u64 = 0
+    while i < outcome.dependents.len() {
+        refs.push(gen_json_quote(short_ref_hex(outcome.dependents[i])))
+        i += 1
+    }
+    let deps = std.text.join(refs, ",")
+    "{\"attempts\":${outcome.attempts},\"prompt_ref\":${gen_json_quote(outcome.prompt_ref)},\"target\":$target,\"subject_ref\":${gen_json_quote(outcome.subject_ref)},\"inferred_type\":${gen_json_quote(outcome.inferred_type)},\"evidence_id\":${gen_json_quote(evidence_id(outcome.evidence))},\"dependents\":[$deps]}"
+}
+
+// -------------------------------------------------------------------- tests
+
+priv fn gen_test_vars() -> Vec<GenVar> {
+    let v = Vec.new<GenVar>()
+    v.push(GenVar { key: "task", value: "add 20 and 22" })
+    v
+}
+
+priv fn gen_test_plan_vars(
+    template: str,
+    variables: Vec<GenVar>,
+    attempts: u64,
+    target: Option<str>,
+) -> GenPlan {
+    GenPlan {
+        template: template.clone()
+        variables: variables.clone()
+        signature: Type.Builtin(BuiltinType.IntType)
+        max_attempts: attempts
+        target: target.clone()
+    }
+}
+
+priv fn gen_test_plan(attempts: u64, target: Option<str>) -> GenPlan {
+    gen_test_plan_vars("Write {{signature}}: {{task}}", gen_test_vars(), attempts, target)
+}
+
+priv fn gen_test_ctx(plan: GenPlan) -> GenContext fails { GenError } {
+    gen_start(LlmCtrlProvider.Openai, plan, "main", false, Vec.new<DefinitionEntry>(), 1700000000)?
+}
+
+priv fn gen_test_requirement() -> Requirement {
+    Requirement { abilities: Vec.new<ReqElement>() }
+}
+
+priv fn gen_sig_refusal(text: str) -> str {
+    try {
+        let _ = gen_signature_type(text)?
+        "ok"
+    } catch {
+        e => gen_error_name(e)
+    }
+}
+
+priv fn gen_validate_refusal(plan: GenPlan) -> str {
+    try {
+        let _ = gen_validate_plan(plan)?
+        "ok"
+    } catch {
+        e => gen_error_name(e)
+    }
+}
+
+priv fn gen_decode_refusal(raw: str, sig: str) -> str {
+    try {
+        let _ = gen_decode_candidate(raw, sig)?
+        "ok"
+    } catch {
+        e => gen_error_name(e)
+    }
+}
+
+test "gen_signature_type parses the small vocabulary and refuses what it cannot mean" {
+    assert gen_sig_refusal("int") == "ok"
+    assert gen_sig_refusal(" list ") == "ok"
+    let scalar = try {
+        gen_signature_type("bool")?
+    } catch {
+        e => Type.Builtin(BuiltinType.IntType)
+    }
+    assert scalar == Type.Builtin(BuiltinType.BoolType)
+    let two = Vec.new<Type>()
+    two.push(Type.Builtin(BuiltinType.IntType))
+    two.push(Type.Builtin(BuiltinType.TextType))
+    let fn_type = try {
+        gen_signature_type("(int, string) -> bool")?
+    } catch {
+        e => Type.Builtin(BuiltinType.IntType)
+    }
+    assert fn_type == Type.Fn {
+        params: two
+        result: Type.Builtin(BuiltinType.BoolType)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    // Zero parameters is still a function, not a scalar.
+    let thunk = try {
+        gen_signature_type("() -> int")?
+    } catch {
+        e => Type.Builtin(BuiltinType.IntType)
+    }
+    assert thunk == Type.Fn {
+        params: Vec.new<Type>()
+        result: Type.Builtin(BuiltinType.IntType)
+        reqs: gen_test_requirement()
+    }
+    assert gen_sig_refusal("widget").contains("received widget")
+    assert gen_sig_refusal("int -> int").contains("parameters must be parenthesized")
+    // The arity ceiling has one owner: the check and the sentence read it.
+    let many = "("
+    let i: u64 = 0
+    while i < 9 {
+        if i > 0 {
+            many = "$many, "
+        }
+        many = "${many}int"
+        i += 1
+    }
+    many = "$many) -> int"
+    assert gen_sig_refusal(many).contains("exceeds 8 parameters")
+    assert gen_signature_text(Type.Builtin(BuiltinType.IntType)) == "Int"
+}
+
+test "gen_validate_plan refuses every way a plan can be wrong" {
+    assert gen_validate_refusal(gen_test_plan(3, .Some("inc"))) == "ok"
+    assert gen_validate_refusal(gen_test_plan(0, .None)).contains("between 1 and 8")
+    assert gen_validate_refusal(gen_test_plan(9, .None)).contains("between 1 and 8")
+    assert gen_validate_refusal(gen_test_plan_vars("  ", gen_test_vars(), 3, .None)) == "generation prompt template is empty"
+    assert gen_validate_refusal(gen_test_plan(3, .Some("  "))) == "generation target is empty"
+    let reserved = Vec.new<GenVar>()
+    reserved.push(GenVar { key: "signature", value: "Int" })
+    assert gen_validate_refusal(gen_test_plan_vars("tmpl", reserved, 3, .None)).contains("signature is reserved")
+}
+
+test "gen_render_prompt fills the signature and every variable, leaving unknown placeholders" {
+    let rendered = gen_render_prompt("sig={{signature}} body={{task}} raw={{nope}}", gen_test_vars(), "Int")
+    assert rendered == "sig=Int body=add 20 and 22 raw={{nope}}"
+    assert gen_render_prompt("keep {{}}", gen_test_vars(), "Int") == "keep {{}}"
+}
+
+test "gen_check_prompt_size refuses a prompt past the byte ceiling" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= gen_max_prompt_bytes {
+        b.push_byte(97)
+        i += 1
+    }
+    let big = try {
+        b.to_str()?
+    } catch {
+        e => ""
+    }
+    let refused = try {
+        let _ = gen_check_prompt_size(big)?
+        false
+    } catch {
+        e => gen_error_name(e).contains("exceeds 65536 bytes")
+    }
+    assert refused
+    let fine = try {
+        let _ = gen_check_prompt_size("small")?
+        true
+    } catch {
+        e => false
+    }
+    assert fine
+}
+
+test "gen_decode_candidate accepts one closed envelope and refuses every way out of it" {
+    let good = "{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}"
+    let decoded = try {
+        gen_decode_candidate(good, "Int")?
+    } catch {
+        e => "<refused>"
+    }
+    assert decoded == "(+ 20 22)"
+    // Whitespace, field order, and escaped text are the same envelope.
+    assert gen_decode_refusal(" { \"signature\" : \"Int\" , \"source\" : \"(+ 1 2)\" } ", "Int") == "ok"
+    assert gen_decode_refusal("{\"source\":\"(text \\\"hi\\\")\",\"signature\":\"Int\"}", "Int") == "ok"
+    assert gen_decode_refusal("[]", "Int").contains("must be a JSON object")
+    assert gen_decode_refusal("{\"source\":\"x\"}", "Int").contains("missing signature")
+    assert gen_decode_refusal("{\"signature\":\"Int\"}", "Int").contains("missing source")
+    assert gen_decode_refusal("{\"source\":\"x\",\"signature\":\"Int\",\"branch\":\"main\"}", "Int").contains("must contain only source and signature")
+    assert gen_decode_refusal("{\"source\":1,\"signature\":\"Int\"}", "Int").contains("must be a JSON object")
+    assert gen_decode_refusal("{\"source\":\"x\",\"signature\":\"Bool\"}", "Int").contains("does not match the prompt")
+    assert gen_decode_refusal("{\"source\":\"  \",\"signature\":\"Int\"}", "Int").contains("source is empty")
+    assert gen_decode_refusal("{\"source\":\"x\",\"signature\":\"Int\"} tail", "Int").contains("must be a JSON object")
+    assert gen_decode_refusal("{\"source\":\"(a\\u0041)\",\"signature\":\"Int\"}", "Int").contains("unsupported escape")
+}
+
+test "gen_run admits a verified candidate and signs its receipt" {
+    let ctx = gen_test_ctx(gen_test_plan(3, .Some("inc")))?
+    let answers = Vec.new<str>()
+    answers.push("{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}")
+    let outcome = gen_run(ctx, answers)?
+    assert outcome.attempts == 1
+    assert outcome.inferred_type == "Int"
+    assert outcome.subject_ref == outcome.evidence.subject
+    assert outcome.evidence.kind == Kind.Test
+    assert outcome.evidence.verdict == "pass"
+    assert outcome.dependents.len() == 0
+    // The receipt is a real one: this branch's signer verifies it, another does not.
+    assert verify(new_signer("generation_loop", "main"), outcome.evidence)
+    assert verify(new_signer("generation_loop", "other"), outcome.evidence) == false
+    assert outcome.prompt_ref == ref_hex(name_ref("Write {{signature}}: {{task}}"))
+}
+
+test "gen_run retries a rejected candidate and admits the corrected one" {
+    let ctx = gen_test_ctx(gen_test_plan(3, .Some("inc")))?
+    let answers = Vec.new<str>()
+    answers.push("{\"source\":\"\",\"signature\":\"Int\"}")
+    answers.push("{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}")
+    let outcome = gen_run(ctx, answers)?
+    assert outcome.attempts == 2
+    assert outcome.inferred_type == "Int"
+
+    // A candidate that parses but does not type-check is the same kind of refusal.
+    let ctx2 = gen_test_ctx(gen_test_plan(3, .Some("bad")))?
+    let answers2 = Vec.new<str>()
+    answers2.push("{\"source\":\"(+ 1 (text))\",\"signature\":\"Int\"}")
+    answers2.push("{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}")
+    let outcome2 = gen_run(ctx2, answers2)?
+    assert outcome2.attempts == 2
+    assert outcome2.inferred_type == "Int"
+}
+
+test "gen_request admits one call and gen_submit releases it on a rejection" {
+    let ctx = gen_test_ctx(gen_test_plan(3, .Some("inc")))?
+    let turn = gen_request(ctx, gen_state_start(ctx))?
+    assert turn.request.number == 1
+    assert turn.request.previous_error == .None
+    assert turn.state.ledger.in_flight == 1
+    let step = gen_submit(ctx, turn.state, "{\"source\":\"\",\"signature\":\"Int\"}")
+    match step {
+        GenStep.Continue { state } => {
+            assert state.attempts == 1
+            assert state.ledger.in_flight == 0
+            assert state.ledger.failed_calls == 1
+            assert state.ledger.budget.used_calls == 0
+            let next = gen_request(ctx, state)?
+            assert next.request.number == 2
+            assert next.request.prompt.contains("The previous candidate was rejected:")
+            assert next.request.prompt.contains("generation candidate source is empty")
+        }
+        GenStep.Done { outcome, ledger } => assert false
+        GenStep.Faulted { error, ledger } => assert false
+    }
+}
+
+test "gen_submit settles an admitted candidate and keeps the slot honest" {
+    let ctx = gen_test_ctx(gen_test_plan(3, .Some("inc")))?
+    let turn = gen_request(ctx, gen_state_start(ctx))?
+    let step = gen_submit(ctx, turn.state, "{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}")
+    match step {
+        GenStep.Done { outcome, ledger } => {
+            assert outcome.attempts == 1
+            assert ledger.in_flight == 0
+            assert ledger.ok_calls == 1
+            assert ledger.budget.used_calls == 1
+        }
+        GenStep.Continue { state } => assert false
+        GenStep.Faulted { error, ledger } => assert false
+    }
+    // A malformed answer is refused and its attempt is spent.
+    let turn2 = gen_request(ctx, gen_state_start(ctx))?
+    match gen_submit(ctx, turn2.state, "not json at all") {
+        GenStep.Continue { state } => {
+            assert state.attempts == 1
+            assert state.ledger.failed_calls == 1
+            assert state.ledger.in_flight == 0
+        }
+        GenStep.Done { outcome, ledger } => assert false
+        GenStep.Faulted { error, ledger } => assert false
+    }
+}
+
+test "gen_run exhausts at the ceiling and gen_start refuses an untrusted profile" {
+    let ctx = gen_test_ctx(gen_test_plan(2, .Some("inc")))?
+    let answers = Vec.new<str>()
+    answers.push("{\"source\":\"\",\"signature\":\"Int\"}")
+    answers.push("{\"source\":\"\",\"signature\":\"Int\"}")
+    answers.push("{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}")
+    let refused = try {
+        let _ = gen_run(ctx, answers)?
+        false
+    } catch {
+        e => gen_error_name(e).contains("generation exhausted 2 attempts")
+    }
+    assert refused
+
+    // A provider that returned nothing at all is exhaustion, not a crash.
+    let silent = gen_test_ctx(gen_test_plan(2, .None))?
+    let empty = Vec.new<str>()
+    let silent_refused = try {
+        let _ = gen_run(silent, empty)?
+        false
+    } catch {
+        e => gen_error_name(e).contains("no candidate was attempted")
+    }
+    assert silent_refused
+
+    let untrusted = try {
+        let _ = gen_start(LlmCtrlProvider.Openai, gen_test_plan(2, .None), "main", true, Vec.new<DefinitionEntry>(), 1700000000)?
+        false
+    } catch {
+        e => gen_error_name(e).contains("untrusted profile cannot write")
+    }
+    assert untrusted
+}
+
+test "gen_outcome_json carries attempts, target, receipt id, and dependents" {
+    let ctx = gen_test_ctx(gen_test_plan(3, .Some("inc")))?
+    let answers = Vec.new<str>()
+    answers.push("{\"source\":\"(+ 20 22)\",\"signature\":\"Int\"}")
+    let outcome = gen_run(ctx, answers)?
+    let text = gen_outcome_json(outcome)
+    assert text.contains("\"attempts\":1")
+    assert text.contains("\"target\":\"inc\"")
+    assert text.contains("\"inferred_type\":\"Int\"")
+    assert text.contains("\"dependents\":[]")
+    assert text.contains("\"evidence_id\":\"")
+    assert text.starts_with("{")
+    assert text.ends_with("}")
+}
+
+test "gen_error_name renders the Gleam sentences verbatim" {
+    assert gen_error_name(GenError.UnknownArgument) == "agent_generate: unknown argument; expected template, variables, signature, max_attempts, target"
+    assert gen_error_name(GenError.MissingString { field: "template" }) == "agent_generate: missing string argument: template"
+    assert gen_error_name(GenError.Exhausted { limit: 1, reason: "no candidate was attempted" }) == "generation exhausted 1 attempt: no candidate was attempted"
+    assert gen_error_name(GenError.Exhausted { limit: 3, reason: "bad" }) == "generation exhausted 3 attempts: bad"
+    assert gen_error_name(GenError.CandidateSourceTooLarge { limit: gen_max_source_bytes, got: 262145 }) == "generation candidate source exceeds 262144 bytes (got 262145)"
+    let fields = Vec.new<str>()
+    fields.push("template")
+    fields.push("variables")
+    fields.push("signature")
+    fields.push("max_attempts")
+    fields.push("target")
+    assert gen_plan_fields_ok(fields)
+    let bad = Vec.new<str>()
+    bad.push("template")
+    bad.push("branch")
+    assert gen_plan_fields_ok(bad) == false
+}

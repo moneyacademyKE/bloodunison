@@ -1,0 +1,711 @@
+namespace bloodunison
+
+// Minimal LSP core ported from gleamunison/{lsp_types,lsp_frame}.gleam plus
+// the core hover and diagnostics handlers from lsp.gleam / lsp_features.gleam.
+//
+// Deliberate divergences from the Gleam originals:
+//   * Gleam decodes params with gleam/dynamic decoders at every call site.
+//     Blood has no decoder combinators, so `lsp_parse_message` decodes the
+//     protocol frame once at the boundary into an `LspMessage` value; every
+//     handler below is pure data in, reply text out.
+//   * Gleam's `dict.Dict(String, String)` document store becomes a
+//     `Map<str, str>`. `text_document` returning `#(uri, dynamic)` collapses
+//     into plain fields on `LspMessage` (uri + position): Blood has no dynamic
+//     value to hand around.
+//   * Hover's type answer reuses `elaborate_term` / `infer_term` rather than
+//     `elab.elaborate_unit`: bloodunison has no unit/def table, so a name's
+//     type is read off the surface `let` binder's value expression, which is
+//     the one place its type is written down in a bloodunison document.
+//   * Diagnostics carry no span for elaboration/type errors: the span-carrying
+//     wrapper is not matched on here, so those land at 0:0 with the
+//     elaborator's own sentence. Parse errors keep their honest 1-based span,
+//     converted to LSP's 0-based convention at this edge.
+
+@derive(Eq)
+pub struct LspDiagnostic {
+    pub line: u64
+    pub col: u64
+    pub message: str
+}
+
+@derive(Eq)
+pub struct LspState {
+    pub docs: Map<str, str>
+}
+
+pub fn lsp_new_state() -> LspState {
+    LspState { docs: Map.new<str, str>() }
+}
+
+pub fn lsp_open_doc(state: LspState, uri: str, text: str) -> LspState {
+    let docs = state.docs.clone()
+    docs.insert(uri.clone(), text.clone())
+    LspState { docs: docs }
+}
+
+pub fn lsp_doc_text(state: LspState, uri: str) -> str {
+    match state.docs.lookup(uri) {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+}
+
+/// One protocol frame, already decoded. `id` keeps the raw JSON text so a
+/// response can echo it untouched; "" marks a notification. `line`/`col` are
+/// i64 with -1 for "absent" because 0 is a real position.
+@derive(Eq)
+pub struct LspMessage {
+    pub id: str
+    pub method: str
+    pub uri: str
+    pub line: i64
+    pub col: i64
+    pub text: str
+}
+
+@derive(Eq)
+pub struct LspHandled {
+    pub replies: Vec<str>
+    pub state: LspState
+}
+
+/// A var occurrence and the span it was parsed at (1-based, like Span).
+@derive(Eq)
+pub struct LspSymbol {
+    pub name: str
+    pub span: Span
+}
+
+// ── Wire: JSON in, JSON out ────────────────────────────────────────────────
+
+priv fn lsp_json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+pub fn lsp_respond(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+pub fn lsp_error_response(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${lsp_json_quote(message)}}}"
+}
+
+// ── Framing: Content-Length measures UTF-8 bytes ───────────────────────────
+
+pub const lsp_max_header_bytes: u64 = 8192
+
+pub const lsp_max_body_bytes: u64 = 1_048_576
+
+pub fn lsp_encode_frame(body: str) -> str {
+    let n = std.bytes.of_str(body).len()
+    "Content-Length: $n\r\n\r\n$body"
+}
+
+priv fn lsp_colon_index(line: str) -> Option<u64> {
+    try {
+        Option.Some(line.find(":")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+/// The single Content-Length of a header block, or None when it is missing,
+/// repeated, unparseable, or out of range. A line with no colon is not a
+/// header line — the block is malformed and says None.
+pub fn lsp_content_length(headers: str) -> Option<u64> {
+    if headers.len() > lsp_max_header_bytes {
+        return .None
+    }
+    let lines = headers.split("\r\n")
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let idx = match lsp_colon_index(line.clone()) {
+            .Some(k) => k
+            .None => return .None
+        }
+        if idx < line.len() {
+            let name = line[0..idx].trim()
+            if std.text.lower(name.clone()) == "content-length" {
+                if found is .Some(_) {
+                    return .None
+                }
+                let raw_len = line[idx + 1 .. line.len()].trim()
+                let n: u64 = try {
+                    std.num.parse_u64(raw_len)?
+                } catch {
+                    _ => return .None
+                }
+                if n > lsp_max_body_bytes {
+                    return .None
+                }
+                found = .Some(n)
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+// ── Message decoding (the boundary) ────────────────────────────────────────
+
+priv fn lsp_cursor_str(c: std.json.Cursor, key: str) -> str {
+    try {
+        c.str_or(key, "")?
+    } catch {
+        _ => ""
+    }
+}
+
+priv fn lsp_field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn lsp_cursor_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let sub = try {
+        c.field(key)?
+    } catch {
+        _ => return .None
+    }
+    try {
+        .Some(sub.as_u64()?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Decode one JSON-RPC frame into the facts the handlers need. Anything the
+/// frame omits reads as its absent form ("" / -1); a frame with no method is
+/// not a message at all.
+pub fn lsp_parse_message(body: str) -> Option<LspMessage> {
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let method = try {
+        cur.str_or("method", "")?
+    } catch {
+        _ => return .None
+    }
+    if method.is_empty() {
+        return .None
+    }
+    let id = try {
+        if cur.opt_field("id")? is .Some(id_c) {
+            std.text.from_utf8_slice(id_c.raw()?)?
+        } else {
+            ""
+        }
+    } catch {
+        _ => ""
+    }
+    let params = lsp_field_cursor(cur, "params")
+    if params is .Some(p) {
+        let uri = match lsp_field_cursor(p, "textDocument") {
+            .Some(d) => lsp_cursor_str(d, "uri")
+            .None => ""
+        }
+        let line = match lsp_field_cursor(p, "position") {
+            .Some(pos) => match lsp_cursor_u64(pos, "line") {
+                .Some(n) => n.to_i64()
+                .None => -1
+            }
+            .None => -1
+        }
+        let col = match lsp_field_cursor(p, "position") {
+            .Some(pos) => match lsp_cursor_u64(pos, "character") {
+                .Some(n) => n.to_i64()
+                .None => -1
+            }
+            .None => -1
+        }
+        let text = match lsp_field_cursor(p, "textDocument") {
+            .Some(d) => lsp_cursor_str(d.clone(), "text")
+            .None => ""
+        }
+        return .Some(LspMessage {
+            id: id.clone()
+            method: method.clone()
+            uri: uri
+            line: line
+            col: col
+            text: text
+        })
+    }
+    .Some(LspMessage {
+        id: id.clone()
+        method: method.clone()
+        uri: ""
+        line: -1
+        col: -1
+        text: ""
+    })
+}
+
+// ── Diagnostics ────────────────────────────────────────────────────────────
+
+priv fn lsp_zero_based(n: u64) -> u64 {
+    if n > 0 {
+        n - 1
+    } else {
+        0
+    }
+}
+
+/// Parse + elaborate + infer a document, returning one diagnostic per error.
+/// Pure: no compilation, no loading, no handlers. A well-typed document says
+/// nothing at all.
+pub fn lsp_diagnose(source: str) -> Vec<LspDiagnostic> {
+    let out = Vec.new<LspDiagnostic>()
+    let surf = try {
+        parse_string(source)?
+    } catch {
+        ParseError { message, span } => {
+            out.push(LspDiagnostic {
+                line: lsp_zero_based(span.line)
+                col: lsp_zero_based(span.col)
+                message: message.clone()
+            })
+            return out
+        }
+    }
+    let elab = try {
+        elaborate_term(surf, default_eval_ctx())?
+    } catch {
+        e => {
+            out.push(LspDiagnostic { line: 0, col: 0, message: describe(e) })
+            return out
+        }
+    }
+    let _ = try {
+        infer_term(elab.term, default_type_cache())?
+    } catch {
+        e => {
+            out.push(LspDiagnostic { line: 0, col: 0, message: describe_inference_error(e) })
+            return out
+        }
+    }
+    out
+}
+
+/// The `textDocument/publishDiagnostics` notification for one document.
+pub fn lsp_publish(uri: str, diagnostics: Vec<LspDiagnostic>) -> str {
+    let items = Vec.new<str>()
+    let i: u64 = 0
+    while i < diagnostics.len() {
+        let d = diagnostics[i]
+        items.push(
+            "{\"range\":{\"start\":{\"line\":${d.line},\"character\":${d.col}},\"end\":{\"line\":${d.line},\"character\":${d.col + 1}},\"severity\":1,\"message\":${lsp_json_quote(d.message.clone())}}",
+        )
+        i += 1
+    }
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${lsp_json_quote(uri)},\"diagnostics\":[${std.text.join(items, ",")}]}}"
+}
+
+// ── Hover ──────────────────────────────────────────────────────────────────
+
+/// The symbol under a 0-based position: parse the doc, walk the SLoc spans,
+/// and take the first var whose span covers the point. Spans are 1-based and
+/// point at the name's first character; the name's length gives the extent.
+pub fn lsp_symbol_under(text: str, line0: u64, col0: u64) -> Option<str> {
+    let surf = try {
+        parse_string(text)?
+    } catch {
+        _ => return .None
+    }
+    let vars = Vec.new<LspSymbol>()
+    lsp_collect_vars(surf, mut vars)
+    let line = line0 + 1
+    let col = col0 + 1
+    let i: u64 = 0
+    while i < vars.len() {
+        let s = vars[i]
+        let width = s.name.len()
+        if s.span.line == line && col >= s.span.col && col < s.span.col + width {
+            return .Some(s.name.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn lsp_collect_all(items: Vec<SurfaceTerm>, mut acc: Vec<LspSymbol>) {
+    let i: u64 = 0
+    while i < items.len() {
+        lsp_collect_vars(items[i], mut acc)
+        i += 1
+    }
+}
+
+priv fn lsp_collect_params(params: Vec<LabeledParam>, mut acc: Vec<LspSymbol>) {
+    let i: u64 = 0
+    while i < params.len() {
+        lsp_collect_vars(params[i].term, mut acc)
+        i += 1
+    }
+}
+
+priv fn lsp_collect_case(c: SCase, mut acc: Vec<LspSymbol>) {
+    match c.guard {
+        .Some(g) => lsp_collect_vars(g, mut acc)
+        .None => ()
+    }
+    lsp_collect_vars(c.body, mut acc)
+}
+
+priv fn lsp_collect_vars(term: SurfaceTerm, mut acc: Vec<LspSymbol>) {
+    match term {
+        SurfaceTerm.SLoc { inner, span } => {
+            if inner is SurfaceTerm.SVar(name) {
+                acc.push(LspSymbol { name: name.clone(), span: span })
+            }
+            lsp_collect_vars(inner, mut acc)
+        }
+        SurfaceTerm.SApply { function, arg } => {
+            lsp_collect_vars(function, mut acc)
+            lsp_collect_vars(arg, mut acc)
+        }
+        SurfaceTerm.SList(items) => lsp_collect_all(items, mut acc)
+        SurfaceTerm.SLet { value, body, .. } => {
+            lsp_collect_vars(value, mut acc)
+            lsp_collect_vars(body, mut acc)
+        }
+        SurfaceTerm.SLambda { body, .. } => lsp_collect_vars(body, mut acc)
+        SurfaceTerm.SLabeledFn { params, body } => {
+            lsp_collect_params(params, mut acc)
+            lsp_collect_vars(body, mut acc)
+        }
+        SurfaceTerm.SMatch { scrutinee, cases } => {
+            lsp_collect_vars(scrutinee, mut acc)
+            let i: u64 = 0
+            while i < cases.len() {
+                lsp_collect_case(cases[i], mut acc)
+                i += 1
+            }
+        }
+        SurfaceTerm.SDo { args, .. } => lsp_collect_all(args, mut acc)
+        SurfaceTerm.SHandle { computation, handler, .. } => {
+            lsp_collect_vars(computation, mut acc)
+            lsp_collect_vars(handler, mut acc)
+        }
+        SurfaceTerm.SConstruct { args, .. } => lsp_collect_all(args, mut acc)
+        SurfaceTerm.SUse { call, body, .. } => {
+            lsp_collect_vars(call, mut acc)
+            lsp_collect_vars(body, mut acc)
+        }
+        SurfaceTerm.SGuardGuard(inner) => lsp_collect_vars(inner, mut acc)
+        _ => ()
+    }
+}
+
+/// The value expression a `let` binds `name` to, innermost-first.
+priv fn lsp_let_value_of(term: SurfaceTerm, name: str) -> Option<SurfaceTerm> {
+    match term {
+        SurfaceTerm.SLoc { inner, .. } => lsp_let_value_of(inner, name)
+        SurfaceTerm.SLet { name: binder, value, body } => {
+            if binder == name {
+                return .Some(value.clone())
+            }
+            if lsp_let_value_of(value, name) is .Some(found) {
+                return .Some(found)
+            }
+            lsp_let_value_of(body, name)
+        }
+        SurfaceTerm.SApply { function, arg } => {
+            if lsp_let_value_of(function, name) is .Some(found) {
+                return .Some(found)
+            }
+            lsp_let_value_of(arg, name)
+        }
+        SurfaceTerm.SLambda { body, .. } => lsp_let_value_of(body, name),
+        SurfaceTerm.SLabeledFn { body, .. } => lsp_let_value_of(body, name),
+        SurfaceTerm.SUse { call, body, .. } => {
+            if lsp_let_value_of(call, name) is .Some(found) {
+                return .Some(found)
+            }
+            lsp_let_value_of(body, name)
+        }
+        SurfaceTerm.SHandle { computation, handler, .. } => {
+            if lsp_let_value_of(computation, name) is .Some(found) {
+                return .Some(found)
+            }
+            lsp_let_value_of(handler, name)
+        }
+        SurfaceTerm.SList(items) => lsp_let_in_all(items, name),
+        SurfaceTerm.SDo { args, .. } => lsp_let_in_all(args, name),
+        SurfaceTerm.SConstruct { args, .. } => lsp_let_in_all(args, name),
+        SurfaceTerm.SMatch { scrutinee, cases } => {
+            if lsp_let_value_of(scrutinee, name) is .Some(found) {
+                return .Some(found)
+            }
+            let i: u64 = 0
+            while i < cases.len() {
+                if lsp_let_value_of(cases[i].body, name) is .Some(found) {
+                    return .Some(found)
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn lsp_let_in_all(items: Vec<SurfaceTerm>, name: str) -> Option<SurfaceTerm> {
+    let i: u64 = 0
+    while i < items.len() {
+        if lsp_let_value_of(items[i], name) is .Some(found) {
+            return .Some(found)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The inferred type of a `let`-bound name, when the document parses and the
+/// bound value elaborates and infers. None means the caller answers with the
+/// name alone — a partial answer beats none.
+pub fn lsp_hover_type(text: str, name: str) -> Option<str> {
+    let surf = try {
+        parse_string(text)?
+    } catch {
+        _ => return .None
+    }
+    if lsp_let_value_of(surf, name) is .Some(value) {
+        let elab = try {
+            elaborate_term(value, default_eval_ctx())?
+        } catch {
+            _ => return .None
+        }
+        let typ = try {
+            infer_term(elab.term, default_type_cache())?
+        } catch {
+            _ => return .None
+        }
+        return .Some(pretty_print(typ))
+    }
+    .None
+}
+
+pub fn lsp_hover_reply(msg: LspMessage, state: LspState) -> Vec<str> {
+    let out = Vec.new<str>()
+    if msg.id.is_empty() {
+        return out
+    }
+    if msg.line < 0 || msg.col < 0 {
+        out.push(lsp_respond(msg.id.clone(), "null"))
+        return out
+    }
+    let text = if msg.uri.is_empty() {
+        msg.text.clone()
+    } else {
+        let stored = lsp_doc_text(state, msg.uri.clone())
+        if stored.is_empty() {
+            msg.text.clone()
+        } else {
+            stored
+        }
+    }
+    match lsp_symbol_under(text.clone(), msg.line.to_u64(), msg.col.to_u64()) {
+        .None => out.push(lsp_respond(msg.id.clone(), "null"))
+        .Some(name) => {
+            let body = match lsp_hover_type(text, name.clone()) {
+                .Some(t) => "```bloodunison\n${name} : $t\n```"
+                .None => name.clone()
+            }
+            out.push(
+                lsp_respond(
+                    msg.id.clone(),
+                    "{\"contents\":{\"kind\":\"markdown\",\"value\":${lsp_json_quote(body)}}}",
+                ),
+            )
+        }
+    }
+    out
+}
+
+// ── One verb in, replies + state out ───────────────────────────────────────
+
+pub fn lsp_handle_message(body: str, state: LspState) -> LspHandled {
+    let replies = Vec.new<str>()
+    let msg_opt = lsp_parse_message(body)
+    if msg_opt is .None {
+        return LspHandled { replies: replies, state: state.clone() }
+    }
+    let msg = match msg_opt {
+        .Some(m) => m.clone()
+        .None => return LspHandled { replies: replies, state: state.clone() }
+    }
+    if msg.method == "textDocument/didOpen" || msg.method == "textDocument/didChange" {
+        replies.push(lsp_publish(msg.uri.clone(), lsp_diagnose(msg.text.clone())))
+        if msg.uri.is_empty() {
+            return LspHandled { replies: replies, state: state.clone() }
+        }
+        return LspHandled {
+            replies: replies
+            state: lsp_open_doc(state, msg.uri.clone(), msg.text.clone())
+        }
+    }
+    if msg.method == "textDocument/hover" {
+        let hovered = lsp_hover_reply(msg.clone(), state.clone())
+        let i: u64 = 0
+        while i < hovered.len() {
+            replies.push(hovered[i].clone())
+            i += 1
+        }
+        return LspHandled { replies: replies, state: state.clone() }
+    }
+    if !msg.id.is_empty() {
+        replies.push(lsp_error_response(msg.id.clone(), -32601, "Method not found"))
+    }
+    LspHandled { replies: replies, state: state.clone() }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────
+
+test "lsp frame encodes a UTF-8 byte length and reads back" {
+    let body = "{\"t\":\"héllo\"}"
+    let framed = lsp_encode_frame(body)
+    assert framed.starts_with("Content-Length: ")
+    let i: u64 = try {
+        framed.find("\r\n\r\n")?
+    } catch {
+        std.NotFound { .. } => {
+            assert false
+            0
+        }
+    }
+    let headers = framed[0..i]
+    let bytes = std.bytes.of_str(body).len()
+    assert lsp_content_length(headers) == .Some(bytes)
+    assert framed[i + 4 .. framed.len()] == body
+}
+
+test "lsp content_length rejects duplicates, oversize bodies, and stray lines" {
+    assert lsp_content_length("Content-Length: 5") == .Some(5)
+    assert lsp_content_length("content-length: 0") == .Some(0)
+    assert lsp_content_length("Content-Type: x\r\nContent-Length: 12") == .Some(12)
+    assert lsp_content_length("Content-Length: 5\r\nContent-Length: 6") == .None
+    assert lsp_content_length("Content-Length: 1048577") == .None
+    assert lsp_content_length("Host: example") == .None
+    assert lsp_content_length("nonsense") == .None
+    let huge = "Content-Length: 1"
+    let i: u64 = 0
+    while i < 9000 {
+        huge = "$huge "
+        i += 1
+    }
+    assert lsp_content_length(huge) == .None
+}
+
+test "lsp diagnose is silent on a well-typed document and 0-based on a parse error" {
+    assert lsp_diagnose("(+ 20 22)").len() == 0
+    assert lsp_diagnose("(let x 42 (+ x 1))").len() == 0
+    let bad = lsp_diagnose("(let x")
+    assert bad.len() == 1
+    assert bad[0].message.contains("Unclosed")
+    assert bad[0].line == 0
+    let empty = lsp_diagnose("")
+    assert empty.len() == 1
+    assert empty[0].message == "Empty input"
+}
+
+test "lsp diagnose surfaces a type mismatch as one diagnostic" {
+    let diags = lsp_diagnose("(+ 1 \"nope\")")
+    assert diags.len() == 1
+    assert diags[0].message.contains("expected")
+}
+
+test "lsp publish frames a diagnostics notification with a 0-based range" {
+    let d = Vec.new<LspDiagnostic>()
+    d.push(LspDiagnostic { line: 2, col: 4, message: "bad" })
+    let out = lsp_publish("file:///a.blood", d)
+    assert out.contains("\"method\":\"textDocument/publishDiagnostics\"")
+    assert out.contains("\"uri\":\"file:///a.blood\"")
+    assert out.contains("\"start\":{\"line\":2,\"character\":4}")
+    assert out.contains("\"end\":{\"line\":2,\"character\":5}")
+    assert out.contains("\"message\":\"bad\"")
+    assert out.contains("\"severity\":1")
+}
+
+test "lsp parse_message decodes id, method, uri, and position" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.blood\"},\"position\":{\"line\":3,\"character\":13}}}"
+    match lsp_parse_message(body) {
+        .None => assert false
+        .Some(msg) => {
+            assert msg.id == "7"
+            assert msg.method == "textDocument/hover"
+            assert msg.uri == "file:///a.blood"
+            assert msg.line == 3
+            assert msg.col == 13
+        }
+    }
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.blood\",\"text\":\"42\"}}}"
+    match lsp_parse_message(note) {
+        .None => assert false
+        .Some(msg) => {
+            assert msg.id == ""
+            assert msg.text == "42"
+            assert msg.line == -1
+        }
+    }
+    assert lsp_parse_message("{}") is .None
+}
+
+test "lsp state keeps the documents the client opened" {
+    let state = lsp_new_state()
+    assert lsp_doc_text(state.clone(), "file:///a.blood") == ""
+    let opened = lsp_open_doc(state, "file:///a.blood", "42")
+    assert lsp_doc_text(opened.clone(), "file:///a.blood") == "42"
+    let updated = lsp_open_doc(opened, "file:///a.blood", "43")
+    assert lsp_doc_text(updated, "file:///a.blood") == "43"
+}
+
+test "lsp_symbol_under finds the var whose span covers the position" {
+    let src = "(let x 42 (+ x 1))"
+    assert lsp_symbol_under(src, 0, 13) == .Some("x")
+    assert lsp_symbol_under(src, 0, 3) == .None
+    assert lsp_symbol_under("(let x", 0, 5) == .None
+}
+
+test "lsp_hover_type answers a let binder's value type and none otherwise" {
+    assert lsp_hover_type("(let x 42 (+ x 1))", "x") == .Some("Int")
+    assert lsp_hover_type("(let s \"hi\" s)", "s") == .Some("Text")
+    assert lsp_hover_type("(let x 42 (+ x 1))", "nope") == .None
+    assert lsp_hover_type("(let x", "x") == .None
+}
+
+test "lsp hover answers a type for a let binder and null for nothing under the cursor" {
+    let open = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///d.blood\",\"text\":\"(let x 42 (+ x 1))\"}}}"
+    let handled = lsp_handle_message(open, lsp_new_state())
+    assert handled.replies.len() == 1
+    assert handled.replies[0].contains("textDocument/publishDiagnostics")
+    assert handled.replies[0].contains("\"diagnostics\":[]")
+
+    let hover = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///d.blood\"},\"position\":{\"line\":0,\"character\":13}}}"
+    let answered = lsp_handle_message(hover, handled.state.clone())
+    assert answered.replies.len() == 1
+    assert answered.replies[0].contains("x : Int")
+    assert answered.replies[0].contains("\"kind\":\"markdown\"")
+
+    let miss = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///d.blood\"},\"position\":{\"line\":0,\"character\":3}}}"
+    let nothing = lsp_handle_message(miss, handled.state.clone())
+    assert nothing.replies.len() == 1
+    assert nothing.replies[0].contains("\"result\":null")
+
+    let unknown = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{}}"
+    let refused = lsp_handle_message(unknown, handled.state)
+    assert refused.replies.len() == 1
+    assert refused.replies[0].contains("-32601")
+}
+
+test "lsp hover falls back to a name-only answer when the type is unavailable" {
+    let hover = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"text\":\"(lam (y) (let x 1 y))\"},\"position\":{\"line\":0,\"character\":18}}}"
+    let handled = lsp_handle_message(hover, lsp_new_state())
+    assert handled.replies.len() == 1
+    assert handled.replies[0].contains("\"kind\":\"markdown\"")
+    assert handled.replies[0].contains("value\":\"y\"")
+}

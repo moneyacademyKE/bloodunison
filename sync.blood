@@ -1,0 +1,121 @@
+namespace bloodunison
+
+/// Pull-based content-addressed sync protocol ported from
+/// gleamunison/{sync_types,sync}.gleam, composing store.blood for CAS integrity.
+@derive(Eq)
+pub struct SyncChunk {
+    pub expected_ref: DefinitionRef
+    pub body: str
+}
+
+@derive(Eq)
+pub enum SyncError {
+    InvalidWireRef(str)
+    HashConflict { expected: str, actual: str }
+    UnsolicitedChunk(str)
+    StoreFailed(str)
+}
+
+pub fn describe_sync_error(err: SyncError) -> str {
+    match err {
+        SyncError.InvalidWireRef(raw) => "sync: invalid wire ref $raw"
+        SyncError.HashConflict { expected, actual } => "sync: hash conflict expected $expected got $actual"
+        SyncError.UnsolicitedChunk(hx) => "sync: unsolicited chunk $hx"
+        SyncError.StoreFailed(msg) => "sync: store failed: $msg"
+    }
+}
+
+/// Compute refs present in `remote` that are missing from `local`.
+pub fn compute_missing_refs(local: Vec<DefinitionRef>, remote: Vec<DefinitionRef>) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < remote.len() {
+        let r = remote[i]
+        if !local.contains(r) && !out.contains(r) {
+            out.push(r)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Verify and accept a single chunk into CAS `store.blood`.
+/// Rejects hash mismatches (`HashConflict`) and unsolicited refs (`UnsolicitedChunk`).
+pub fn accept_chunk(
+    root: str,
+    wanted: Vec<DefinitionRef>,
+    chunk: SyncChunk,
+) -> DefinitionRef needs { std.sys.Fs } fails { SyncError } {
+    if !wanted.contains(chunk.expected_ref) {
+        fail SyncError.UnsolicitedChunk(ref_hex(chunk.expected_ref))
+    }
+    let expected = ref_hex(chunk.expected_ref)
+    let actual = hash_to_hex(hash_str(chunk.body))
+    if actual != expected {
+        fail SyncError.HashConflict { expected: expected, actual: actual }
+    }
+    try {
+        put_object(root, chunk.body)?
+    } catch {
+        _ => fail SyncError.StoreFailed("failed to write $expected")
+    }
+}
+
+/// Accept a batch of chunks for `wanted` refs; idempotent on repeated identical bytes.
+pub fn accept_chunks(
+    root: str,
+    wanted: Vec<DefinitionRef>,
+    chunks: Vec<SyncChunk>,
+) -> Vec<DefinitionRef> needs { std.sys.Fs } fails { SyncError } {
+    let accepted = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < chunks.len() {
+        let r = accept_chunk(root, wanted, chunks[i])?
+        accepted.push(r)
+        i += 1
+    }
+    accepted
+}
+
+test "sync computes diff, accepts valid chunks idempotently, and rejects conflict/unsolicited" {
+    let body = "(lam x (+ x 1))"
+    let r = DefinitionRef { hash: hash_str(body) }
+    let other = name_ref("other")
+
+    let local = Vec.new<DefinitionRef>()
+    local.push(other)
+    let remote = Vec.new<DefinitionRef>()
+    remote.push(other)
+    remote.push(r)
+    let missing = compute_missing_refs(local, remote)
+    assert missing.len() == 1
+    assert missing[0] == r
+
+    let ok = provide { std.sys.MemFs } {
+        let root = "/mem/sync-test"
+        let valid = SyncChunk { expected_ref: r, body: body }
+        let r1 = try { accept_chunk(root, missing, valid)? } catch { _ => other }
+        assert r1 == r
+        // Idempotent re-accept
+        let r2 = try { accept_chunk(root, missing, valid)? } catch { _ => other }
+        assert r2 == r
+
+        // Conflict (tampered body)
+        let bad = SyncChunk { expected_ref: r, body: "(lam x 0)" }
+        let conflict = try { let _ = accept_chunk(root, missing, bad)?; false } catch {
+            SyncError.HashConflict { .. } => true
+            _ => false
+        }
+        assert conflict
+
+        // Unsolicited chunk
+        let unsol = SyncChunk { expected_ref: other, body: "other" }
+        let refused = try { let _ = accept_chunk(root, missing, unsol)?; false } catch {
+            SyncError.UnsolicitedChunk(_) => true
+            _ => false
+        }
+        assert refused
+        true
+    }
+    assert ok
+}

@@ -1,0 +1,184 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/cancellation.gleam
+// and /Users/moe/gleamunison/src/gleamunison/run_error.gleam
+//
+// Deliberate divergences from the Gleam originals, each one because the
+// Blood side either lacks the dependency or the failure mode:
+//   * Gleam's `Token` wraps an Erlang `atomics` reference produced by an
+//     `@external` FFI call (`gleamunison_cancellation:new/0`). There is no
+//     Erlang bridge here, so the flag is a `std.sync.Atomic<bool>`: the same
+//     single-owner, caller-and-transport-shared semantics, without the FFI.
+//   * Gleam's `run_error.gleam` maps `codebase.ReadError` (a store-level
+//     error type) onto `RunError`. `bloodunison.codebase` has no `ReadError`
+//     yet — its `Codebase` is an in-memory `Map` with no read-failure
+//     surface — so the read-error shape this module maps from lives here as
+//     `RunReadError`, with the same four cases and the same wording. When
+//     the codebase grows a real `ReadError`, this type is the seam to
+//     replace, not the `RunError` vocabulary below.
+//   * Gleam's `describe/1` prints arity with `int.to_string`. Blood's
+//     `std.text` is the same job under another name; the numbers are
+//     rendered by interpolation instead, and the sentences are byte-identical
+//     to the Gleam ones (including the literal "argument(s)").
+namespace bloodunison
+
+/// A single-use cancellation flag shared by caller and transport. No server,
+/// registry, or background job is needed to cancel an outstanding request.
+pub struct CancelToken {
+    flag: std.sync.Atomic<bool>
+}
+
+/// The constructor is used here, so the flag is a real value the transport
+/// reads rather than a name it pretends to produce; the token never escapes
+/// the module's own types.
+pub fn new_cancel_token() -> CancelToken {
+    CancelToken { flag: std.sync.Atomic.new(false) }
+}
+
+/// Cancel the outstanding request. One-shot and idempotent: cancelling an
+/// already-cancelled token is a no-op, not an error.
+pub fn cancel(mut token: CancelToken) {
+    token.flag.store(true, std.sync.Ordering.SeqCst)
+}
+
+/// Whether the request has been cancelled.
+pub fn is_cancelled(token: CancelToken) -> bool {
+    token.flag.load(std.sync.Ordering.SeqCst)
+}
+
+/// Why a ref did not run, and how to say it to a person.
+///
+/// The vocabulary is one type because three concerns share it: resolving the
+/// closure, executing the definition, and inspecting it without executing.
+/// Splitting those into separate error types would only add translation
+/// layers between them.
+pub enum RunError {
+    Missing { def_ref: DefinitionRef }
+    Unreadable { def_ref: DefinitionRef, reason: str }
+    NotExecutable { def_ref: DefinitionRef, kind: str }
+    LoadFailed { def_ref: DefinitionRef, reason: str }
+    Cycle { def_ref: DefinitionRef }
+    ArityUnavailable { def_ref: DefinitionRef, expected: i64, supplied: i64 }
+    NoEvidence { def_ref: DefinitionRef, reason: str }
+    EvaluationFailed { def_ref: DefinitionRef, reason: str }
+}
+
+/// The store-side read failure this module maps from. Mirrors
+/// `gleamunison/codebase.gleam`'s `ReadError`: not found, a store failure, a
+/// payload that disagrees with its ref, or a payload that is not a
+/// definition.
+pub enum RunReadError {
+    NotFound { def_ref: DefinitionRef }
+    StoreFailure { reason: str }
+    Corrupt { def_ref: DefinitionRef, reason: str }
+    DecodeFailed { def_ref: DefinitionRef, reason: str }
+}
+
+/// The store's own words for a read failure. Same four sentences as
+/// `gleamunison/codebase.gleam`'s `describe_read_error`.
+pub fn describe_run_read_error(error: RunReadError) -> str {
+    match error {
+        RunReadError.NotFound { .. } => "not in the store"
+        RunReadError.StoreFailure { reason } => reason.clone()
+        RunReadError.Corrupt { reason, .. } => "content does not match its ref: $reason"
+        RunReadError.DecodeFailed { reason, .. } => "payload is not a definition: $reason"
+    }
+}
+
+/// Map a store read failure onto the run vocabulary: a missing ref is a
+/// `Missing`, everything else is `Unreadable` carrying the store's reason.
+pub fn map_run_read_error(def_ref: DefinitionRef, error: RunReadError) -> RunError {
+    match error {
+        RunReadError.NotFound { .. } => RunError.Missing { def_ref: def_ref }
+        other => RunError.Unreadable {
+            def_ref: def_ref
+            reason: describe_run_read_error(other)
+        }
+    }
+}
+
+/// Say the error to a person, in the same words the Gleam original used.
+pub fn describe_run_error(error: RunError) -> str {
+    match error {
+        RunError.Missing { def_ref } =>
+            "not in the store: ${ref_hex(def_ref)} (publish it or sync it first)"
+        RunError.Unreadable { def_ref, reason } =>
+            "cannot read ${ref_hex(def_ref)}: $reason"
+        RunError.NotExecutable { def_ref, kind } =>
+            "${ref_hex(def_ref)} is $kind, not a runnable term"
+        RunError.LoadFailed { def_ref, reason } =>
+            "cannot load ${ref_hex(def_ref)}: $reason"
+        RunError.Cycle { def_ref } =>
+            "dependency cycle at ${ref_hex(def_ref)}; the store disagrees with its refs"
+        RunError.ArityUnavailable { def_ref, expected, supplied } => {
+            if supplied == 0 {
+                "${ref_hex(def_ref)} is a function of arity $expected; pass $expected argument(s), or inspect it without calling"
+            } else {
+                "${ref_hex(def_ref)} expects $expected argument(s), got $supplied"
+            }
+        }
+        RunError.NoEvidence { def_ref, reason } =>
+            "${ref_hex(def_ref)} is not verified: $reason"
+        RunError.EvaluationFailed { def_ref, reason } =>
+            "evaluation of ${ref_hex(def_ref)} failed: $reason"
+    }
+}
+
+test "cancel token starts live and reports cancellation once cancelled" {
+    let token = new_cancel_token()
+    assert !is_cancelled(token)
+    cancel(mut token)
+    assert is_cancelled(token)
+    // One-shot and idempotent: a second cancel changes nothing.
+    cancel(mut token)
+    assert is_cancelled(token)
+}
+
+test "cancel token is per-request: cancelling one leaves another live" {
+    let a = new_cancel_token()
+    let b = new_cancel_token()
+    cancel(mut a)
+    assert is_cancelled(a)
+    assert !is_cancelled(b)
+}
+
+test "map_run_read_error maps a missing ref to Missing and the rest to Unreadable" {
+    let r = name_ref("add")
+    let missing = map_run_read_error(r, RunReadError.NotFound { def_ref: r })
+    assert missing is .Missing { .. }
+    assert describe_run_error(missing) == "not in the store: ${ref_hex(r)} (publish it or sync it first)"
+
+    let corrupt = map_run_read_error(
+        r,
+        RunReadError.Corrupt { def_ref: r, reason: "digest mismatch" }
+    )
+    assert corrupt is .Unreadable { .. }
+    assert describe_run_error(corrupt) == "cannot read ${ref_hex(r)}: content does not match its ref: digest mismatch"
+
+    let decode = map_run_read_error(
+        r,
+        RunReadError.DecodeFailed { def_ref: r, reason: "bad frame" }
+    )
+    assert describe_run_error(decode) == "cannot read ${ref_hex(r)}: payload is not a definition: bad frame"
+
+    let store = map_run_read_error(r, RunReadError.StoreFailure { reason: "disk on fire" })
+    assert describe_run_error(store) == "cannot read ${ref_hex(r)}: disk on fire"
+}
+
+test "describe_run_error renders every run error with the ref hex" {
+    let r = name_ref("add")
+    let hex = ref_hex(r)
+    assert describe_run_error(RunError.Unreadable { def_ref: r, reason: "gone" }) == "cannot read $hex: gone"
+    assert describe_run_error(RunError.NotExecutable { def_ref: r, kind: "a type" }) == "$hex is a type, not a runnable term"
+    assert describe_run_error(RunError.LoadFailed { def_ref: r, reason: "no module" }) == "cannot load $hex: no module"
+    assert describe_run_error(RunError.Cycle { def_ref: r }) == "dependency cycle at $hex; the store disagrees with its refs"
+    assert describe_run_error(RunError.NoEvidence { def_ref: r, reason: "unsigned" }) == "$hex is not verified: unsigned"
+    assert describe_run_error(RunError.EvaluationFailed { def_ref: r, reason: "boom" }) == "evaluation of $hex failed: boom"
+}
+
+test "describe_run_error distinguishes a zero-arity call from a wrong-arity call" {
+    let r = name_ref("add")
+    let hex = ref_hex(r)
+    assert describe_run_error(RunError.ArityUnavailable { def_ref: r, expected: 2, supplied: 0 })
+        == "$hex is a function of arity 2; pass 2 argument(s), or inspect it without calling"
+    assert describe_run_error(RunError.ArityUnavailable { def_ref: r, expected: 2, supplied: 3 })
+        == "$hex expects 2 argument(s), got 3"
+}

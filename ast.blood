@@ -1,0 +1,297 @@
+// Resolved syntax — the tree elaboration produces, after names become content
+// addresses. Mirrors /Users/moe/gleamunison/src/gleamunison/ast.gleam.
+//
+// Deliberate divergences from the Gleam original:
+//   * Everything here is Eq, so Term.Float carries str (Gleam's Float has no
+//     lawful equality) and Case.guard stays Option<Term> rather than growing a
+//     single-variant Guard wrapper that says nothing new.
+//   * Unit's List(#(DefinitionRef, Definition)) becomes a Vec of named
+//     DefinitionEntry, because `def_ref`/`def` beat `_0`/`_1` at 2am — the same
+//     call elab_types.blood makes with NamedSurfaceDef.
+namespace bloodunison
+
+/// Source location (1-based line and column).
+@derive(Copy, Eq)
+pub struct Span {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq)
+pub enum BuiltinType {
+    IntType
+    FloatType
+    TextType
+    BoolType
+    ListType
+    HandlerType
+}
+
+@derive(Copy, Eq)
+pub struct AbilityRef {
+    pub decl: DefinitionRef
+}
+
+@derive(Copy, Eq)
+pub enum ReqElement {
+    Concrete(AbilityRef)
+    ReqVar(i64)
+}
+
+@derive(Eq)
+pub struct Requirement {
+    pub abilities: Vec<ReqElement>
+}
+
+@derive(Eq)
+pub enum Type {
+    TypeVar(i64)
+    AbilityVar(i64)
+    Fn { params: Vec<Type>, result: Type, reqs: Requirement }
+    App { name: DefinitionRef, args: Vec<Type> }
+    Builtin(BuiltinType)
+}
+
+@derive(Eq)
+pub enum Pattern {
+    PatVar(LocalVar)
+    PatInt(i64)
+    PatText(str)
+    PatCons { head: LocalVar, tail: LocalVar }
+    PatEmptyList
+    PatAs { bound: LocalVar, inner: Pattern }
+    PatConstructor { ctor_ref: DefinitionRef, args: Vec<Pattern> }
+}
+
+@derive(Eq)
+pub struct Case {
+    pub pattern: Pattern
+    pub guard: Option<Term>
+    pub body: Term
+}
+
+@derive(Eq)
+pub enum Term {
+    RefTo(DefinitionRef)
+    LocalVarRef(LocalVar)
+    Int(i64)
+    Float(str)
+    Text(str)
+    List(Vec<Term>)
+    Apply { function: Term, arg: Term }
+    Lambda { binder: LocalVar, body: Term }
+    Let { binder: LocalVar, value: Term, body: Term }
+    Match { scrutinee: Term, cases: Vec<Case> }
+    Do { ability: DefinitionRef, operation: LocalVar, args: Vec<Term> }
+    Handle { computation: Term, handler: Term, ability: DefinitionRef }
+    Construct { ctor_ref: DefinitionRef, args: Vec<Term> }
+    Hole
+    Use { binder: LocalVar, call: Term, body: Term }
+    Located { inner: Term, span: Span }
+}
+
+/// A constructor of a structural or unique type declaration.
+@derive(Eq)
+pub struct Constructor {
+    pub name: LocalVar
+    pub args: Vec<TypeRef>
+}
+
+/// A type mentioned inside a declaration, before it is resolved to a Type.
+@derive(Eq)
+pub enum TypeRef {
+    TypeRefVar(LocalVar)
+    TypeCon(DefinitionRef)
+    TypeRefBuiltin(BuiltinType)
+}
+
+/// One operation of a declared ability: its inputs and result type.
+@derive(Eq)
+pub struct Operation {
+    pub name: LocalVar
+    pub inputs: Vec<TypeRef>
+    pub output: TypeRef
+}
+
+/// A declared ability: its name plus its operations.
+@derive(Eq)
+pub struct AbilityDeclaration {
+    pub name: LocalVar
+    pub operations: Vec<Operation>
+}
+
+/// A user-declared type, either structural (nominal by name) or unique
+/// (identified by a GUID so two identical bodies stay distinct).
+@derive(Eq)
+pub enum TypeDeclaration {
+    Structural {
+        name: LocalVar
+        parameters: Vec<LocalVar>
+        constructors: Vec<Constructor>
+    }
+    Unique {
+        name: LocalVar
+        guid: str
+        parameters: Vec<LocalVar>
+        constructors: Vec<Constructor>
+    }
+}
+
+@derive(Eq)
+pub enum Definition {
+    TermDef { term: Term, typ: Type }
+    TypeDef(TypeDeclaration)
+    AbilityDecl(AbilityDeclaration)
+}
+
+/// One (ref, definition) entry of a unit — a tuple in the Gleam source.
+@derive(Eq)
+pub struct DefinitionEntry {
+    pub def_ref: DefinitionRef
+    pub def: Definition
+}
+
+/// A compiled unit: the root definition plus everything it reached.
+@derive(Eq)
+pub struct Unit {
+    pub root: DefinitionRef
+    pub defs: Vec<DefinitionEntry>
+}
+
+pub fn strip_located(t: Term) -> Term {
+    match t {
+        Term.Located { inner, .. } => strip_located(inner)
+        other => other.clone()
+    }
+}
+
+test "ast constructs recursive Term and strips Located" {
+    let inner = Term.Apply {
+        function: Term.RefTo(name_ref("inc"))
+        arg: Term.Int(41)
+    }
+    let wrapped = Term.Located { inner: inner.clone(), span: Span { line: 1, col: 1 } }
+    assert strip_located(wrapped) == inner
+}
+
+test "strip_located unwraps a chain and leaves a bare term alone" {
+    let leaf = Term.Text("ping")
+    let one = Term.Located { inner: leaf.clone(), span: Span { line: 2, col: 3 } }
+    let two = Term.Located { inner: one, span: Span { line: 1, col: 9 } }
+    assert strip_located(two) == leaf
+    assert strip_located(leaf.clone()) == leaf
+    // Located is metadata all the way down: a chain unwraps to the bare term.
+    let inner_loc = Term.Located { inner: leaf.clone(), span: Span { line: 5, col: 5 } }
+    let outer_loc = Term.Located { inner: inner_loc, span: Span { line: 1, col: 1 } }
+    assert strip_located(outer_loc) == leaf
+}
+
+test "type declarations carry constructors of typed references" {
+    let a = LocalVar { index: 0 }
+    let b = LocalVar { index: 1 }
+    let args = Vec.new<TypeRef>()
+    args.push(TypeRef.TypeRefVar(a))
+    args.push(TypeRef.TypeCon(name_ref("MyList")))
+    args.push(TypeRef.TypeRefBuiltin(BuiltinType.ListType))
+    let ctors = Vec.new<Constructor>()
+    ctors.push(Constructor { name: a, args: args.clone() })
+
+    let structural = TypeDeclaration.Structural {
+        name: a
+        parameters: Vec.new<LocalVar>()
+        constructors: ctors.clone()
+    }
+    let unique = TypeDeclaration.Unique {
+        name: a
+        guid: "2f1c0d9e-0000-0000-0000-000000000000"
+        parameters: Vec.new<LocalVar>()
+        constructors: ctors.clone()
+    }
+    assert structural != unique
+    // Same shape and same guid: equal. Different guid: not equal, even though
+    // the bodies differ only there — that is the whole point of Unique.
+    let unique_again = TypeDeclaration.Unique {
+        name: a
+        guid: "2f1c0d9e-0000-0000-0000-000000000000"
+        parameters: Vec.new<LocalVar>()
+        constructors: ctors
+    }
+    assert unique == unique_again
+    assert unique != TypeDeclaration.Unique {
+        name: a
+        guid: "ffffffff-0000-0000-0000-000000000000"
+        parameters: Vec.new<LocalVar>()
+        constructors: Vec.new<Constructor>()
+    }
+    assert TypeDeclaration.Structural {
+        name: b
+        parameters: Vec.new<LocalVar>()
+        constructors: Vec.new<Constructor>()
+    } != TypeDeclaration.Structural {
+        name: a
+        parameters: Vec.new<LocalVar>()
+        constructors: Vec.new<Constructor>()
+    }
+}
+
+test "ability declarations bind operations to input and output types" {
+    let get = LocalVar { index: 0 }
+    let put = LocalVar { index: 1 }
+    let inputs = Vec.new<TypeRef>()
+    inputs.push(TypeRef.TypeRefBuiltin(BuiltinType.IntType))
+    let ops = Vec.new<Operation>()
+    ops.push(Operation { name: get, inputs: inputs.clone(), output: TypeRef.TypeRefVar(put) })
+    ops.push(Operation {
+        name: put
+        inputs: Vec.new<TypeRef>()
+        output: TypeRef.TypeRefBuiltin(BuiltinType.BoolType)
+    })
+
+    let decl = AbilityDeclaration { name: get, operations: ops.clone() }
+    assert decl.operations.len() == 2
+    assert decl == AbilityDeclaration { name: get, operations: ops }
+    assert decl != AbilityDeclaration { name: get, operations: Vec.new<Operation>() }
+
+    let def = Definition.AbilityDecl(decl)
+    match def {
+        Definition.AbilityDecl(d) => {
+            assert d.name == get
+            assert d.operations.len() == 2
+        }
+        _ => assert false
+    }
+}
+
+test "definitions and units key definitions by ref" {
+    let root = name_ref("main")
+    let term_def = Definition.TermDef {
+        term: Term.RefTo(root)
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let type_def = Definition.TypeDef(TypeDeclaration.Structural {
+        name: LocalVar { index: 0 }
+        parameters: Vec.new<LocalVar>()
+        constructors: Vec.new<Constructor>()
+    })
+
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(DefinitionEntry { def_ref: root, def: term_def.clone() })
+    defs.push(DefinitionEntry { def_ref: name_ref("Other"), def: type_def })
+    let unit = Unit { root: root, defs: defs }
+
+    assert unit.defs.len() == 2
+    assert unit.root == root
+    assert unit.defs[0].def_ref == root
+    assert unit.defs[1].def_ref == name_ref("Other")
+    assert unit == Unit { root: root, defs: unit.defs.clone() }
+    // Root identity is part of the unit: re-rooting makes a different unit.
+    assert unit != Unit { root: name_ref("Elsewhere"), defs: unit.defs.clone() }
+
+    match unit.defs[0].def {
+        Definition.TermDef { term, typ } => {
+            assert term == Term.RefTo(root)
+            assert typ == Type.Builtin(BuiltinType.IntType)
+        }
+        _ => assert false
+    }
+}

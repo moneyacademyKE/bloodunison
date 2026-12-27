@@ -1,0 +1,538 @@
+// Ported from /Users/moe/gleamunison/src/gleamunison/store_log.gleam
+//
+// The store's own record of what happened to it.
+//
+// Two append-only logs beside the store, each keyed by position: `content`
+// (what entered the store) and `exec` (what was run, and how it ended). They
+// are separate from the store because the store is content-addressed and
+// immutable, while a log is time-ordered: writing a changing fact into the
+// store would put it behind a hash that cannot change.
+//
+// The logs are store-owned. Any command that admits or executes a definition
+// writes to them, so the record does not depend on which CLI path ran.
+//
+// Deliberate divergences from the Gleam original:
+//   * The Erlang FFI (dets tables) is gone. A Blood package with no FFI keeps
+//     its storage in one plain file per log, one JSON object per line. The
+//     shape the readers return is identical, so callers do not move.
+//   * The timestamp is the store's clock (`std.sys.Clock`), not a wall-clock
+//     call buried in an adapter: `record_*` therefore carry
+//     `needs { std.sys.Clock }` and a test can pin it. Whole Unix seconds,
+//     the same unit the Gleam logs stored.
+//   * `Result<_, String>` became the typed failure row the rest of the package
+//     uses: `fails { std.sys.IoError, std.Malformed, StoreLogError }`. A store
+//     that cannot say what it holds is a store you cannot audit, so a row that
+//     will not decode is a refusal, not a skipped line.
+namespace bloodunison
+
+pub enum StoreLogError {
+    BadCount { n: i64 }
+    BadRow { line: u64 }
+}
+
+@derive(Eq)
+pub struct ContentEntry {
+    pub ref_hex: str
+    pub kind: str
+    pub at: i64
+}
+
+@derive(Eq)
+pub struct ExecEntry {
+    pub ref_hex: str
+    pub outcome: str
+    pub reason: str
+    pub at: i64
+}
+
+/// One row of the merged view: either kind of entry, in chronological order.
+@derive(Eq)
+pub struct MergedEntry {
+    pub kind: str
+    pub ref_hex: str
+    pub label: str
+    pub detail: str
+    pub at: i64
+}
+
+/// On-disk rows. Written as JSON so a ref, an outcome, or a reason with a
+/// newline in it cannot corrupt the log's shape.
+@derive(std.Json)
+struct ContentRow {
+    ref_hex: str
+    kind: str
+    at: i64
+}
+
+@derive(std.Json)
+struct ExecRow {
+    ref_hex: str
+    outcome: str
+    reason: str
+    at: i64
+}
+
+/// The pre-drop exec shape, which carried a `caller` column. Rows written by
+/// an older store still decode through this so history is not lost.
+@derive(std.Json)
+struct LegacyExecRow {
+    ref_hex: str
+    outcome: str
+    reason: str
+    caller: str
+    at: i64
+}
+
+priv fn content_log_path(dir: str) -> str {
+    std.path.join(dir, "content_log.jsonl")
+}
+
+priv fn exec_log_path(dir: str) -> str {
+    std.path.join(dir, "exec_log.jsonl")
+}
+
+/// Whole Unix seconds, the unit the logs have always stored.
+priv fn now_unix() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+/// Record that a definition entered the store. Failure is returned, never
+/// swallowed: a store that cannot say what it holds is a store you cannot
+/// audit.
+pub fn record_content(dir: str, ref_hex: str, kind: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let row = ContentRow { ref_hex: ref_hex.clone(), kind: kind.clone(), at: now_unix() }
+    append_line(content_log_path(dir), std.json.encode(row))?
+}
+
+/// Record one execution attempt: outcome is "ok" or "refused", reason names
+/// why when it is not "ok".
+pub fn record_exec(dir: str, ref_hex: str, outcome: str, reason: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let row = ExecRow { ref_hex: ref_hex.clone(), outcome: outcome.clone(), reason: reason.clone(), at: now_unix() }
+    append_line(exec_log_path(dir), std.json.encode(row))?
+}
+
+pub fn content_tail(dir: str, n: i64) -> Vec<ContentEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreLogError } {
+    require_positive(n)?
+    let lines = content_lines(dir)?
+    // `n` bounds the answer: the tail is the newest rows, not the whole log.
+    let keep = n.to_u64()
+    let start = if keep >= lines.len() { 0 } else { lines.len() - keep }
+    let out = Vec.new<ContentEntry>()
+    let i: u64 = start
+    while i < lines.len() {
+        // Line numbers in a refusal stay true to the file, not to the window.
+        out.push(content_entry(lines[i], i + 1)?)
+        i += 1
+    }
+    out
+}
+
+pub fn exec_tail(dir: str, n: i64) -> Vec<ExecEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreLogError } {
+    require_positive(n)?
+    let lines = exec_lines(dir)?
+    let keep = n.to_u64()
+    let start = if keep >= lines.len() { 0 } else { lines.len() - keep }
+    let out = Vec.new<ExecEntry>()
+    let i: u64 = start
+    while i < lines.len() {
+        out.push(exec_entry(lines[i], i + 1)?)
+        i += 1
+    }
+    out
+}
+
+/// Both logs as one chronological view. Every row carries its kind, so a reader
+/// can tell an admission from an execution without consulting two commands.
+/// content: label = what kind of content (term, sync), detail = ""
+/// exec:    label = outcome (ok, refused), detail = the reason, or ""
+pub fn merged_tail(dir: str, n: i64) -> Vec<MergedEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreLogError } {
+    require_positive(n)?
+    let rows = Vec.new<MergedEntry>()
+    let content = content_tail(dir, n)?
+    let i: u64 = 0
+    while i < content.len() {
+        let entry = content[i]
+        rows.push(MergedEntry {
+            kind: "content",
+            ref_hex: entry.ref_hex.clone(),
+            label: entry.kind.clone(),
+            detail: "",
+            at: entry.at,
+        })
+        i += 1
+    }
+    let exec = exec_tail(dir, n)?
+    let j: u64 = 0
+    while j < exec.len() {
+        let entry = exec[j]
+        rows.push(MergedEntry {
+            kind: "exec",
+            ref_hex: entry.ref_hex.clone(),
+            label: entry.outcome.clone(),
+            detail: entry.reason.clone(),
+            at: entry.at,
+        })
+        j += 1
+    }
+    let sorted = stable_sort_by_at(rows)
+    last_n(sorted, n)
+}
+
+// ------------------------------------------------------------- internals
+
+priv fn require_positive(n: i64) fails { StoreLogError } {
+    if n <= 0 {
+        fail StoreLogError.BadCount { n: n }
+    }
+}
+
+/// The rows of one log, oldest first, or none when the file does not exist
+/// yet: an empty log is empty, not an error.
+priv fn content_lines(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    all_lines(content_log_path(dir))?
+}
+
+priv fn exec_lines(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    all_lines(exec_log_path(dir))?
+}
+
+priv fn all_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return Vec.new<str>()
+    }
+    let out = Vec.new<str>()
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// One JSON object per line, appended. The file is created on first write;
+/// nothing is ever rewritten, so an append cannot lose an earlier entry.
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.write_text(path, "")?
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n")?
+}
+
+priv fn content_entry(line: str, at_line: u64) -> ContentEntry fails { StoreLogError } {
+    try {
+        let row = std.json.decode<ContentRow>(line)?
+        ContentEntry { ref_hex: row.ref_hex, kind: row.kind, at: row.at }
+    } catch {
+        std.json.Bad { .. } => fail StoreLogError.BadRow { line: at_line }
+    }
+}
+
+priv fn exec_entry(line: str, at_line: u64) -> ExecEntry fails { StoreLogError } {
+    try {
+        let row = std.json.decode<ExecRow>(line)?
+        ExecEntry { ref_hex: row.ref_hex, outcome: row.outcome, reason: row.reason, at: row.at }
+    } catch {
+        std.json.Bad { .. } => try {
+            let old = std.json.decode<LegacyExecRow>(line)?
+            ExecEntry { ref_hex: old.ref_hex, outcome: old.outcome, reason: old.reason, at: old.at }
+        } catch {
+            std.json.Bad { .. } => fail StoreLogError.BadRow { line: at_line }
+        }
+    }
+}
+
+/// Stable sort by `at`: entries sharing a second keep the order they were read
+/// in (content rows before exec rows, each in log order), which is what the
+/// Gleam `lists:keysort(5, ...)` produced. Repeated minimum over a marker
+/// slice, because `push` is the one Vec writer that cannot fail and this sort
+/// owes its callers no failure row.
+priv fn stable_sort_by_at(rows: Vec<MergedEntry>) -> Vec<MergedEntry> {
+    let n = rows.len()
+    let out = Vec.new<MergedEntry>()
+    let marks = Vec.filled<u8>(n, 0)
+    let taken = marks.items.slice_mut(0, n)
+    let round: u64 = 0
+    while round < n {
+        // Strict `<` keeps the earlier row on a tie: stable.
+        let best: u64 = n
+        let k: u64 = 0
+        while k < n {
+            if taken[k] == 0 {
+                if best == n || rows[k].at < rows[best].at {
+                    best = k
+                }
+            }
+            k += 1
+        }
+        taken[best] = 1
+        let entry = rows[best]
+        out.push(MergedEntry {
+            kind: entry.kind.clone(),
+            ref_hex: entry.ref_hex.clone(),
+            label: entry.label.clone(),
+            detail: entry.detail.clone(),
+            at: entry.at,
+        })
+        round += 1
+    }
+    out
+}
+
+/// The last `n` rows, oldest first. The tail is the newest, not the first.
+priv fn last_n(rows: Vec<MergedEntry>, n: i64) -> Vec<MergedEntry> {
+    let out = Vec.new<MergedEntry>()
+    let total = rows.len()
+    let keep = n.to_u64()
+    let start = if keep >= total { 0 } else { total - keep }
+    let i: u64 = start
+    while i < total {
+        let entry = rows[i]
+        out.push(MergedEntry {
+            kind: entry.kind.clone(),
+            ref_hex: entry.ref_hex.clone(),
+            label: entry.label.clone(),
+            detail: entry.detail.clone(),
+            at: entry.at,
+        })
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn content_refs(entries: Vec<ContentEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].ref_hex.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn exec_refs(entries: Vec<ExecEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].ref_hex.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn merged_kinds(rows: Vec<MergedEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < rows.len() {
+        out.push(rows[i].kind.clone())
+        i += 1
+    }
+    out
+}
+
+test "a content entry round trips" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-round-trip"
+            record_content(dir, "aaaa", "term")?
+            let entries = content_tail(dir, 10)?
+            assert entries.len() == 1
+            assert entries[0].ref_hex == "aaaa"
+            assert entries[0].kind == "term"
+    }
+}
+
+test "entries are oldest first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-order"
+            record_content(dir, "first", "term")?
+            record_content(dir, "second", "term")?
+            record_content(dir, "third", "term")?
+            let entries = content_tail(dir, 10)?
+            assert content_refs(entries) == ["first", "second", "third"]
+    }
+}
+
+test "the tail keeps the newest" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-tail"
+            record_content(dir, "one", "term")?
+            record_content(dir, "two", "term")?
+            record_content(dir, "three", "term")?
+            let entries = content_tail(dir, 2)?
+            assert content_refs(entries) == ["two", "three"]
+    }
+}
+
+test "an empty log is empty not an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-empty"
+            assert content_tail(dir, 5)?.len() == 0
+            assert exec_tail(dir, 5)?.len() == 0
+            assert merged_tail(dir, 5)?.len() == 0
+    }
+}
+
+test "an execution entry carries its outcome and reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-exec"
+            record_exec(dir, "bbbb", "refused", "wrong arity")?
+            let entries = exec_tail(dir, 5)?
+            assert entries.len() == 1
+            assert entries[0].ref_hex == "bbbb"
+            assert entries[0].outcome == "refused"
+            assert entries[0].reason == "wrong arity"
+    }
+}
+
+test "the two logs are separate" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-separate"
+            record_content(dir, "content-ref", "term")?
+            record_exec(dir, "exec-ref", "ok", "")?
+            let content = content_tail(dir, 5)?
+            let exec = exec_tail(dir, 5)?
+            assert content_refs(content) == ["content-ref"]
+            assert exec_refs(exec) == ["exec-ref"]
+    }
+}
+
+test "entries are timestamped in whole seconds from the store clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-clock"
+            let before = std.time.wall_ns() / 1_000_000_000
+            record_content(dir, "stamped", "term")?
+            let after = std.time.wall_ns() / 1_000_000_000
+            let entries = content_tail(dir, 5)?
+            assert entries.len() == 1
+            assert entries[0].at >= before
+            assert entries[0].at <= after
+            // Nanoseconds advance; the stored stamp stays whole seconds.
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            record_content(dir, "later", "term")?
+            let rows = content_tail(dir, 5)?
+            assert rows[1].at == rows[0].at + 5
+    }
+}
+
+test "the merged view orders both logs by time" {
+    // Written exec-first so a chronological merge cannot pass by accident:
+    // concatenation in log order would put content ahead of exec.
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-merged-order"
+            record_exec(dir, "exec-ref", "ok", "")?
+            std.sys.Clock.Test.advance(std.time.seconds(3))
+            record_content(dir, "content-ref", "term")?
+            let rows = merged_tail(dir, 10)?
+            assert merged_kinds(rows) == ["exec", "content"]
+            assert rows[0].at < rows[1].at
+    }
+}
+
+test "the merged view carries the label and detail" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-merged-detail"
+            record_exec(dir, "cccc", "refused", "wrong arity")?
+            let rows = merged_tail(dir, 10)?
+            assert rows.len() == 1
+            assert rows[0].kind == "exec"
+            assert rows[0].ref_hex == "cccc"
+            assert rows[0].label == "refused"
+            assert rows[0].detail == "wrong arity"
+            // A content row uses the kind as its label and leaves detail empty.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            record_content(dir, "dddd", "term")?
+            let rows = merged_tail(dir, 10)?
+            assert rows[1].kind == "content"
+            assert rows[1].label == "term"
+            assert rows[1].detail == ""
+    }
+}
+
+test "the merged view keeps the newest rows across both logs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-merged-tail"
+            record_exec(dir, "old-exec", "ok", "")?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            record_content(dir, "mid-content", "term")?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            record_exec(dir, "new-exec", "ok", "")?
+            let rows = merged_tail(dir, 2)?
+            assert rows.len() == 2
+            assert rows[0].ref_hex == "mid-content"
+            assert rows[1].ref_hex == "new-exec"
+    }
+}
+
+/// A store on disk from before the caller column was dropped still reads. The
+/// old five-field row normalizes to the four-field shape through both readers,
+/// and the merged view keeps it. Dropping a column must not lose history.
+test "a pre-drop row still reads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-legacy"
+            std.sys.Fs.make_dir_all(dir)?
+            let legacy = "{\"ref_hex\":\"eeee\",\"outcome\":\"ok\",\"reason\":\"\",\"caller\":\"cli\",\"at\":1700000000000}"
+            std.sys.write_text(std.path.join(dir, "exec_log.jsonl"), "$legacy\n")?
+            let entries = exec_tail(dir, 5)?
+            assert entries.len() == 1
+            assert entries[0].ref_hex == "eeee"
+            assert entries[0].outcome == "ok"
+            assert entries[0].at == 1_700_000_000_000
+            let rows = merged_tail(dir, 10)?
+            assert rows.len() == 1
+            assert rows[0].kind == "exec"
+            assert rows[0].ref_hex == "eeee"
+            assert rows[0].label == "ok"
+            assert rows[0].detail == ""
+            assert rows[0].at == 1_700_000_000_000
+    }
+}
+
+test "a row that will not decode is refused, not skipped" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-bad-row"
+            record_content(dir, "good", "term")?
+            let fd = std.sys.Fs.open(std.path.join(dir, "content_log.jsonl"), .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{not json}\n")?
+            let caught = try {
+                let _ = content_tail(dir, 10)?
+                false
+            } catch {
+                StoreLogError.BadRow { .. } => true
+                _ => ?,
+            }
+            assert caught
+    }
+}
+
+test "a non-positive count is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let dir = "/mem/store-log-bad-count"
+            let caught = try {
+                let _ = content_tail(dir, 0)?
+                false
+            } catch {
+                StoreLogError.BadCount { .. } => true
+                _ => ?,
+            }
+            assert caught
+            let merged_caught = try {
+                let _ = merged_tail(dir, -1)?
+                false
+            } catch {
+                StoreLogError.BadCount { .. } => true
+                _ => ?,
+            }
+            assert merged_caught
+    }
+}

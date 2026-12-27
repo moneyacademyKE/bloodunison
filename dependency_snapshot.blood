@@ -1,0 +1,464 @@
+// One verified, branch-local view for a complete retraction decision — plus the
+// name resolution that view is built on.
+//
+// Port of /Users/moe/gleamunison/src/gleamunison/dependency_snapshot.gleam and
+// /Users/moe/gleamunison/src/gleamunison/name_snapshot.gleam. The two Gleam
+// modules are one seam here: `name_snapshot` is a 47-line reader whose only job
+// is `from_namespace` + `resolve`, and every consumer of it is this snapshot.
+// One file, one namespace, no second copy of "how a name resolves".
+//
+// No persistent index and no invalidation policy: read once, then query pure
+// data. That property survives the port intact.
+//
+// Deliberate divergences from the Gleam original:
+//   * `storage.StorageAdapter` is gone. `store.blood` is the store here, so the
+//     reader takes `root: str` and carries the store's effect row instead of a
+//     first-class adapter value. Same shape `store_deps.blood` and
+//     `branch_scope.blood` already use.
+//   * `ScanError.StoreFailure` is not ported. `store.blood`'s own failures
+//     (`std.sys.IoError`, `std.Malformed`, `StoreError`) stay in the failure row
+//     and are described by the store; the variant would only have carried
+//     errors no branch of this module can attribute to a definition.
+//     (`store_deps.blood` deleted the same over-wide error type, bk-ef72.)
+//   * `definition_codec.decode` / `is_definition` are not ported, because
+//     `bloodunison` has no definition codec yet: `store.put_object` keeps
+//     opaque text. So the resolved definitions arrive as data
+//     (`StoredDefinition`) and the store is consulted for what it *can* prove —
+//     that each ref's bytes are present and hash to their address. The
+//     bytes-to-`Definition` step this module cannot check is named here rather
+//     than papered over; when a codec lands, `read_dependency_snapshot` gains
+//     the decode and its signature drops the argument.
+//   * `Dict(DefinitionRef, ...)` becomes `Vec<EdgeList>`, because `DefinitionRef`
+//     derives `Eq` (identity.blood) and not `Hash`, so it cannot key a
+//     `std.Map`. Edges are small, per-branch, and read in input order; a linear
+//     walk is the cheaper truth.
+//   * The `callers` dict is not materialized. `dependents` scans the one edge
+//     list instead, so the two directions cannot disagree with each other. One
+//     index, queried twice, instead of two indexes written once each.
+//   * `set.from_list` membership becomes `Vec.contains` closure bookkeeping, for
+//     the same `Hash` reason: the closure is over at most a branch's worth of
+//     refs, and `exclusive_closure` is a fixpoint loop rather than the original
+//     recursion, because Blood has no tail-call story to lean on.
+//   * `list.unique` is first-seen dedupe inline (`definition_refs.blood` does
+//     the same), keeping the original's order.
+//   * `namespace.names/1` and `namespace.get/2` do not exist in
+//     `namespace.blood`; a `Namespace` is a `Vec<NsEntry>` of (path, def_ref).
+//     `snapshot_names` walks entries directly, which drops `name_snapshot`'s
+//     `let assert` invariant instead of restating it — there is no lookup that
+//     can miss when the name and the ref are the same entry.
+namespace bloodunison
+
+/// The two ways reading a snapshot can fail *about the store's content*, as
+/// opposed to failing on the store itself.
+pub enum ScanError {
+    NamespaceFailure(str)
+    CorruptDefinition(DefinitionRef)
+}
+
+/// The one place a ScanError becomes a user sentence. Rendering belongs here,
+/// with the type, rather than at each caller — inspect output is a debug
+/// rendering and must never reach a user.
+pub fn describe_scan_error(move error: ScanError) -> str {
+    match error {
+        ScanError.NamespaceFailure(reason) => reason.clone()
+        ScanError.CorruptDefinition(r) => "corrupt or unreadable definition ${ref_hex(r)}"
+    }
+}
+
+/// One name binding on this branch: the ref the *name* derives to, and the
+/// content ref that name resolves to here. `name_snapshot.gleam`'s
+/// `Bindings` dict, as a Vec of pairs.
+@derive(Copy, Eq)
+pub struct NameBinding {
+    pub from: DefinitionRef
+    pub to: DefinitionRef
+}
+
+/// One definition the caller holds for the branch under inspection: the ref its
+/// entry is keyed by, and the resolved definition itself.
+@derive(Eq)
+pub struct StoredDefinition {
+    pub def_ref: DefinitionRef
+    pub def: Definition
+}
+
+/// One definition's outgoing edges: the refs it mentions, after name
+/// resolution, in first-mention order.
+@derive(Eq)
+pub struct EdgeList {
+    pub def_ref: DefinitionRef
+    pub refs: Vec<DefinitionRef>
+}
+
+/// A whole branch, read once. `uses` is the only index; `dependents` and
+/// `exclusive_closure` are queries over it.
+pub struct Snapshot {
+    pub ns: Namespace
+    pub uses: Vec<EdgeList>
+}
+
+/// Every name bound on this branch with the ref it binds.
+///
+/// A content ref that names nothing here resolves to itself downstream: content
+/// refs are already absolute, so an unbound ref is a finished address.
+pub fn snapshot_bindings(ns: Namespace) -> Vec<NameBinding> {
+    let out = Vec.new<NameBinding>()
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        out.push(NameBinding { from: name_ref(ns.entries[i].path), to: ns.entries[i].def_ref })
+        i += 1
+    }
+    out
+}
+
+/// Resolve a dependency ref through this branch's name bindings.
+pub fn resolve_name_binding(bindings: Vec<NameBinding>, dep: DefinitionRef) -> DefinitionRef {
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings[i].from == dep {
+            return bindings[i].to
+        }
+        i += 1
+    }
+    dep
+}
+
+/// Read one branch: its names, and one edge list per definition the caller
+/// holds.
+///
+/// Every ref is read back through the store before it is trusted, so a ref whose
+/// bytes are missing or no longer hash to their address is a refusal
+/// (`CorruptDefinition`) rather than an edge in a graph that cannot be loaded.
+pub fn read_dependency_snapshot(root: str, branch: str, definitions: Vec<StoredDefinition>) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError, ScanError } {
+    let ns = try {
+        branch_namespace(root, branch)?
+    } catch {
+        _ => fail ScanError.NamespaceFailure("branch $branch has no readable namespace")
+    }
+    let bindings = snapshot_bindings(ns)
+    let uses = Vec.new<EdgeList>()
+    let i: u64 = 0
+    while i < definitions.len() {
+        let present = try {
+            let _ = get_object(root, definitions[i].def_ref)?
+            true
+        } catch {
+            _ => false
+        }
+        if !present {
+            fail ScanError.CorruptDefinition(definitions[i].def_ref)
+        }
+        let refs = resolved_deps(refs_of_definition(definitions[i].def), bindings)
+        uses.push(EdgeList { def_ref: definitions[i].def_ref, refs: move refs })
+        i += 1
+    }
+    Snapshot { ns: ns, uses: move uses }
+}
+
+/// The branch's namespace, off its `<branch>.ns` refs file. A store that has
+/// never written the branch has no entries, which is an empty namespace rather
+/// than a failure.
+priv fn branch_namespace(root: str, branch: str) -> Namespace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let entries = list_refs(root, branch)?
+    let ns = empty_namespace()
+    let i: u64 = 0
+    while i < entries.len() {
+        ns = ns.bind(entries[i].name, entries[i].def_ref)
+        i += 1
+    }
+    ns
+}
+
+/// Raw refs, resolved through this branch's names, deduped first-seen.
+priv fn resolved_deps(raw: Vec<DefinitionRef>, bindings: Vec<NameBinding>) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < raw.len() {
+        let dep = resolve_name_binding(bindings, raw[i])
+        if !out.contains(dep) {
+            out.push(dep)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn snapshot_namespace(snapshot: Snapshot) -> Namespace {
+    Namespace { entries: snapshot.ns.entries.clone() }
+}
+
+/// Every name on this branch that binds `r`, sorted. Two names for one content
+/// ref is normal — the ref is the identity, the names are the labels.
+pub fn snapshot_names(snapshot: Snapshot, r: DefinitionRef) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < snapshot.ns.entries.len() {
+        if snapshot.ns.entries[i].def_ref == r {
+            out.push(snapshot.ns.entries[i].path.clone())
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+/// Everything defined on this branch that mentions `r`, in read order, never
+/// including `r` itself.
+pub fn snapshot_dependents(snapshot: Snapshot, r: DefinitionRef) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < snapshot.uses.len() {
+        let caller = snapshot.uses[i].def_ref
+        if caller != r && snapshot.uses[i].refs.contains(r) && !out.contains(caller) {
+            out.push(caller)
+        }
+        i += 1
+    }
+    out
+}
+
+/// What `r` depends on, keeping only refs this snapshot actually holds: an edge
+/// to a ref the branch does not define is not a load the closure can promise.
+pub fn snapshot_dependencies(snapshot: Snapshot, r: DefinitionRef) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < snapshot.uses.len() {
+        if snapshot.uses[i].def_ref == r {
+            let j: u64 = 0
+            while j < snapshot.uses[i].refs.len() {
+                let dep = snapshot.uses[i].refs[j]
+                if snapshot_defines(snapshot, dep) && !out.contains(dep) {
+                    out.push(dep)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Does this snapshot hold a definition for `r`?
+pub fn snapshot_defines(snapshot: Snapshot, r: DefinitionRef) -> bool {
+    let i: u64 = 0
+    while i < snapshot.uses.len() {
+        if snapshot.uses[i].def_ref == r {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The largest set containing `root` that nothing outside it depends on: a
+/// retractable group. A dependency joins only when every one of its callers is
+/// already in, so pulling it in can never strand a definition outside the set.
+pub fn exclusive_closure(snapshot: Snapshot, root: DefinitionRef) -> Vec<DefinitionRef> {
+    let selected = Vec.new<DefinitionRef>()
+    selected.push(root)
+    let members = Vec.new<DefinitionRef>()
+    members.push(root)
+    let growing = true
+    while growing {
+        growing = false
+        let additions = Vec.new<DefinitionRef>()
+        let i: u64 = 0
+        while i < selected.len() {
+            let deps = snapshot_dependencies(snapshot, selected[i])
+            let j: u64 = 0
+            while j < deps.len() {
+                let dep = deps[j]
+                if !members.contains(dep) && !additions.contains(dep) && callers_all_members(snapshot, dep, members) {
+                    additions.push(dep)
+                    growing = true
+                }
+                j += 1
+            }
+            i += 1
+        }
+        let k: u64 = 0
+        while k < additions.len() {
+            selected.push(additions[k])
+            members.push(additions[k])
+            k += 1
+        }
+    }
+    selected
+}
+
+priv fn callers_all_members(snapshot: Snapshot, r: DefinitionRef, members: Vec<DefinitionRef>) -> bool {
+    let callers = snapshot_dependents(snapshot, r)
+    let i: u64 = 0
+    while i < callers.len() {
+        if !members.contains(callers[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+priv fn snapshot_int_definition() -> Definition {
+    Definition.TermDef { term: Term.Int(1), typ: Type.Builtin(BuiltinType.IntType) }
+}
+
+priv fn snapshot_ref_definition(r: DefinitionRef) -> Definition {
+    Definition.TermDef { term: Term.RefTo(r), typ: Type.Builtin(BuiltinType.IntType) }
+}
+
+test "dependency_snapshot resolves name refs through the branch and answers both directions" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/dependency-snapshot-read"
+            let a_ref = put_object(root, "def:a")?
+            let f_ref = put_object(root, "def:f")?
+            put_ref(root, "main", "a", a_ref)?
+            // A second label for the same content: the ref is the identity.
+            put_ref(root, "main", "zz.a", a_ref)?
+            put_ref(root, "main", "f", f_ref)?
+            let defs = Vec.new<StoredDefinition>()
+            defs.push(StoredDefinition { def_ref: a_ref, def: snapshot_int_definition() })
+            // `f`'s body mentions the *name* "a"; the snapshot must file the
+            // content ref, not the name ref.
+            defs.push(StoredDefinition { def_ref: f_ref, def: snapshot_ref_definition(name_ref("a")) })
+            let snapshot = read_dependency_snapshot(root, "main", defs)?
+
+            let deps = snapshot_dependencies(snapshot, f_ref)
+            assert deps.len() == 1
+            assert deps[0] == a_ref
+            assert snapshot_dependencies(snapshot, a_ref).len() == 0
+
+            let callers = snapshot_dependents(snapshot, a_ref)
+            assert callers.len() == 1
+            assert callers[0] == f_ref
+
+            let labels = snapshot_names(snapshot, a_ref)
+            assert labels.len() == 2
+            assert labels[0] == "a"
+            assert labels[1] == "zz.a"
+
+            let ns = snapshot_namespace(snapshot)
+            assert ns.len() == 3
+            assert ns.lookup("f") == .Some(f_ref)
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "dependency_snapshot keeps a self reference out of its own dependents" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/dependency-snapshot-self"
+            let f_ref = put_object(root, "def:self")?
+            put_ref(root, "main", "f", f_ref)?
+            let defs = Vec.new<StoredDefinition>()
+            // A definition whose body mentions its own name: an edge to itself,
+            // which is not a caller in any sense a retraction cares about.
+            defs.push(StoredDefinition { def_ref: f_ref, def: snapshot_ref_definition(name_ref("f")) })
+            let snapshot = read_dependency_snapshot(root, "main", defs)?
+            assert snapshot_dependencies(snapshot, f_ref).len() == 1
+            assert snapshot_dependents(snapshot, f_ref).len() == 0
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "snapshot_bindings cover every name and unbound refs stay absolute" {
+    let a_ref = name_ref("a-content")
+    let f_ref = name_ref("f-content")
+    let ns = empty_namespace()
+        .bind("ns.b", a_ref)
+        .bind("ns.a", a_ref)
+        .bind("f", f_ref)
+    let bindings = snapshot_bindings(ns)
+    assert bindings.len() == 3
+    assert resolve_name_binding(bindings, name_ref("ns.a")) == a_ref
+    assert resolve_name_binding(bindings, name_ref("ns.b")) == a_ref
+    assert resolve_name_binding(bindings, name_ref("f")) == f_ref
+    // Nothing binds this name here, so it resolves to itself: an unbound ref is
+    // a finished address, not a hole.
+    let ghost = name_ref("ghost")
+    assert resolve_name_binding(bindings, ghost) == ghost
+    // A content ref that no name derives to passes through untouched.
+    assert resolve_name_binding(bindings, a_ref) == a_ref
+    assert resolve_name_binding(Vec.new<NameBinding>(), ghost) == ghost
+}
+
+test "a definition whose bytes are not in the store is a corrupt definition, not a skip" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/dependency-snapshot-corrupt"
+            let stored = put_object(root, "def:a")?
+            put_ref(root, "main", "a", stored)?
+            let missing = name_ref("never-stored")
+            let defs = Vec.new<StoredDefinition>()
+            defs.push(StoredDefinition { def_ref: missing, def: snapshot_int_definition() })
+            let caught = try {
+                let _ = read_dependency_snapshot(root, "main", defs)?
+                false
+            } catch {
+                ScanError.CorruptDefinition(r) => r == missing
+                _ => false
+            }
+            assert caught
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "exclusive_closure admits a dependency only when every caller is already in" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/dependency-snapshot-closure"
+            let d_ref = put_object(root, "def:d")?
+            let r_ref = put_object(root, "def:r")?
+            let o_ref = put_object(root, "def:o")?
+            put_ref(root, "main", "d", d_ref)?
+            put_ref(root, "main", "r", r_ref)?
+            put_ref(root, "main", "o", o_ref)?
+            let shared = Vec.new<StoredDefinition>()
+            shared.push(StoredDefinition { def_ref: d_ref, def: snapshot_int_definition() })
+            shared.push(StoredDefinition { def_ref: r_ref, def: snapshot_ref_definition(name_ref("d")) })
+            shared.push(StoredDefinition { def_ref: o_ref, def: snapshot_ref_definition(name_ref("d")) })
+            let both = read_dependency_snapshot(root, "main", shared)?
+            // `d` is reachable from the root, but `o` — its other caller — is
+            // outside the closure, so pulling `d` in would strand `o`.
+            let blocked = exclusive_closure(both, r_ref)
+            assert blocked.len() == 1
+            assert blocked[0] == r_ref
+
+            // With `o` gone, `d`'s only caller is the root: it joins.
+            let alone = Vec.new<StoredDefinition>()
+            alone.push(StoredDefinition { def_ref: d_ref, def: snapshot_int_definition() })
+            alone.push(StoredDefinition { def_ref: r_ref, def: snapshot_ref_definition(name_ref("d")) })
+            let one_caller = read_dependency_snapshot(root, "main", alone)?
+            let closure = exclusive_closure(one_caller, r_ref)
+            assert closure.len() == 2
+            assert closure[0] == r_ref
+            assert closure[1] == d_ref
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "describe_scan_error is the one place a scan failure becomes a sentence" {
+    assert describe_scan_error(ScanError.NamespaceFailure("branch main has no readable namespace")) == "branch main has no readable namespace"
+    let r = name_ref("x")
+    assert describe_scan_error(ScanError.CorruptDefinition(r)) == "corrupt or unreadable definition ${ref_hex(r)}"
+}

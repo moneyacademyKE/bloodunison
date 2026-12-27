@@ -1,0 +1,697 @@
+// MCP session layer: a selected-branch view plus explicit source overlays.
+//
+// Ported from /Users/moe/gleamunison/src/gleamunison/{mcp_session,mcp_server,
+// mcp_generation}.gleam into Blood's flat namespace, so every top-level
+// helper here carries an `mcps_` prefix.
+//
+// Deliberate divergences from the Gleam originals:
+//   * There is no Erlang session process: a session is a value, so `start`
+//     composes one and `stop` hands it back unchanged.
+//   * The read model is `agent_surface`'s AgentEntry (an authored overlay or a
+//     stored branch definition) and the MCP wire shapes come from `mcp_tools`.
+//   * The durable source is `store.blood`'s content-addressed object store, so
+//     a branch session reads each bound object back as source text and
+//     elaborates it in binding order.
+//   * Blood's parser parses one form per call, so source is split into
+//     top-level forms first and each form is evaluated in turn.
+//   * `define` is a REPL convention rather than a language form, so it is
+//     recognised in the parsed form's shape.
+//   * Tool arguments are `Map<str, str>`: there is no `Dynamic` lane, and the
+//     `agent_generate` plan reads `variables` as `key=value` pairs separated
+//     by `;`.
+//
+// The MCP session owns values; the supervised web session owns mutations.
+namespace bloodunison
+
+/// Every failure this layer can raise. One vocabulary, because a caller must
+/// be able to branch on a name instead of parsing prose.
+@derive(Eq)
+pub enum McpsError {
+    Io(str)
+    Store(str)
+    Parse(str)
+    Elaborate(str)
+    Infer(str)
+    Eval(str)
+    Missing(str)
+}
+
+/// The operator-facing sentence for a refusal, in the Gleam original's shape.
+pub fn mcps_describe(e: McpsError) -> str {
+    match e {
+        McpsError.Io(why) => "session: FAILED — $why"
+        McpsError.Store(why) => "session: FAILED — $why"
+        McpsError.Parse(why) => "session: FAILED — parse error: $why"
+        McpsError.Elaborate(why) => "session: FAILED — elaborate error: $why"
+        McpsError.Infer(why) => "session: FAILED — type error: $why"
+        McpsError.Eval(why) => "session: FAILED — eval error: $why"
+        McpsError.Missing(why) => "session: REFUSED — $why"
+    }
+}
+
+/// One session: the type cache it resolves against, the elaboration context
+/// its names live in, the codebase its definitions are stored in, the visible
+/// definitions, the read-model entries behind them, and the branch selection
+/// (absent for a scratch-only session).
+pub struct McpsSession {
+    pub cache: TypeCache
+    pub ctx: ElabCtx
+    pub codebase: Codebase
+    pub defs: Vec<NamedSurfaceDef>
+    pub entries: Vec<AgentEntry>
+    pub selection: Option<AgentSelection>
+}
+
+/// The result of evaluating source: the last value, and the advanced session.
+pub struct McpsEval {
+    pub value: str
+    pub session: McpsSession
+}
+
+/// A `define` split out of a parsed form: the name it binds, and the value it
+/// binds to it.
+@derive(Eq)
+pub struct McpsDefine {
+    pub name: str
+    pub value: SurfaceTerm
+}
+
+// ---------------------------------------------------------------------------
+// Session assembly
+// ---------------------------------------------------------------------------
+
+/// A fresh scratch-only session: the ambient builtins and their types, and no
+/// durable branch behind it.
+pub fn mcps_boot() -> McpsSession {
+    McpsSession {
+        cache: default_type_cache()
+        ctx: default_eval_ctx()
+        codebase: empty_codebase()
+        defs: Vec.new<NamedSurfaceDef>()
+        entries: Vec.new<AgentEntry>()
+        selection: .None
+    }
+}
+
+/// An explicit scratch view over already-parsed definitions.
+pub fn mcps_from_parts(cache: TypeCache, defs: Vec<NamedSurfaceDef>) -> McpsSession {
+    let entries = Vec.new<AgentEntry>()
+    let i: u64 = 0
+    while i < defs.len() {
+        entries.push(AgentEntry.Source {
+            name: defs[i].name.clone()
+            definition: defs[i].def.clone()
+            origin: AgentOrigin.Scratch
+        })
+        i += 1
+    }
+    McpsSession {
+        cache: cache.clone()
+        ctx: default_eval_ctx()
+        codebase: empty_codebase()
+        defs: defs.clone()
+        entries: entries
+        selection: .None
+    }
+}
+
+/// A durable session over one branch of the store: every bound name is read
+/// back, elaborated, and kept with the branch that produced it. The branch's
+/// own refs become the selection, so a caller can still see which names the
+/// branch binds.
+pub fn mcps_from_store(root: str, branch: str) -> Result<McpsSession, str> needs { std.sys.Fs } {
+    let session = try {
+        .Ok(mcps_from_store_failing(root, branch)?)
+    } catch {
+        e => .Err(mcps_describe(e))
+    }
+    session
+}
+
+/// The store-backed session, in the typed vocabulary. The public door above
+/// renders it as the operator sentence; this one keeps the failure names.
+priv fn mcps_from_store_failing(root: str, branch: str) -> McpsSession needs { std.sys.Fs } fails { McpsError } {
+    let refs = try {
+        list_refs(root, branch)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail McpsError.Io("i/o error: $p")
+        std.Malformed { .. } => fail McpsError.Store("branch namespace text is not valid UTF-8")
+        StoreError.NotFound { key } => fail McpsError.Store("no such object: $key")
+        StoreError.Corrupt { expected, .. } => fail McpsError.Store("corrupt object: $expected")
+        StoreError.InvalidRefEntry { line } => fail McpsError.Store("invalid ref entry: $line")
+    }
+    let session = mcps_boot()
+    let ns = empty_namespace()
+    let i: u64 = 0
+    while i < refs.len() {
+        let binding = refs[i]
+        let text = try {
+            get_object(root, binding.def_ref)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail McpsError.Io("i/o error: $p")
+            std.Malformed { .. } => fail McpsError.Store("object text is not valid UTF-8")
+            StoreError.NotFound { key } => fail McpsError.Store("no such object: $key")
+            StoreError.Corrupt { expected, .. } => fail McpsError.Store("corrupt object: $expected")
+            StoreError.InvalidRefEntry { line } => fail McpsError.Store("invalid ref entry: $line")
+        }
+        let surf = try {
+            parse_string(text)?
+        } catch {
+            ParseError { message, .. } => fail McpsError.Parse(message)
+        }
+        let elaborated = try {
+            elaborate_term(surf.clone(), session.ctx.clone())?
+        } catch {
+            e => fail McpsError.Elaborate(describe(e))
+        }
+        let term = elaborated.term
+        let typ = try {
+            infer_term(term.clone(), session.cache.clone())?
+        } catch {
+            e => fail McpsError.Infer(describe_inference_error(e))
+        }
+        let def = Definition.TermDef {
+            term: term
+            typ: typ.clone()
+        }
+        let cb = session.codebase.clone()
+        let r = cb.insert(move def.clone())
+        let cache = session.cache.clone()
+        cache.put_term(r, typ)
+        let ctx = session.ctx.clone().with_name(binding.name.clone(), r)
+        let defs = mcps_append_def(session.defs.clone(), NamedSurfaceDef {
+            name: binding.name.clone()
+            def: SurfaceDef.SurfaceTermDef(surf)
+        })
+        let entries = mcps_append_entry(session.entries.clone(), AgentEntry.Stored {
+            name: binding.name.clone()
+            ref: r
+            definition: def.clone()
+            branch: branch.clone()
+        })
+        session = McpsSession {
+            cache: cache
+            ctx: ctx
+            codebase: cb
+            defs: defs
+            entries: entries
+            selection: session.selection.clone()
+        }
+        ns = ns.bind(binding.name.clone(), binding.def_ref)
+        i += 1
+    }
+    McpsSession {
+        cache: session.cache.clone()
+        ctx: session.ctx.clone()
+        codebase: session.codebase.clone()
+        defs: session.defs.clone()
+        entries: session.entries.clone()
+        selection: .Some(AgentSelection {
+            branch: branch.clone()
+            names: ns
+        })
+    }
+}
+
+/// Rebuild a durable snapshot, then reapply only the previous scratch
+/// overlay. A successful write must not turn the session into a second scratch
+/// owner or silently discard unrelated exploratory definitions.
+pub fn mcps_overlay_scratch(fresh: McpsSession, previous: McpsSession) -> McpsSession {
+    let scratch = Vec.new<AgentEntry>()
+    let i: u64 = 0
+    while i < previous.entries.len() {
+        let entry = previous.entries[i].clone()
+        if agent_origin(entry.clone()) == AgentOrigin.Scratch {
+            scratch.push(entry)
+        }
+        i += 1
+    }
+    let combined = Vec.new<AgentEntry>()
+    let j: u64 = 0
+    while j < scratch.len() {
+        combined.push(scratch[j].clone())
+        j += 1
+    }
+    let k: u64 = 0
+    while k < fresh.entries.len() {
+        combined.push(fresh.entries[k].clone())
+        k += 1
+    }
+    // The scratch names keep the types they were computed with; the durable
+    // cache follows, so a redefined durable name resolves to the fresh type.
+    let cache_entries = Vec.new<CacheEntry>()
+    let m: u64 = 0
+    while m < scratch.len() {
+        match mcps_cache_entry(previous.cache.clone(), name_ref(agent_name(scratch[m].clone()))) {
+            .Some(entry) => cache_entries.push(entry)
+            .None => ()
+        }
+        m += 1
+    }
+    let n: u64 = 0
+    while n < fresh.cache.entries.len() {
+        cache_entries.push(fresh.cache.entries[n].clone())
+        n += 1
+    }
+    McpsSession {
+        cache: TypeCache { entries: cache_entries }
+        ctx: fresh.ctx.clone()
+        codebase: fresh.codebase.clone()
+        defs: fresh.defs.clone()
+        entries: mcps_unique_entries(combined)
+        selection: fresh.selection.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The visible catalog
+// ---------------------------------------------------------------------------
+
+/// Every name the session can resolve: the durable view plus whatever a define
+/// bound. First occurrence wins, so a listing does not change order between
+/// requests.
+pub fn mcps_visible_entries(state: McpsSession) -> Vec<AgentEntry> {
+    mcps_unique_entries(state.entries.clone())
+}
+
+/// The same catalog in the index shape the MCP surfaces consume.
+pub fn mcps_index_entries(state: McpsSession) -> Vec<IndexEntry> {
+    let out = Vec.new<IndexEntry>()
+    let entries = mcps_visible_entries(state.clone())
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i].clone() {
+            AgentEntry.Source { name, definition, .. } => {
+                out.push(IndexEntry.Source(NamedSurfaceDef {
+                    name: name
+                    def: definition
+                }))
+            }
+            AgentEntry.Stored { name, ref, definition, .. } => {
+                out.push(IndexEntry.Stored(StoredEntry {
+                    name: name
+                    def_ref: ref
+                    def: definition
+                }))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Every visible name, sorted, so a listing does not change order between
+/// requests.
+pub fn mcps_defined_names(state: McpsSession) -> Vec<str> {
+    let entries = mcps_visible_entries(state.clone())
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        names.push(agent_name(entries[i].clone()))
+        i += 1
+    }
+    names.sort()
+    names
+}
+
+/// The definition catalog as JSON: one identity per visible definition.
+pub fn mcps_definitions_json(state: McpsSession) -> str {
+    mcp_t_defs_json(state.defs.clone(), state.cache.clone(), mcps_index_entries(state.clone()))
+}
+
+/// One definition by exact name.
+pub fn mcps_get_definition(state: McpsSession, name: str) -> Result<str, str> {
+    let entries = mcps_visible_entries(state.clone())
+    let index = mcps_index_entries(state.clone())
+    let i: u64 = 0
+    while i < entries.len() {
+        if agent_name(entries[i].clone()) == name {
+            return .Ok(mcp_t_def_json(state.defs.clone(), state.cache.clone(), index[i]))
+        }
+        i += 1
+    }
+    .Err("definition not found: $name")
+}
+
+/// Substring search over definition names and bodies.
+pub fn mcps_search(state: McpsSession, query: str) -> Vec<McpSearchHit> {
+    mcp_t_search(state.defs.clone(), state.cache.clone(), mcps_index_entries(state.clone()), query)
+}
+
+/// The same search, rendered as JSON.
+pub fn mcps_search_json(state: McpsSession, query: str) -> str {
+    mcp_t_hits_json(mcps_search(state.clone(), query))
+}
+
+/// Callers of a name: every visible definition with a dependency edge to it.
+pub fn mcps_callers_of(state: McpsSession, name: str) -> Vec<str> {
+    callers_of(datoms_of_entries(mcps_index_entries(state.clone())), name)
+}
+
+/// Dependencies of a definition: in-corpus names its body references.
+pub fn mcps_deps_of(state: McpsSession, name: str) -> Vec<str> {
+    deps_of(datoms_of_entries(mcps_index_entries(state.clone())), name)
+}
+
+/// Definitions filtered by kind (term, type, ability, type-alias).
+pub fn mcps_defs_by_kind(state: McpsSession, kind: str) -> Vec<str> {
+    defs_by_kind(datoms_of_entries(mcps_index_entries(state.clone())), kind)
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+/// The entries of `entries` with the first occurrence of each name kept.
+priv fn mcps_unique_entries(entries: Vec<AgentEntry>) -> Vec<AgentEntry> {
+    let out = Vec.new<AgentEntry>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = agent_name(entries[i].clone())
+        let seen = false
+        let j: u64 = 0
+        while j < out.len() {
+            if agent_name(out[j].clone()) == name {
+                seen = true
+            }
+            j += 1
+        }
+        if !seen {
+            out.push(entries[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// One definition appended to a definition list.
+priv fn mcps_append_def(defs: Vec<NamedSurfaceDef>, d: NamedSurfaceDef) -> Vec<NamedSurfaceDef> {
+    let out = defs.clone()
+    out.push(d.clone())
+    out
+}
+
+/// One entry appended to an entry list.
+priv fn mcps_append_entry(entries: Vec<AgentEntry>, e: AgentEntry) -> Vec<AgentEntry> {
+    let out = entries.clone()
+    out.push(e.clone())
+    out
+}
+
+/// The cache slot a ref names, if the cache holds one.
+priv fn mcps_cache_entry(cache: TypeCache, r: DefinitionRef) -> Option<CacheEntry> {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].def_ref == r {
+            return .Some(cache.entries[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+/// The `define` shape of a parsed form: the name it binds and the value it
+/// binds to it. `define` is a REPL convention rather than a language form, so
+/// it is recognised in the parsed form's shape.
+pub fn mcps_as_define(surf: SurfaceTerm) -> Option<McpsDefine> {
+    if surf is SurfaceTerm.SList(items) {
+        if items.len() == 3 {
+            if items[0] is SurfaceTerm.SVar(head) {
+                if head == "define" {
+                    if items[1] is SurfaceTerm.SVar(name) {
+                        return .Some(McpsDefine {
+                            name: name.clone()
+                            value: items[2].clone()
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Bind one definition: elaborate the value, infer its type, store it by
+/// content address, teach the cache the type, and bind the name to its ref.
+/// The name then resolves for every later form, exactly as a stored branch
+/// definition does.
+priv fn mcps_bind_failing(
+    state: McpsSession,
+    name: str,
+    value: SurfaceTerm,
+) -> McpsSession fails { McpsError } {
+    let elaborated = try {
+        elaborate_term(value.clone(), state.ctx.clone())?
+    } catch {
+        e => fail McpsError.Elaborate(describe(e))
+    }
+    let term = elaborated.term
+    let typ = try {
+        infer_term(term.clone(), state.cache.clone())?
+    } catch {
+        e => fail McpsError.Infer(describe_inference_error(e))
+    }
+    let def = Definition.TermDef {
+        term: term
+        typ: typ.clone()
+    }
+    let codebase = state.codebase.clone()
+    let r = codebase.insert(move def.clone())
+    let cache = state.cache.clone()
+    cache.put_term(r, typ)
+    let ctx = state.ctx.clone().with_name(name.clone(), r)
+    let surface = SurfaceDef.SurfaceTermDef(value.clone())
+    let defs = mcps_append_def(state.defs.clone(), NamedSurfaceDef {
+        name: name.clone()
+        def: surface.clone()
+    })
+    let entries = mcps_append_entry(state.entries.clone(), AgentEntry.Source {
+        name: name.clone()
+        definition: surface
+        origin: AgentOrigin.Scratch
+    })
+    McpsSession {
+        cache: cache
+        ctx: ctx
+        codebase: codebase
+        defs: defs
+        entries: entries
+        selection: state.selection.clone()
+    }
+}
+
+/// Bind one definition, reporting the refusal as the operator sentence.
+pub fn mcps_bind(
+    state: McpsSession,
+    name: str,
+    value: SurfaceTerm,
+) -> Result<McpsSession, str> {
+    let bound = try {
+        .Ok(mcps_bind_failing(state, name, value)?)
+    } catch {
+        e => .Err(mcps_describe(e))
+    }
+    bound
+}
+
+/// Evaluate one expression against the session: elaborate, typecheck, run.
+/// The static gate comes first on purpose — an expression that does not type
+/// is refused before it can have a value.
+pub fn mcps_eval_expression(state: McpsSession, surf: SurfaceTerm) -> Result<str, str> {
+    let elaborated = try {
+        elaborate_term(surf.clone(), state.ctx.clone())?
+    } catch {
+        e => return .Err("elaborate error: ${describe(e)}")
+    }
+    let term = elaborated.term
+    let _ = try {
+        infer_term(term.clone(), state.cache.clone())?
+    } catch {
+        e => return .Err("type error: ${describe_inference_error(e)}")
+    }
+    let value = try {
+        eval_term(term, empty_env(), state.codebase.clone())?
+    } catch {
+        EvalError { message } => return .Err("eval error: $message")
+    }
+    .Ok(format_repl_value(value))
+}
+
+/// Split source into its top-level forms. Blood's parser takes one form per
+/// call, so the source is cut into forms first and each form is evaluated in
+/// turn. A form is the text between the parentheses that enclose it; text
+/// inside a string literal is never a boundary.
+pub fn mcps_split_forms(source: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let depth: i64 = 0
+    let start: u64 = 0
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < source.len() {
+        let c = source.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                in_string = false
+            }
+        } else {
+            if c == 34 {
+                in_string = true
+            } else if c == 40 {
+                if depth == 0 {
+                    start = i
+                }
+                depth += 1
+            } else if c == 41 {
+                depth -= 1
+                if depth == 0 {
+                    out.push(source[start..(i + 1)].clone())
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Evaluate a list of forms in order. A `define` binds the name and the value
+/// of the evaluation becomes that name; anything else is an expression whose
+/// rendered value becomes the new last value.
+priv fn mcps_eval_forms(
+    state: McpsSession,
+    forms: Vec<str>,
+    last: str,
+) -> Result<McpsEval, str> {
+    let current = state.clone()
+    let value = last.clone()
+    let i: u64 = 0
+    while i < forms.len() {
+        let surf = try {
+            parse_string(forms[i].clone())?
+        } catch {
+            ParseError { message, .. } => return .Err("parse error: $message")
+        }
+        match mcps_as_define(surf.clone()) {
+            .Some(binding) => {
+                let bound = try {
+                    mcps_bind_failing(current.clone(), binding.name.clone(), binding.value.clone())?
+                } catch {
+                    e => return .Err(mcps_describe(e))
+                }
+                current = bound
+                value = binding.name.clone()
+            }
+            .None => {
+                match mcps_eval_expression(current.clone(), surf.clone()) {
+                    .Ok(rendered) => value = rendered,
+                    .Err(error) => return .Err(error)
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(McpsEval {
+        value: value.clone()
+        session: current.clone()
+    })
+}
+
+/// Evaluate source against the session and return the last value plus the
+/// advanced session. A `define` binds a name for later evaluation; anything
+/// else is an expression.
+pub fn mcps_eval_source(state: McpsSession, source: str) -> Result<McpsEval, str> {
+    mcps_eval_forms(state, mcps_split_forms(source), "")
+}
+
+/// Bind one definition by name, so a later evaluation sees it.
+pub fn mcps_define_source(
+    state: McpsSession,
+    name: str,
+    source: str,
+) -> Result<McpsEval, str> {
+    mcps_eval_source(state, "(define $name $source)")
+}
+
+/// Load a source file through the same pipeline an evaluation uses: the
+/// defines bind, the other forms are evaluated.
+pub fn mcps_load_file(state: McpsSession, path: str) -> Result<McpsSession, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => return .Err("i/o error: $p")
+        std.Malformed { .. } => return .Err("file text is not valid UTF-8")
+    }
+    match mcps_eval_source(state, text) {
+        .Ok(outcome) => .Ok(outcome.session)
+        .Err(error) => .Err(error)
+    }
+}
+
+/// Server descriptor matching `mcp_server.gleam`.
+pub fn mcps_server_name() -> str { "bloodunison" }
+
+/// Generation tool descriptor matching `mcp_generation.gleam`.
+pub fn mcps_generation_tool() -> McpToolSpec {
+    McpToolSpec {
+        name: "generate"
+        description: "Generate, typecheck, and verify a BloodUnison definition against a specification."
+    }
+}
+
+test "mcps_split_forms splits multiple top-level forms and respects strings" {
+    let forms = mcps_split_forms("(define a \"(not a form)\") (+ 1 2)")
+    assert forms.len() == 2
+    assert forms[0] == "(define a \"(not a form)\")"
+    assert forms[1] == "(+ 1 2)"
+}
+
+test "mcps_eval_source evaluates arithmetic and defines bindings" {
+    let s0 = mcps_boot()
+    match mcps_eval_source(s0, "(define answer 42) (+ answer 8)") {
+        .Ok(ev) => assert ev.value == "50"
+        .Err(_) => assert false
+    }
+}
+
+test "mcps_eval_source refuses ill-typed expression before eval" {
+    let s0 = mcps_boot()
+    match mcps_eval_source(s0, "(+ 1 \"nope\")") {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg.starts_with("type error:")
+    }
+}
+
+test "mcps_load_file loads forms hermetically under MemFs" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/mem/mcps")?
+            std.sys.write_text("/mem/mcps/init.gu", "(define base 10)")?
+            match mcps_load_file(mcps_boot(), "/mem/mcps/init.gu") {
+                .Ok(s1) => {
+                    match mcps_eval_source(s1, "(+ base 5)") {
+                        .Ok(ev) => ev.value == "15"
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => false
+            }
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "mcps server and generation tool descriptors" {
+    assert mcps_server_name() == "bloodunison"
+    let spec = mcps_generation_tool()
+    assert spec.name == "generate"
+}

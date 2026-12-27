@@ -1,0 +1,253 @@
+namespace bloodunison
+
+/// One admission policy before tokenization or recursive parsing.
+/// Limits are resource policy, not grammar; the parser still diagnoses syntax.
+/// Faithfully ports gleamunison_source_budget.erl (5 limits + quote depth + control bytes).
+@derive(Copy, Eq)
+pub struct Budget {
+    pub bytes: u64
+    pub tokens: u64
+    pub depth: u64
+    pub forms: u64
+    pub token_bytes: u64
+}
+
+pub fn default_budget() -> Budget {
+    Budget {
+        bytes: 1048576
+        tokens: 100000
+        depth: 1024
+        forms: 4096
+        token_bytes: 16384
+    }
+}
+
+pub struct BudgetError {
+    pub reason: str
+}
+
+priv enum ScanMode {
+    Normal
+    Comment
+    Text
+    Atom
+}
+
+priv fn is_control_byte(b: u8) -> bool {
+    b == 127u8 || (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 13u8 || b == 32u8
+}
+
+priv fn is_atom_delim(b: u8) -> bool {
+    is_ws(b) || b == 40u8 || b == 41u8 || b == 59u8 || b == 39u8
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    if n == 0u8 { "0" }
+    else if n == 1u8 { "1" }
+    else if n == 2u8 { "2" }
+    else if n == 3u8 { "3" }
+    else if n == 4u8 { "4" }
+    else if n == 5u8 { "5" }
+    else if n == 6u8 { "6" }
+    else if n == 7u8 { "7" }
+    else if n == 8u8 { "8" }
+    else if n == 9u8 { "9" }
+    else if n == 10u8 { "A" }
+    else if n == 11u8 { "B" }
+    else if n == 12u8 { "C" }
+    else if n == 13u8 { "D" }
+    else if n == 14u8 { "E" }
+    else { "F" }
+}
+
+priv fn control_error(b: u8) -> BudgetError {
+    let hi = hex_nibble(b / 16u8)
+    let lo = hex_nibble(b % 16u8)
+    BudgetError { reason: "source limit: control character U+00$hi$lo" }
+}
+
+pub fn check_budget(source: str) fails { BudgetError } {
+    check_budget_with(source, default_budget())?
+}
+
+pub fn check_budget_with(source: str, budget: Budget) fails { BudgetError } {
+    if budget.bytes == 0 || budget.tokens == 0 || budget.depth == 0 || budget.forms == 0 || budget.token_bytes == 0 {
+        fail BudgetError { reason: "source limit: invalid budget" }
+    }
+    let n = source.len()
+    if n > budget.bytes {
+        fail BudgetError { reason: "source limit: bytes" }
+    }
+    let mode = ScanMode.Normal
+    let tokens: u64 = 0
+    let stack = Vec.new<u64>()
+    let depth: u64 = 0
+    let quotes: u64 = 0
+    let forms: u64 = 0
+    let tok_size: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = source.byte(i)
+        if is_control_byte(b) {
+            fail control_error(b)
+        }
+        match mode {
+            ScanMode.Comment => {
+                if b == 10u8 {
+                    mode = ScanMode.Normal
+                    tok_size = 0
+                } else {
+                    tok_size += 1
+                }
+                i += 1
+            }
+            ScanMode.Text => {
+                if b == 92u8 && i + 1 < n {
+                    let next_b = source.byte(i + 1)
+                    if next_b == 34u8 || next_b == 92u8 || next_b == 110u8 {
+                        tok_size += 2
+                        i += 2
+                    } else {
+                        tok_size += 1
+                        i += 1
+                    }
+                } else if b == 34u8 {
+                    mode = ScanMode.Normal
+                    if depth >= quotes { depth -= quotes } else { depth = 0 }
+                    quotes = 0
+                    tok_size += 1
+                    i += 1
+                } else {
+                    tok_size += 1
+                    i += 1
+                }
+            }
+            ScanMode.Atom => {
+                if is_atom_delim(b) {
+                    mode = ScanMode.Normal
+                    if depth >= quotes { depth -= quotes } else { depth = 0 }
+                    quotes = 0
+                    tok_size = 0
+                } else {
+                    tok_size += 1
+                    i += 1
+                }
+            }
+            ScanMode.Normal => {
+                if is_ws(b) {
+                    tok_size = 0
+                    i += 1
+                } else if b == 59u8 {
+                    mode = ScanMode.Comment
+                    tokens += 1
+                    tok_size = 1
+                    i += 1
+                } else if b == 39u8 {
+                    if stack.len() == 0 && quotes == 0 { forms += 1 }
+                    tokens += 1
+                    depth += 1
+                    quotes += 1
+                    tok_size = 0
+                    i += 1
+                } else if b == 40u8 {
+                    if stack.len() == 0 && quotes == 0 { forms += 1 }
+                    tokens += 1
+                    stack.push(quotes + 1)
+                    depth += 1
+                    quotes = 0
+                    tok_size = 0
+                    i += 1
+                } else if b == 41u8 {
+                    tokens += 1
+                    if stack.len() == 0 {
+                        depth = 0
+                        quotes = 0
+                    } else {
+                        let charge = try { stack.pop()? } catch { std.NotFound { .. } => 0 }
+                        let drop_d = charge + quotes
+                        if depth >= drop_d { depth -= drop_d } else { depth = 0 }
+                        quotes = 0
+                    }
+                    tok_size = 0
+                    i += 1
+                } else if b == 34u8 {
+                    if stack.len() == 0 && quotes == 0 { forms += 1 }
+                    mode = ScanMode.Text
+                    tokens += 1
+                    tok_size = 1
+                    i += 1
+                } else {
+                    if stack.len() == 0 && quotes == 0 { forms += 1 }
+                    mode = ScanMode.Atom
+                    tokens += 1
+                    tok_size = 1
+                    i += 1
+                }
+            }
+        }
+        if tokens > budget.tokens {
+            fail BudgetError { reason: "source limit: tokens" }
+        }
+        if depth > budget.depth {
+            fail BudgetError { reason: "source limit: depth" }
+        }
+        if forms > budget.forms {
+            fail BudgetError { reason: "source limit: forms" }
+        }
+        if tok_size > budget.token_bytes {
+            fail BudgetError { reason: "source limit: token bytes" }
+        }
+    }
+}
+
+priv fn expect_err(src: str, b: Budget) -> str {
+    try {
+        check_budget_with(src, b)?
+        ""
+    } catch {
+        BudgetError { reason } => reason
+    }
+}
+
+test "source_budget accepts normal input" {
+    assert expect_err("(define x (+ 1 2))", default_budget()) == ""
+}
+
+test "source_budget rejects invalid zero budget" {
+    let b = Budget { bytes: 0, tokens: 10, depth: 10, forms: 10, token_bytes: 10 }
+    assert expect_err("1", b) == "source limit: invalid budget"
+}
+
+test "source_budget enforces all 5 limits and quote depth" {
+    let b_bytes = Budget { bytes: 8, tokens: 100, depth: 10, forms: 10, token_bytes: 100 }
+    assert expect_err("(define long_name 12345)", b_bytes) == "source limit: bytes"
+
+    let b_tok = Budget { bytes: 1024, tokens: 3, depth: 10, forms: 10, token_bytes: 100 }
+    assert expect_err("(a b c)", b_tok) == "source limit: tokens"
+
+    let b_depth = Budget { bytes: 1024, tokens: 100, depth: 2, forms: 10, token_bytes: 100 }
+    assert expect_err("(((1)))", b_depth) == "source limit: depth"
+    assert expect_err("'''x", b_depth) == "source limit: depth"
+
+    let b_forms = Budget { bytes: 1024, tokens: 100, depth: 10, forms: 2, token_bytes: 100 }
+    assert expect_err("a b c", b_forms) == "source limit: forms"
+
+    let b_tbytes = Budget { bytes: 1024, tokens: 100, depth: 10, forms: 10, token_bytes: 4 }
+    assert expect_err("abcdef", b_tbytes) == "source limit: token bytes"
+}
+
+test "source_budget rejects ASCII control bytes" {
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_byte(0u8)
+    let nul_str = try { nul_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+    assert expect_err(nul_str, default_budget()) == "source limit: control character U+0000"
+
+    let del_bytes = std.bytes.Bytes.new()
+    del_bytes.push_byte(127u8)
+    let del_str = try { del_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+    assert expect_err(del_str, default_budget()) == "source limit: control character U+007F"
+}

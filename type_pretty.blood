@@ -1,0 +1,369 @@
+// Port of /Users/moe/gleamunison/src/gleamunison/type_pretty.gleam.
+//
+// Deliberate divergence from the Gleam original: Gleamunison renders through
+// `glam`'s Document algebra. Blood's `std` has no such package, and a
+// dependency for four combinators (concat/nest/group/soft_break) is not worth
+// the coupling, so the small Wadler algebra it needs lives here: Doc plus a
+// width-fitting renderer that reproduces the same 80-column output.
+namespace bloodunison
+
+/// The layout algebra: text, break points, and the two grouping levers.
+/// Postfix-style data rather than a recursive struct, because a Blood struct
+/// cannot hold itself and every constructor here composes over `Vec<Doc>`.
+@derive(Eq)
+pub enum Doc {
+    Text(str)
+    SoftBreak
+    Concat(Vec<Doc>)
+    Nest(u64, Vec<Doc>)
+    Group(Vec<Doc>)
+}
+
+pub fn text(move s: str) -> Doc {
+    Doc.Text(move s)
+}
+
+pub fn soft_break() -> Doc {
+    Doc.SoftBreak
+}
+
+pub fn space() -> Doc {
+    Doc.Text(" ")
+}
+
+pub fn concat(move docs: Vec<Doc>) -> Doc {
+    Doc.Concat(move docs)
+}
+
+pub fn nest(indent: u64, move docs: Vec<Doc>) -> Doc {
+    Doc.Nest(indent, move docs)
+}
+
+pub fn group(move docs: Vec<Doc>) -> Doc {
+    Doc.Group(move docs)
+}
+
+pub fn var_name(index: i64) -> str {
+    if index < 26 {
+        alphabet_char(index.to_u64())
+    } else {
+        let char_idx = (index % 26).to_u64()
+        let suffix = index / 26
+        let letter = alphabet_char(char_idx)
+        "$letter$suffix"
+    }
+}
+
+/// One letter of the a..z alphabet, by index. The Gleam original walks a list;
+/// a string slice says the same thing without the walk.
+priv fn alphabet_char(index: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    alphabet[index..index + 1].clone()
+}
+
+pub fn builtin_name(bt: BuiltinType) -> str {
+    match bt {
+        BuiltinType.IntType => "Int"
+        BuiltinType.FloatType => "Float"
+        BuiltinType.TextType => "Text"
+        BuiltinType.BoolType => "Boolean"
+        BuiltinType.ListType => "List"
+        BuiltinType.HandlerType => "Handler"
+    }
+}
+
+pub fn type_to_doc(t: Type) -> Doc {
+    match t {
+        Type.TypeVar(idx) => text(var_name(idx))
+        Type.AbilityVar(idx) => text("e$idx")
+        Type.Builtin(bt) => text(builtin_name(bt))
+        Type.App { name, args } => app_doc(name, args)
+        Type.Fn { params, result, reqs } => fn_doc(params, result, reqs)
+    }
+}
+
+priv fn app_doc(name_ref: DefinitionRef, args: Vec<Type>) -> Doc {
+    let name_doc = text("#${short_ref_hex(name_ref)}")
+    if args.len() == 0 {
+        name_doc
+    } else {
+        let arg_docs = Vec.new<Doc>()
+        let i: u64 = 0
+        while i < args.len() {
+            arg_docs.push(type_to_doc(args[i]))
+            i += 1
+        }
+        let sep = concat([text(","), space()])
+        group([
+            name_doc,
+            text("["),
+            nest(2, [soft_break(), join_docs(arg_docs, sep)]),
+            soft_break(),
+            text("]"),
+        ])
+    }
+}
+
+priv fn req_doc(reqs: Requirement) -> Doc {
+    if reqs.abilities.len() == 0 {
+        text("")
+    } else {
+        let ability_docs = Vec.new<Doc>()
+        let i: u64 = 0
+        while i < reqs.abilities.len() {
+            ability_docs.push(req_element_doc(reqs.abilities[i]))
+            i += 1
+        }
+        concat([
+            text("{"),
+            join_docs(ability_docs, concat([text(","), space()])),
+            text("}"),
+        ])
+    }
+}
+
+priv fn req_element_doc(el: ReqElement) -> Doc {
+    match el {
+        ReqElement.ReqVar(idx) => text("e$idx")
+        ReqElement.Concrete(ability) => text("#${short_ref_hex(ability.decl)}")
+    }
+}
+
+priv fn fn_doc(params: Vec<Type>, result: Type, reqs: Requirement) -> Doc {
+    let all_parts = Vec.new<Doc>()
+    let i: u64 = 0
+    while i < params.len() {
+        all_parts.push(type_to_doc(params[i]))
+        i += 1
+    }
+    all_parts.push(type_to_doc(result))
+
+    let arrow = concat([text("->"), req_doc(reqs)])
+    let sep = concat([space(), arrow, space()])
+    group([join_docs(all_parts, sep)])
+}
+
+priv fn join_docs(docs: Vec<Doc>, sep: Doc) -> Doc {
+    let out = Vec.new<Doc>()
+    let i: u64 = 0
+    while i < docs.len() {
+        if i > 0 {
+            out.push(sep.clone())
+        }
+        out.push(docs[i].clone())
+        i += 1
+    }
+    concat(out)
+}
+
+// --- renderer -------------------------------------------------------------
+
+/// One pending piece of work: a doc, the indent in force, and whether it must
+/// sit flat on the current line (a group that already fit).
+@derive(Eq)
+priv struct Frame {
+    indent: u64
+    flat: bool
+    doc: Doc
+}
+
+pub fn to_string(doc: Doc, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let work = Vec.new<Frame>()
+    work.push(Frame { indent: 0, flat: false, doc: doc.clone() })
+    let rem = width.to_i64()
+
+    while work.len() > 0 {
+        let frame = take_top(mut work)
+        match frame.doc {
+            Doc.Text(s) => {
+                out.push_str(s)
+                rem -= s.len().to_i64()
+            }
+            Doc.SoftBreak => {
+                if frame.flat {
+                    // A flat break is nothing at all: that is what soft means.
+                } else {
+                    out.push_byte(10)
+                    let k: u64 = 0
+                    while k < frame.indent {
+                        out.push_byte(32)
+                        k += 1
+                    }
+                    rem = width.to_i64() - frame.indent.to_i64()
+                }
+            }
+            Doc.Concat(docs) => push_rev(mut work, docs, frame.indent, frame.flat)
+            Doc.Nest(n, docs) => push_rev(mut work, docs, frame.indent + n, frame.flat)
+            Doc.Group(docs) => {
+                let candidate = Vec.new<Frame>()
+                let i: u64 = 0
+                while i < work.len() {
+                    candidate.push(work[i].clone())
+                    i += 1
+                }
+                push_rev(mut candidate, docs, frame.indent, true)
+                if fits(rem, candidate) {
+                    push_rev(mut work, docs, frame.indent, true)
+                } else {
+                    push_rev(mut work, docs, frame.indent, false)
+                }
+            }
+        }
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+fn push_rev(mut stack: Vec<Frame>, docs: Vec<Doc>, indent: u64, flat: bool) {
+    let i = docs.len()
+    while i > 0 {
+        i -= 1
+        stack.push(Frame { indent: indent, flat: flat, doc: docs[i].clone() })
+    }
+}
+
+/// Does the pending work still fit on the current line at `rem` columns to go?
+/// Stops at the first break that would actually break: that ends the line, so
+/// everything after it is somebody else's width problem.
+fn fits(rem: i64, work: Vec<Frame>) -> bool {
+    let left = rem
+    let stack = Vec.new<Frame>()
+    let i: u64 = 0
+    while i < work.len() {
+        stack.push(work[i].clone())
+        i += 1
+    }
+
+    while stack.len() > 0 {
+        if left < 0 {
+            return false
+        }
+        let frame = take_top(mut stack)
+        match frame.doc {
+            Doc.Text(s) => left -= s.len().to_i64()
+            Doc.SoftBreak => {
+                if frame.flat {
+                    // zero width flat
+                } else {
+                    return true
+                }
+            }
+            Doc.Concat(docs) => push_rev(mut stack, docs, frame.indent, frame.flat)
+            Doc.Nest(n, docs) => push_rev(mut stack, docs, frame.indent + n, frame.flat)
+            Doc.Group(docs) => push_rev(mut stack, docs, frame.indent, frame.flat)
+        }
+    }
+
+    left >= 0
+}
+
+pub fn pretty_print(t: Type) -> str {
+    to_string(type_to_doc(t), 80)
+}
+
+/// The top of the pending stack. The render loop checks `len() > 0` first, so
+/// the empty case is unreachable; the fallback keeps the call site free of a
+/// failure row rather than dressing an impossible branch as an error.
+priv fn take_top(mut stack: Vec<Frame>) -> Frame {
+    try {
+        stack.pop()?
+    } catch {
+        std.NotFound { .. } => Frame { indent: 0, flat: true, doc: Doc.Text("") }
+    }
+}
+
+// --- tests ----------------------------------------------------------------
+
+test "var_name walks the alphabet then takes a numeric suffix" {
+    assert var_name(0) == "a"
+    assert var_name(25) == "z"
+    assert var_name(26) == "a1"
+    assert var_name(27) == "b1"
+    assert var_name(52) == "a2"
+}
+
+test "builtin types print their surface names" {
+    assert pretty_print(Type.Builtin(BuiltinType.IntType)) == "Int"
+    assert pretty_print(Type.Builtin(BuiltinType.FloatType)) == "Float"
+    assert pretty_print(Type.Builtin(BuiltinType.TextType)) == "Text"
+    assert pretty_print(Type.Builtin(BuiltinType.BoolType)) == "Boolean"
+    assert pretty_print(Type.Builtin(BuiltinType.ListType)) == "List"
+    assert pretty_print(Type.Builtin(BuiltinType.HandlerType)) == "Handler"
+}
+
+test "type and ability variables print as a, b, e1" {
+    assert pretty_print(Type.TypeVar(0)) == "a"
+    assert pretty_print(Type.TypeVar(1)) == "b"
+    assert pretty_print(Type.TypeVar(26)) == "a1"
+    assert pretty_print(Type.AbilityVar(1)) == "e1"
+}
+
+test "nullary application prints the short hash alone" {
+    let r = name_ref("Pair")
+    let t = Type.App { name: r, args: Vec.new<Type>() }
+    let short = short_ref_hex(r)
+    assert pretty_print(t) == "#$short"
+}
+
+test "application with args joins flat when it fits and breaks when it does not" {
+    let r = name_ref("Pair")
+    let int = Type.Builtin(BuiltinType.IntType)
+    let small = Type.App { name: r, args: [int.clone()] }
+    assert pretty_print(small) == "#${short_ref_hex(r)}[Int]"
+
+    let args = Vec.new<Type>()
+    let i: u64 = 0
+    while i < 12 {
+        args.push(Type.App { name: name_ref("LongName$i"), args: Vec.new<Type>() })
+        i += 1
+    }
+    let wide = Type.App { name: r, args: args }
+    let rendered = pretty_print(wide)
+    assert rendered.contains("\n  #")
+    assert rendered.ends_with("\n]")
+}
+
+test "function type prints arrow and empty braces when unconstrained" {
+    let f = Type.Fn {
+        params: [Type.Builtin(BuiltinType.IntType)],
+        result: Type.Builtin(BuiltinType.BoolType)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    assert pretty_print(f) == "Int -> Boolean"
+}
+
+test "function type prints ability requirements in braces" {
+    let el = Vec.new<ReqElement>()
+    el.push(ReqElement.ReqVar(1))
+    el.push(ReqElement.Concrete(AbilityRef { decl: name_ref("State") }))
+    let f = Type.Fn {
+        params: [Type.Builtin(BuiltinType.IntType), Type.Builtin(BuiltinType.TextType)],
+        result: Type.Builtin(BuiltinType.BoolType)
+        reqs: Requirement { abilities: el }
+    }
+    let state = short_ref_hex(name_ref("State"))
+    assert pretty_print(f) == "Int ->{e1, #$state} Text ->{e1, #$state} Boolean"
+}
+
+test "wide function type stays on one line: the arrow separator holds no break point" {
+    let params = Vec.new<Type>()
+    let i: u64 = 0
+    while i < 10 {
+        params.push(Type.App { name: name_ref("Wide$i"), args: Vec.new<Type>() })
+        i += 1
+    }
+    let f = Type.Fn {
+        params: params,
+        result: Type.Builtin(BuiltinType.BoolType)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    let rendered = pretty_print(f)
+    // Inherited from the Gleam original: `space` is literal text, so the
+    // function-type group has no soft break to take and never wraps.
+    assert !rendered.contains("\n")
+    assert rendered.len() > 80
+    assert rendered.ends_with(" Boolean")
+}

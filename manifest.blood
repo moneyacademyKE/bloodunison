@@ -1,0 +1,79 @@
+namespace bloodunison
+
+/// Package manifest & content-addressed dependency schema ported from
+/// gleamunison/manifest.gleam.
+@derive(Eq)
+pub struct ManifestDep {
+    pub name: str
+    pub version: str
+    pub content_ref: DefinitionRef
+}
+
+@derive(Eq)
+pub struct Manifest {
+    pub name: str
+    pub version: str
+    pub deps: Vec<ManifestDep>
+}
+
+@derive(Eq)
+pub enum ManifestError {
+    EmptyName
+    EmptyVersion
+    DuplicateDep(str)
+    InvalidDepRef(str)
+}
+
+pub fn describe_manifest_error(err: ManifestError) -> str {
+    match err {
+        ManifestError.EmptyName => "manifest: package name must not be empty"
+        ManifestError.EmptyVersion => "manifest: package version must not be empty"
+        ManifestError.DuplicateDep(n) => "manifest: duplicate dependency $n"
+        ManifestError.InvalidDepRef(r) => "manifest: invalid dependency ref $r"
+    }
+}
+
+pub fn validate_manifest(m: Manifest) fails { ManifestError } {
+    if m.name.trim().is_empty() {
+        fail ManifestError.EmptyName
+    }
+    if m.version.trim().is_empty() {
+        fail ManifestError.EmptyVersion
+    }
+    let seen = Vec.new<str>()
+    let i: u64 = 0
+    while i < m.deps.len() {
+        let d = m.deps[i]
+        if seen.contains(d.name) {
+            fail ManifestError.DuplicateDep(d.name.clone())
+        }
+        seen.push(d.name.clone())
+        i += 1
+    }
+}
+
+pub fn manifest_hash(m: Manifest) -> Hash {
+    let parts = Vec.new<str>()
+    parts.push("manifest:${m.name}@${m.version}")
+    let i: u64 = 0
+    while i < m.deps.len() {
+        let d = m.deps[i]
+        parts.push("${d.name}@${d.version}=${ref_hex(d.content_ref)}")
+        i += 1
+    }
+    hash_str(std.text.join(parts, "\n"))
+}
+
+test "manifest validates names, rejects duplicate deps, and hashes deterministically" {
+    let deps = Vec.new<ManifestDep>()
+    deps.push(ManifestDep { name: "core", version: "1.0.0", content_ref: name_ref("core") })
+    let m = Manifest { name: "app", version: "0.1.0", deps: deps.clone() }
+    let ok = try { validate_manifest(m)?; true } catch { _ => false }
+    assert ok
+    assert manifest_hash(m) == manifest_hash(Manifest { name: "app", version: "0.1.0", deps: deps.clone() })
+
+    deps.push(ManifestDep { name: "core", version: "1.0.0", content_ref: name_ref("core") })
+    let dup = Manifest { name: "app", version: "0.1.0", deps: deps }
+    let err = try { validate_manifest(dup)?; "" } catch { e => describe_manifest_error(e) }
+    assert err == "manifest: duplicate dependency core"
+}

@@ -1,0 +1,487 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/effect_evidence.gleam
+//
+// Whether a definition is effectful — the fact the evidence gate turns on.
+//
+// A pure definition must be tested; an effectful one may instead carry a human
+// `io` attestation, because a suite cannot drive real IO. That decision needs
+// one answer to "is this effectful?", and it belongs to the term, not to the
+// command asking: `publish` and `run` must agree, or a definition gets admitted
+// by one gate and refused by the other.
+//
+// The term is the honest source. A top-level value type carries no requirement
+// row, but an ability call is right there as a `Do` node.
+//
+// Deliberate divergences from the Gleam original:
+//   * Gleam asks `bootstrap_terms.is_host_ref`; bloodunison has no bootstrap
+//     port yet, so the predicate lives here (see `is_host_ref`) and covers only
+//     the name-derived half of the Gleam check. The omitted half matched each
+//     host entry's *genesis builtin content ref*, which has no Blood analogue:
+//     a term referencing that content ref directly still reads as pure here.
+//     When a bootstrap port lands, move this predicate there and both gates
+//     keep agreeing by construction — that is the whole point of one seam.
+//   * `name_of_content_ref` returned a name; the only caller wanted a yes/no, so
+//     `dep_hits_known` answers directly rather than smuggling a borrowed `str`
+//     out of a scanned Vec.
+//   * Gleam's List becomes Vec and `list.any`/`fold`/`filter_map` become
+//     index-walking loops, matching the style of effects.blood.
+namespace bloodunison
+
+/// A term is effectful when it performs an ability op, calls the host, or
+/// contains either — anywhere, including under a `Handle`.
+pub fn definition_is_effectful(def: Definition) -> bool {
+    match def {
+        Definition.TermDef { term, .. } => term_is_effectful(term)
+        _ => false
+    }
+}
+
+priv fn term_is_effectful(t: Term) -> bool {
+    match t {
+        Term.Do { .. } => true
+        Term.RefTo(r) => is_host_ref(r)
+        Term.LocalVarRef(_) => false
+        Term.Int(_) => false
+        Term.Float(_) => false
+        Term.Text(_) => false
+        Term.Hole => false
+        Term.List(items) => any_term_effectful(items)
+        Term.Apply { function, arg } => term_is_effectful(function) || term_is_effectful(arg)
+        Term.Lambda { body, .. } => term_is_effectful(body)
+        Term.Let { value, body, .. } => term_is_effectful(value) || term_is_effectful(body)
+        Term.Match { scrutinee, cases } =>
+            term_is_effectful(scrutinee) || any_case_effectful(cases)
+        Term.Handle { computation, handler, .. } =>
+            term_is_effectful(computation) || term_is_effectful(handler)
+        Term.Construct { args, .. } => any_term_effectful(args)
+        Term.Use { call, body, .. } => term_is_effectful(call) || term_is_effectful(body)
+        Term.Located { inner, .. } => term_is_effectful(inner)
+    }
+}
+
+/// A guard is part of the term, so an effect hiding in one still counts.
+priv fn case_is_effectful(c: Case) -> bool {
+    let guard_has = match c.guard {
+        .Some(t) => term_is_effectful(t)
+        .None => false
+    }
+    guard_has || term_is_effectful(c.body)
+}
+
+priv fn any_term_effectful(terms: Vec<Term>) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < terms.len() && found == false {
+        if term_is_effectful(terms[i]) {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn any_case_effectful(cases: Vec<Case>) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < cases.len() && found == false {
+        if case_is_effectful(cases[i]) {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// The bootstrap names whose operations reach the host. Mirrors the names
+/// Gleam's `is_host_entry` admits; kept in declaration order so a future
+/// bootstrap port can diff the two lists directly.
+priv fn host_names() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("read_line")
+    out.push("spawn")
+    out.push("self")
+    out.push("send")
+    out.push("recv")
+    out.push("sleep")
+    out.push("now")
+    out.push("http-get")
+    out.push("file-read")
+    out
+}
+
+/// Is this ref one of the host-touching bootstrap operations?
+///
+/// Compared through `name_ref`, i.e. the ref elaboration would wire for that
+/// name. See the file note for the genesis-content-ref half this port omits.
+pub fn is_host_ref(r: DefinitionRef) -> bool {
+    let names = host_names()
+    let hex = ref_hex(r)
+    let found = false
+    let i: u64 = 0
+    while i < names.len() && found == false {
+        if ref_hex(name_ref(names[i])) == hex {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// One elaborated definition in a publication batch.
+///
+/// `content_ref` is the evidence key the caller publishes against; it is
+/// carried, never consulted — the transitive walk keys on name refs.
+@derive(Eq)
+pub struct BatchEntry {
+    pub name: str
+    pub content_ref: str
+    pub term: Term
+}
+
+pub fn new_batch_entry(name: str, content_ref: str, term: Term) -> BatchEntry {
+    BatchEntry { name: name.clone(), content_ref: content_ref.clone(), term: term.clone() }
+}
+
+/// Names in the batch that must carry effect evidence.
+///
+/// A definition is effectful when its own term performs an ability op, or when
+/// it transitively references another batch definition that does. This is
+/// conservative: a `Do` sitting under a `Handle` still counts, matching the
+/// original single-definition check extended across the batch graph.
+///
+/// Order is batch order for the direct hits, then each discovery round in batch
+/// order — the fixpoint terminates because every round either adds a name or
+/// stops, and a name is only ever added once.
+pub fn batch_effectful(entries: Vec<BatchEntry>) -> Vec<str> {
+    let known = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if term_is_effectful(entry.term) {
+            known.push(entry.name.clone())
+        }
+        i += 1
+    }
+    expand_batch(entries, mut known)
+}
+
+priv fn expand_batch(entries: Vec<BatchEntry>, mut known: Vec<str>) -> Vec<str> {
+    let newly = batch_newly_effectful(entries, known)
+    if newly.is_empty() {
+        known
+    } else {
+        let i: u64 = 0
+        while i < newly.len() {
+            known.push(newly[i].clone())
+            i += 1
+        }
+        expand_batch(entries, mut known)
+    }
+}
+
+priv fn batch_newly_effectful(entries: Vec<BatchEntry>, known: Vec<str>) -> Vec<str> {
+    let newly = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if known.contains(entry.name) == false && reaches_known(entries, known, entry.term) {
+            newly.push(entry.name.clone())
+        }
+        i += 1
+    }
+    newly
+}
+
+/// Does this term reference, by name, a batch entry already known effectful?
+priv fn reaches_known(entries: Vec<BatchEntry>, known: Vec<str>, t: Term) -> bool {
+    let deps = term_deps(t)
+    let found = false
+    let i: u64 = 0
+    while i < deps.len() && found == false {
+        if dep_hits_known(entries, known, deps[i]) {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// Elaboration wires intra-batch references by *name* (`ref_for_name` = hash of
+/// the name), while evidence identity is the *content* hash. A term's dep refs
+/// are therefore keyed on name hashes; resolve them back to batch names.
+priv fn dep_hits_known(entries: Vec<BatchEntry>, known: Vec<str>, dep_hex: str) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < entries.len() && found == false {
+        let entry = entries[i]
+        if ref_hex(name_ref(entry.name)) == dep_hex && known.contains(entry.name) {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// Every `RefTo` target this term can reach, as hex, duplicates included.
+priv fn term_deps(t: Term) -> Vec<str> {
+    let out = Vec.new<str>()
+    collect_deps(t, mut out)
+    out
+}
+
+priv fn collect_deps(t: Term, mut acc: Vec<str>) {
+    match t {
+        Term.RefTo(r) => acc.push(ref_hex(r))
+        Term.LocalVarRef(_) => ()
+        Term.Int(_) => ()
+        Term.Float(_) => ()
+        Term.Text(_) => ()
+        Term.Hole => ()
+        Term.List(items) => collect_deps_all(items, mut acc)
+        Term.Apply { function, arg } => {
+            collect_deps(function, mut acc)
+            collect_deps(arg, mut acc)
+        }
+        Term.Lambda { body, .. } => collect_deps(body, mut acc)
+        Term.Let { value, body, .. } => {
+            collect_deps(value, mut acc)
+            collect_deps(body, mut acc)
+        }
+        Term.Match { scrutinee, cases } => {
+            collect_deps(scrutinee, mut acc)
+            let i: u64 = 0
+            while i < cases.len() {
+                let c = cases[i]
+                match c.guard {
+                    .Some(gt) => collect_deps(gt, mut acc)
+                    .None => ()
+                }
+                collect_deps(c.body, mut acc)
+                i += 1
+            }
+        }
+        Term.Do { args, .. } => collect_deps_all(args, mut acc)
+        Term.Handle { computation, handler, .. } => {
+            collect_deps(computation, mut acc)
+            collect_deps(handler, mut acc)
+        }
+        Term.Construct { args, .. } => collect_deps_all(args, mut acc)
+        Term.Use { call, body, .. } => {
+            collect_deps(call, mut acc)
+            collect_deps(body, mut acc)
+        }
+        Term.Located { inner, .. } => collect_deps(inner, mut acc)
+    }
+}
+
+priv fn collect_deps_all(items: Vec<Term>, mut acc: Vec<str>) {
+    let i: u64 = 0
+    while i < items.len() {
+        collect_deps(items[i], mut acc)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn ability_call() -> Term {
+    Term.Do {
+        ability: name_ref("State")
+        operation: LocalVar { index: 0 }
+        args: Vec.new<Term>()
+    }
+}
+
+priv fn pure_apply() -> Term {
+    Term.Apply {
+        function: Term.RefTo(name_ref("add"))
+        arg: Term.Int(41)
+    }
+}
+
+priv fn term_def_of(move t: Term) -> Definition {
+    Definition.TermDef { term: t, typ: Type.Builtin(BuiltinType.IntType) }
+}
+
+test "definition_is_effectful answers from the term, not the definition shape" {
+    assert definition_is_effectful(term_def_of(ability_call()))
+    assert definition_is_effectful(term_def_of(pure_apply())) == false
+
+    let ability_def = Definition.AbilityDecl(AbilityDeclaration {
+        name: LocalVar { index: 0 }
+        operations: Vec.new<Operation>()
+    })
+    let type_def = Definition.TypeDef(TypeDeclaration.Structural {
+        name: LocalVar { index: 0 }
+        parameters: Vec.new<LocalVar>()
+        constructors: Vec.new<Constructor>()
+    })
+    assert definition_is_effectful(ability_def) == false
+    assert definition_is_effectful(type_def) == false
+}
+
+test "a host call is an effect and an unrelated name ref is not" {
+    // Driven off host_names itself, so the admitted set has one authority.
+    let names = host_names()
+    assert names.len() == 9
+
+    let i: u64 = 0
+    while i < names.len() {
+        let call = Term.RefTo(name_ref(names[i]))
+        assert definition_is_effectful(term_def_of(call))
+        assert is_host_ref(name_ref(names[i]))
+        i += 1
+    }
+
+    // Arithmetic builtins and a lookalike name stay pure.
+    assert is_host_ref(name_ref("add")) == false
+    assert is_host_ref(name_ref("send_message")) == false
+    assert term_is_effectful(pure_apply()) == false
+    assert term_is_effectful(Term.RefTo(name_ref("LocalVar"))) == false
+}
+
+test "an effect buried under binders, locators and guards still counts" {
+    let guarded_cases = Vec.new<Case>()
+    guarded_cases.push(Case {
+        pattern: Pattern.PatInt(1)
+        guard: .Some(ability_call())
+        body: Term.Int(0)
+    })
+
+    let nested = Term.Let {
+        binder: LocalVar { index: 0 }
+        value: Term.Text("hi")
+        body: Term.Located {
+            inner: Term.Lambda {
+                binder: LocalVar { index: 1 }
+                body: Term.Match { scrutinee: Term.Int(1), cases: guarded_cases }
+            }
+            span: Span { line: 3, col: 4 }
+        }
+    }
+    assert term_is_effectful(nested)
+
+    // The same walk with the guard emptied: nothing else is effectful.
+    let plain_cases = Vec.new<Case>()
+    plain_cases.push(Case {
+        pattern: Pattern.PatInt(1)
+        guard: .None
+        body: Term.Construct { ctor_ref: name_ref("Pair"), args: Vec.new<Term>() }
+    })
+    assert term_is_effectful(Term.Match { scrutinee: Term.Hole, cases: plain_cases }) == false
+    assert term_is_effectful(Term.LocalVarRef(LocalVar { index: 7 })) == false
+    assert term_is_effectful(Term.Float("1.5")) == false
+    assert term_is_effectful(Term.List(Vec.new<Term>())) == false
+}
+
+test "a Handle does not launder an effect on either side" {
+    let handled_computation = Term.Handle {
+        computation: ability_call()
+        handler: pure_apply()
+        ability: name_ref("State")
+    }
+    assert term_is_effectful(handled_computation)
+
+    let handled_handler = Term.Handle {
+        computation: Term.Int(1)
+        handler: Term.Use {
+            binder: LocalVar { index: 0 }
+            call: ability_call()
+            body: Term.Hole
+        }
+        ability: name_ref("State")
+    }
+    assert term_is_effectful(handled_handler)
+
+    // A list of pure arguments stays pure; one effectful element makes it so.
+    let pure_items = Vec.new<Term>()
+    pure_items.push(Term.Int(1))
+    pure_items.push(Term.Text("two"))
+    assert term_is_effectful(Term.List(pure_items.clone())) == false
+    pure_items.push(ability_call())
+    assert term_is_effectful(Term.List(pure_items))
+}
+
+test "batch_effectful closes the batch graph over name-derived refs" {
+    let entries = Vec.new<BatchEntry>()
+    entries.push(new_batch_entry("root", "content-root", ability_call()))
+    entries.push(new_batch_entry("wrapper", "content-wrapper", Term.RefTo(name_ref("root"))))
+    entries.push(new_batch_entry("outer", "content-outer", Term.RefTo(name_ref("wrapper"))))
+    entries.push(new_batch_entry("island", "content-island", pure_apply()))
+
+    let got = batch_effectful(entries)
+    // Direct hit first, then each discovery round; the island never joins.
+    assert got.len() == 3
+    assert got[0] == "root"
+    assert got[1] == "wrapper"
+    assert got[2] == "outer"
+
+    assert batch_effectful(Vec.new<BatchEntry>()).len() == 0
+}
+
+test "batch deps key on name hashes, never on the carried content ref" {
+    let entries = Vec.new<BatchEntry>()
+    // "c" is effectful; its evidence key is the string "abc123".
+    entries.push(new_batch_entry("c", "abc123", ability_call()))
+    // "d" references "c" the way elaboration wires it: by name ref.
+    entries.push(new_batch_entry("d", "content-d", Term.RefTo(name_ref("c"))))
+    // "e" references the *name* ref of "abc123" — a content string, not a
+    // batch name, so it must not inherit evidence duty.
+    entries.push(new_batch_entry("e", "content-e", Term.RefTo(name_ref("abc123"))))
+
+    let got = batch_effectful(entries)
+    assert got.len() == 2
+    assert got[0] == "c"
+    assert got[1] == "d"
+}
+
+test "batch expansion survives cycles and self-references" {
+    // Mutually referencing pure definitions: nothing becomes effectful, and the
+    // fixpoint still terminates.
+    let pure_cycle = Vec.new<BatchEntry>()
+    pure_cycle.push(new_batch_entry("u", "cu", Term.RefTo(name_ref("v"))))
+    pure_cycle.push(new_batch_entry("v", "cv", Term.RefTo(name_ref("u"))))
+    assert batch_effectful(pure_cycle).len() == 0
+
+    let self_ref = Vec.new<BatchEntry>()
+    self_ref.push(new_batch_entry("s", "cs", Term.RefTo(name_ref("s"))))
+    assert batch_effectful(self_ref).len() == 0
+
+    // One effectful node pulls the whole cycle in, once each.
+    let live_cycle = Vec.new<BatchEntry>()
+    live_cycle.push(new_batch_entry("u", "cu", Term.Do {
+        ability: name_ref("Host")
+        operation: LocalVar { index: 0 }
+        args: Vec.new<Term>()
+    }))
+    live_cycle.push(new_batch_entry("v", "cv", Term.RefTo(name_ref("u"))))
+    let got = batch_effectful(live_cycle)
+    assert got.len() == 2
+    assert got[0] == "u"
+    assert got[1] == "v"
+}
+
+test "transitive discovery reaches through deep term shapes" {
+    let effectful_arg = Vec.new<Term>()
+    effectful_arg.push(Term.RefTo(name_ref("worker")))
+
+    let entries = Vec.new<BatchEntry>()
+    entries.push(new_batch_entry("worker", "cw", ability_call()))
+    // The reference is nested under Located/Let/Construct, so a shallow scan misses it.
+    entries.push(new_batch_entry("shuffler", "cs", Term.Located {
+        inner: Term.Let {
+            binder: LocalVar { index: 0 }
+            value: Term.Construct { ctor_ref: name_ref("Cons"), args: effectful_arg }
+            body: Term.Apply { function: Term.RefTo(name_ref("worker")), arg: Term.Hole }
+        }
+        span: Span { line: 9, col: 1 }
+    }))
+
+    let got = batch_effectful(entries)
+    assert got.len() == 2
+    assert got[1] == "shuffler"
+
+    // Dep collection is the seam that finds it.
+    let deps = term_deps(entries[1].term)
+    assert deps.contains(ref_hex(name_ref("worker")))
+    assert deps.len() == 2
+}

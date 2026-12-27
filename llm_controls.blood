@@ -1,0 +1,989 @@
+// Ported from /Users/moe/gleamunison/src/gleamunison/{llm_controls,llm_settlement,llm_middleware}.gleam.
+//
+// One flat-namespace Blood module for the three LLM seams: the primitive
+// controls (provider defaults, bounds, retry math), the one settlement
+// boundary for budget bookkeeping, and the retry middleware. Every top-level
+// name is prefixed llm_ctrl_ / llm_settle_ / llm_mw_ because Blood's namespace
+// is flat and unprefixed helpers would collide.
+//
+// Deliberate divergences from the Gleam originals, each one because the Blood
+// side lacks the dependency or because the failure mode is unrepresentable:
+//   * `EnvLookup = fn(String) -> Result(String, Nil)` becomes
+//     `str -> Option<str>`: Blood has no `Nil` error type, and Option is the
+//     honest shape for "this variable is not set".
+//   * `resolve`'s positional 6-tuple becomes `LlmCtrlConfig`. Six anonymous
+//     slots is a record that forgot its field names.
+//   * `anthropic: Bool` becomes `LlmCtrlProvider` (Anthropic | Openai). A bool
+//     says nothing at a call site; the enum says what it means.
+//   * Parse/validation refusals are an `LlmCtrlError` enum raised through
+//     `fails`, not `Result<_, String>` carrying prose, and
+//     `llm_ctrl_error_name` renders the Gleam sentence verbatim so operators
+//     and ported tests still read the same words.
+//   * `safe_text` here rejects every control byte (0..31 and 127), a superset
+//     of Gleam's \r / \n / NUL check: a credential or model name has no
+//     business carrying a tab either.
+//   * `llm_ctrl_retry_delay` clamps a non-positive attempt to 0. Gleam's
+//     `base * attempt` would have handed a negative delay to sleep.
+//   * `retryable` takes `str`, not `BitArray`. Gleam had to decode the reason
+//     and treat undecodable bytes as non-retryable; a Blood `str` is UTF-8 by
+//     construction, so that branch cannot occur.
+//   * `llm_ctrl_max_timeout_ms` lives here. gleamunison's http_client owns the
+//     constant; the Blood package has no http_client yet.
+//   * Settlement's backend is llm_budget.blood's `settle_call` over a
+//     per-provider ledger (`LlmSettleBook`) instead of Erlang externals into
+//     gleamunison_llm_budget. Backend refusals stay values (`fails`), never
+//     assertions that crash a completed provider call, and the slot is always
+//     released before the spend is attempted — the order Gleam's `success`
+//     spelled out.
+//   * `llm_settle_witness` attests the settled ledger with evidence.blood so
+//     trust.blood's `admit_at` can judge it: the receipt lane the Gleam module
+//     never had.
+//   * Gleam's `retry_handler(inner, policy) -> OpHandler` wrapped closures.
+//     Blood `OpHandler`s are named `DefinitionRef`s and closures cannot live in
+//     structs, so the retry loop is the pure decision `llm_mw_next_step` plus
+//     the named wrapper `LlmMwRetry` a runtime can dispatch on. Nothing here
+//     pretends to sleep or to invoke a handler.
+namespace bloodunison
+
+// ---------------------------------------------------------------- controls
+
+/// Which provider a control set is resolved for.
+@derive(Copy, Eq)
+pub enum LlmCtrlProvider {
+    Anthropic
+    Openai
+}
+
+pub fn llm_ctrl_provider_name(p: LlmCtrlProvider) -> str {
+    match p {
+        LlmCtrlProvider.Anthropic => "anthropic"
+        LlmCtrlProvider.Openai => "openai"
+    }
+}
+
+/// Ceilings that bound a resolved configuration: 128K output tokens, and the
+/// longest HTTP timeout gleamunison's `http_client.max_timeout_ms` honors.
+pub const llm_ctrl_max_tokens: u64 = 131072
+pub const llm_ctrl_max_timeout_ms: u64 = 180000
+
+/// A resolved provider configuration: where to post, with what credential, at
+/// what model, with what ceilings and reasoning effort.
+@derive(Eq)
+pub struct LlmCtrlConfig {
+    pub url: str
+    pub key: str
+    pub model: str
+    pub tokens: u64
+    pub timeout_ms: u64
+    pub effort: str
+}
+
+/// Why a configuration was refused. Named per check, so a caller can branch
+/// without parsing prose, and rendered back to the Gleam sentence by
+/// `llm_ctrl_error_name` for the operator.
+pub enum LlmCtrlError {
+    MissingEnv { var: str }
+    InvalidTokens
+    InvalidTimeout
+    Bounds
+    UnsupportedEffort
+    AnthropicEffort
+    InvalidCredentialOrModel
+    InsecureUrl
+}
+
+pub fn llm_ctrl_error_name(e: LlmCtrlError) -> str {
+    match e {
+        LlmCtrlError.MissingEnv { var } => "llm: missing $var in environment"
+        LlmCtrlError.InvalidTokens => "settings: invalid LLM_MAX_TOKENS"
+        LlmCtrlError.InvalidTimeout => "settings: invalid LLM_HTTP_TIMEOUT_MS"
+        LlmCtrlError.Bounds => "settings: max_tokens and timeout must be within bounds"
+        LlmCtrlError.UnsupportedEffort => "settings: unsupported reasoning effort"
+        LlmCtrlError.AnthropicEffort => "settings: Anthropic reasoning_effort is unsupported"
+        LlmCtrlError.InvalidCredentialOrModel => "settings: invalid credential or model"
+        LlmCtrlError.InsecureUrl => "settings: provider URL must be HTTPS or loopback HTTP"
+    }
+}
+
+/// The per-provider variable names and defaults, as one value: the Gleam
+/// original destructured a 5-tuple out of `case anthropic`.
+priv struct LlmCtrlDefaults {
+    key_var: str
+    url_var: str
+    model_var: str
+    url: str
+    model: str
+}
+
+priv fn llm_ctrl_defaults(provider: LlmCtrlProvider) -> LlmCtrlDefaults {
+    match provider {
+        LlmCtrlProvider.Anthropic => LlmCtrlDefaults {
+            key_var: "ANTHROPIC_API_KEY"
+            url_var: "ANTHROPIC_BASE_URL"
+            model_var: "ANTHROPIC_MODEL"
+            url: "https://api.anthropic.com"
+            model: "claude-haiku-4-5"
+        }
+        LlmCtrlProvider.Openai => LlmCtrlDefaults {
+            key_var: "OPENAI_API_KEY"
+            url_var: "OPENAI_BASE_URL"
+            model_var: "OPENAI_MODEL"
+            url: "https://api.openai.com/v1"
+            model: "gpt-4o-mini"
+        }
+    }
+}
+
+/// Resolve a provider configuration from the environment, then validate it.
+/// Every refusal is a value: the caller either has a config it can trust with a
+/// credential or has the sentence explaining what to fix.
+pub fn llm_ctrl_resolve(provider: LlmCtrlProvider, env: str -> Option<str>) -> LlmCtrlConfig fails { LlmCtrlError } {
+    let d = llm_ctrl_defaults(provider)
+    let key = llm_ctrl_require(env, d.key_var)?
+    let effort = llm_ctrl_env_or(env, "LLM_REASONING_EFFORT", "")
+    let default_tokens = if effort.is_empty() { "4096" } else { "16384" }
+    let tokens_text = llm_ctrl_env_or(env, "LLM_MAX_TOKENS", default_tokens)
+    let tokens = match llm_ctrl_parse_u64(tokens_text) {
+        .Some(v) => v
+        .None => fail LlmCtrlError.InvalidTokens
+    }
+    let url = llm_ctrl_env_or(env, d.url_var, d.url)
+    let model = llm_ctrl_env_or(env, d.model_var, d.model)
+    let timeout_text = llm_ctrl_env_or(env, "LLM_HTTP_TIMEOUT_MS", "${llm_ctrl_max_timeout_ms}")
+    let timeout_ms = match llm_ctrl_parse_u64(timeout_text) {
+        .Some(v) => v
+        .None => fail LlmCtrlError.InvalidTimeout
+    }
+    llm_ctrl_validate(provider, url, key, model, tokens, timeout_ms, effort)?
+    LlmCtrlConfig {
+        url: url
+        key: key
+        model: model
+        tokens: tokens
+        timeout_ms: timeout_ms
+        effort: effort
+    }
+}
+
+/// The whole admission decision for one configuration, in the order an
+/// operator can act on: ceilings, effort, credential shape, then destination.
+pub fn llm_ctrl_validate(
+    provider: LlmCtrlProvider,
+    url: str,
+    key: str,
+    model: str,
+    tokens: u64,
+    timeout_ms: u64,
+    effort: str
+) fails { LlmCtrlError } {
+    if tokens < 1 || tokens > llm_ctrl_max_tokens || timeout_ms < 1 || timeout_ms > llm_ctrl_max_timeout_ms {
+        fail LlmCtrlError.Bounds
+    }
+    if !llm_ctrl_effort_supported(effort) {
+        fail LlmCtrlError.UnsupportedEffort
+    }
+    if provider == LlmCtrlProvider.Anthropic && !effort.is_empty() {
+        fail LlmCtrlError.AnthropicEffort
+    }
+    if !llm_ctrl_safe_text(key, 4096) || !llm_ctrl_safe_text(model, 256) {
+        fail LlmCtrlError.InvalidCredentialOrModel
+    }
+    if !llm_ctrl_safe_url(url) {
+        fail LlmCtrlError.InsecureUrl
+    }
+}
+
+priv fn llm_ctrl_effort_supported(effort: str) -> bool {
+    effort.is_empty() || effort == "low" || effort == "medium" || effort == "high" || effort == "max"
+}
+
+/// A credential or model name: non-empty, bounded, and free of control bytes.
+priv fn llm_ctrl_safe_text(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len() > limit {
+        false
+    } else {
+        !llm_ctrl_has_control(value)
+    }
+}
+
+/// Does the text carry a byte that has no business in a credential, a model
+/// name, or a URL? Anything at or below space, plus DEL.
+priv fn llm_ctrl_has_control(text: str) -> bool {
+    let found = false
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && found == false {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// HTTPS anywhere, or plaintext HTTP only to this machine. The URL is a
+/// destination a credential is about to be posted to, so `http://` is only
+/// tolerable when the host is loopback. Gleam delegated this to the Erlang
+/// external `safe_url/1`; the rule is the same shape it enforced: scheme plus
+/// host, never a prefix match on the whole string (so `http://localhost.evil`
+/// and `http://localhost@evil` are both refused).
+pub fn llm_ctrl_safe_url(url: str) -> bool {
+    if url.is_empty() || llm_ctrl_has_control(url) {
+        false
+    } else if url.starts_with("https://") {
+        !llm_ctrl_host_after(url, 8).is_empty()
+    } else if url.starts_with("http://") {
+        let host = llm_ctrl_host_after(url, 7)
+        host == "localhost" || host == "127.0.0.1" || host == "::1"
+    } else {
+        false
+    }
+}
+
+/// The host of the authority that starts at `scheme_len`: up to the first '/',
+/// minus any `:port`. Bracketed IPv6 literals keep their address without the
+/// brackets.
+priv fn llm_ctrl_host_after(url: str, scheme_len: u64) -> str {
+    let tail_view = url[scheme_len..url.len()]
+    let tail = "$tail_view"
+    let slash = tail.find("/") ?? tail.len()
+    let authority_view = tail[0..slash]
+    let authority = "$authority_view"
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? 0
+        if close > 1 {
+            let inner_view = authority[1..close]
+            "$inner_view"
+        } else {
+            ""
+        }
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        let host_view = authority[0..colon]
+        "$host_view"
+    }
+}
+
+/// The environment lookup as a fallback: an unset variable is not an error
+/// here, it is the default.
+pub fn llm_ctrl_env_or(env: str -> Option<str>, key: str, fallback: str) -> str {
+    match env(key) {
+        .Some(v) => v
+        .None => fallback.clone()
+    }
+}
+
+/// A required environment variable, or the refusal that names it.
+priv fn llm_ctrl_require(env: str -> Option<str>, key: str) -> str fails { LlmCtrlError } {
+    match env(key) {
+        .Some(v) => v
+        .None => fail LlmCtrlError.MissingEnv { var: key.clone() }
+    }
+}
+
+priv fn llm_ctrl_parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// At most three attempts: a keyed call does not get a fourth chance.
+pub fn llm_ctrl_attempts(value: i64) -> i64 {
+    if value < 1 {
+        1
+    } else if value > 3 {
+        3
+    } else {
+        value
+    }
+}
+
+/// Linear backoff, capped at 1000ms per retry, with a non-positive base or
+/// attempt collapsing to no delay at all.
+pub fn llm_ctrl_retry_delay(base: i64, attempt: i64) -> i64 {
+    // A non-positive base or attempt has no delay to wait; a base or attempt
+    // above the ceiling is already at the cap (base >= 1 here, so the product
+    // is strictly greater than 1000 whenever attempt > 1000), which keeps the
+    // multiply overflow-free as well as capped.
+    if base <= 0 || attempt <= 0 {
+        0
+    } else if base > 1000 || attempt > 1000 {
+        1000
+    } else {
+        let delay = base * attempt
+        if delay > 1000 { 1000 } else { delay }
+    }
+}
+
+/// Terminal reasons never repeat a keyed call: a cancellation, a settings
+/// refusal, a decode failure, or a 4xx that names the request itself.
+pub fn llm_ctrl_retryable(reason: str) -> bool {
+    !llm_ctrl_any_prefix(reason, ["cancelled", "settings:", "decode:", "http 400", "http 401", "http 403", "http 404", "http 422"])
+}
+
+priv fn llm_ctrl_any_prefix(text: str, prefixes: [str]) -> bool {
+    let found = false
+    let n = prefixes.len()
+    let i: u64 = 0
+    while i < n && found == false {
+        if text.starts_with(prefixes[i]) {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+// -------------------------------------------------------------- settlement
+
+/// Why settlement refused. Backend refusals are values, not crashes: the
+/// provider call already completed by the time this seam is reached.
+@derive(Copy, Eq)
+pub enum LlmSettleError {
+    /// A release with no admitted slot in flight.
+    NotAdmitted
+    TokenBudgetExceeded { limit: u64, attempted: u64 }
+    CallBudgetExceeded { limit: u64, attempted: u64 }
+}
+
+/// The operator-facing sentence, in the Gleam original's shape
+/// ("llm budget: could not <operation> for <provider>").
+pub fn llm_settle_error_name(e: LlmSettleError, provider: LlmCtrlProvider) -> str {
+    let name = llm_ctrl_provider_name(provider)
+    match e {
+        LlmSettleError.NotAdmitted => "llm budget: could not release for $name"
+        LlmSettleError.TokenBudgetExceeded { .. } => "llm budget: could not spend for $name"
+        LlmSettleError.CallBudgetExceeded { .. } => "llm budget: could not spend for $name"
+    }
+}
+
+/// The per-provider settlement ledger: the llm_budget.blood ceilings, how many
+/// slots are currently admitted, and the completed-call tallies. Copyable, so
+/// each step hands back a new ledger and no caller can keep a half-updated one.
+@derive(Copy, Eq)
+pub struct LlmSettleBook {
+    pub provider: LlmCtrlProvider
+    pub budget: LlmBudget
+    pub in_flight: u64
+    pub ok_calls: u64
+    pub failed_calls: u64
+}
+
+pub fn llm_settle_new(provider: LlmCtrlProvider, max_tokens: u64, max_calls: u64) -> LlmSettleBook {
+    LlmSettleBook {
+        provider: provider
+        budget: new_llm_budget(max_tokens, max_calls)
+        in_flight: 0
+        ok_calls: 0
+        failed_calls: 0
+    }
+}
+
+/// Admission, before the provider call: one slot in flight against the ledger.
+pub fn llm_settle_admit(b: LlmSettleBook) -> LlmSettleBook {
+    LlmSettleBook {
+        provider: b.provider
+        budget: b.budget
+        in_flight: b.in_flight + 1
+        ok_calls: b.ok_calls
+        failed_calls: b.failed_calls
+    }
+}
+
+/// Release the slot. A release with nothing admitted is refused rather than
+/// underflowing the counter — that refusal is what makes "release once" a
+/// property of this seam instead of a promise callers keep by hand.
+pub fn llm_settle_release(b: LlmSettleBook) -> LlmSettleBook fails { LlmSettleError } {
+    if b.in_flight == 0 {
+        fail LlmSettleError.NotAdmitted
+    }
+    LlmSettleBook {
+        provider: b.provider
+        budget: b.budget
+        in_flight: b.in_flight - 1
+        ok_calls: b.ok_calls
+        failed_calls: b.failed_calls
+    }
+}
+
+/// A completed provider call: release the slot once, then meter the usage
+/// against llm_budget.blood's ceiling, then record the success. A refused spend
+/// leaves the slot released and reports the refusal as a value.
+pub fn llm_settle_success(b: LlmSettleBook, usage: LlmUsage) -> LlmSettleBook fails { LlmSettleError } {
+    let released = llm_settle_release(b)?
+    let settled = try {
+        settle_call(released.budget, usage)?
+    } catch {
+        BudgetDenial.TokenLimitExceeded { limit, attempted } => fail LlmSettleError.TokenBudgetExceeded { limit: limit, attempted: attempted }
+        BudgetDenial.CallLimitExceeded { limit, attempted } => fail LlmSettleError.CallBudgetExceeded { limit: limit, attempted: attempted }
+    }
+    LlmSettleBook {
+        provider: released.provider
+        budget: settled
+        in_flight: released.in_flight
+        ok_calls: released.ok_calls + 1
+        failed_calls: released.failed_calls
+    }
+}
+
+/// A failed provider call: release the slot once and record the failure. The
+/// budget is untouched — a call that produced nothing spent nothing.
+pub fn llm_settle_failure(b: LlmSettleBook) -> LlmSettleBook fails { LlmSettleError } {
+    let released = llm_settle_release(b)?
+    LlmSettleBook {
+        provider: released.provider
+        budget: released.budget
+        in_flight: released.in_flight
+        ok_calls: released.ok_calls
+        failed_calls: released.failed_calls + 1
+    }
+}
+
+/// The settled ledger as a signed evidence record: evidence.blood owns the
+/// framing and the HMAC, trust.blood's `admit_at` decides whether it counts.
+/// The payload is the ledger state an operator would want to read back.
+pub fn llm_settle_witness(b: LlmSettleBook, signer: Signer, subject: str, ts: i64) -> Evidence {
+    let provider = llm_ctrl_provider_name(b.provider)
+    let payload = "provider=$provider;ok=${b.ok_calls};failed=${b.failed_calls};used_calls=${b.budget.used_calls};used_tokens=${b.budget.used_tokens}"
+    sign(signer, subject, Kind.Io, "pass", payload, ts)
+}
+
+// -------------------------------------------------------------- middleware
+
+/// At most three attempts with at most 1000ms delay per retry, as a value.
+@derive(Copy, Eq)
+pub struct LlmMwRetryPolicy {
+    pub max_attempts: i64
+    pub base_delay_ms: i64
+}
+
+pub fn llm_mw_retry_policy(max_attempts: i64, base_delay_ms: i64) -> LlmMwRetryPolicy {
+    LlmMwRetryPolicy { max_attempts: max_attempts, base_delay_ms: base_delay_ms }
+}
+
+/// What one attempt produced: the two shapes the completion contract carries.
+pub enum LlmMwOutcome {
+    Ok
+    Failed { reason: str }
+}
+
+/// What the driver should do next: hand the result back, or wait `delay_ms`
+/// and run attempt `next_attempt`.
+@derive(Copy, Eq)
+pub enum LlmMwStep {
+    Stop
+    RetryAfter { next_attempt: i64, delay_ms: i64 }
+}
+
+/// The whole retry decision, pure. `attempt` is the 1-based attempt that just
+/// finished; the delay is computed from it, so the wait before attempt n+1 is
+/// `retry_delay(base, n)` — the same index the Gleam recursion used.
+pub fn llm_mw_next_step(policy: LlmMwRetryPolicy, attempt: i64, outcome: LlmMwOutcome) -> LlmMwStep {
+    match outcome {
+        LlmMwOutcome.Ok => LlmMwStep.Stop
+        LlmMwOutcome.Failed { reason } => if attempt < llm_ctrl_attempts(policy.max_attempts) && llm_ctrl_retryable(reason) {
+            LlmMwStep.RetryAfter {
+                next_attempt: attempt + 1
+                delay_ms: llm_ctrl_retry_delay(policy.base_delay_ms, attempt)
+            }
+        } else {
+            LlmMwStep.Stop
+        }
+    }
+}
+
+/// The middleware as data: the handler it wraps, plus the policy the driver
+/// applies. Gleam returned a closure wrapping another closure; a handler here
+/// is a named reference, so the composition has to be a value.
+@derive(Copy, Eq)
+pub struct LlmMwRetry {
+    pub inner: OpHandler
+    pub policy: LlmMwRetryPolicy
+}
+
+pub fn llm_mw_retry(inner: OpHandler, policy: LlmMwRetryPolicy) -> LlmMwRetry {
+    LlmMwRetry { inner: inner, policy: policy }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn env_openai(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else {
+        .None
+    }
+}
+
+priv fn env_anthropic(key: str) -> Option<str> {
+    if key == "ANTHROPIC_API_KEY" {
+        .Some("sk-anthropic-fixture")
+    } else {
+        .None
+    }
+}
+
+priv fn env_empty(key: str) -> Option<str> {
+    if key == "" {
+        .Some("")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_effort_high(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_REASONING_EFFORT" {
+        .Some("high")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_custom(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "OPENAI_BASE_URL" {
+        .Some("https://llm.internal.example/v1")
+    } else if key == "OPENAI_MODEL" {
+        .Some("gpt-custom")
+    } else if key == "LLM_HTTP_TIMEOUT_MS" {
+        .Some("5000")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_loopback(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "OPENAI_BASE_URL" {
+        .Some("http://127.0.0.1:8080/v1")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_bad_url(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "OPENAI_BASE_URL" {
+        .Some("http://example.com/v1")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_bad_tokens(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_MAX_TOKENS" {
+        .Some("abc")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_zero_tokens(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_MAX_TOKENS" {
+        .Some("0")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_tokens_over(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_MAX_TOKENS" {
+        .Some("131073")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_bad_timeout(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_HTTP_TIMEOUT_MS" {
+        .Some("soon")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_zero_timeout(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_HTTP_TIMEOUT_MS" {
+        .Some("0")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_effort_turbo(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-openai-fixture")
+    } else if key == "LLM_REASONING_EFFORT" {
+        .Some("turbo")
+    } else {
+        .None
+    }
+}
+
+priv fn env_anthropic_effort(key: str) -> Option<str> {
+    if key == "ANTHROPIC_API_KEY" {
+        .Some("sk-anthropic-fixture")
+    } else if key == "LLM_REASONING_EFFORT" {
+        .Some("low")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_newline_key(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-bad\nkey")
+    } else {
+        .None
+    }
+}
+
+priv fn env_openai_empty_key(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("")
+    } else {
+        .None
+    }
+}
+
+priv fn resolve_refusal(provider: LlmCtrlProvider, env: str -> Option<str>) -> str {
+    try {
+        let _ = llm_ctrl_resolve(provider, env)?
+        ""
+    } catch {
+        LlmCtrlError.MissingEnv { .. } => "missing_env"
+        LlmCtrlError.InvalidTokens => "invalid_tokens"
+        LlmCtrlError.InvalidTimeout => "invalid_timeout"
+        LlmCtrlError.Bounds => "bounds"
+        LlmCtrlError.UnsupportedEffort => "unsupported_effort"
+        LlmCtrlError.AnthropicEffort => "anthropic_effort"
+        LlmCtrlError.InvalidCredentialOrModel => "invalid_credential_or_model"
+        LlmCtrlError.InsecureUrl => "insecure_url"
+    }
+}
+
+priv fn settle_refusal_tag(b: LlmSettleBook, usage: LlmUsage) -> str {
+    try {
+        let _ = llm_settle_success(b, usage)?
+        "settled"
+    } catch {
+        LlmSettleError.NotAdmitted => "not_admitted"
+        LlmSettleError.TokenBudgetExceeded { .. } => "token_budget"
+        LlmSettleError.CallBudgetExceeded { .. } => "call_budget"
+    }
+}
+
+priv fn release_refusal_tag(b: LlmSettleBook) -> str {
+    try {
+        let _ = llm_settle_release(b)?
+        "released"
+    } catch {
+        LlmSettleError.NotAdmitted => "not_admitted"
+        LlmSettleError.TokenBudgetExceeded { .. } => "token_budget"
+        LlmSettleError.CallBudgetExceeded { .. } => "call_budget"
+    }
+}
+
+test "llm_ctrl_resolve fills openai defaults and the 4096-token default" {
+    let cfg = try {
+        llm_ctrl_resolve(LlmCtrlProvider.Openai, env_openai)?
+    } catch {
+        _ => LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+    }
+    assert cfg.url == "https://api.openai.com/v1"
+    assert cfg.key == "sk-openai-fixture"
+    assert cfg.model == "gpt-4o-mini"
+    assert cfg.tokens == 4096
+    assert cfg.timeout_ms == llm_ctrl_max_timeout_ms
+    assert cfg.effort == ""
+}
+
+test "llm_ctrl_resolve fills anthropic defaults" {
+    let cfg = try {
+        llm_ctrl_resolve(LlmCtrlProvider.Anthropic, env_anthropic)?
+    } catch {
+        _ => LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+    }
+    assert cfg.url == "https://api.anthropic.com"
+    assert cfg.key == "sk-anthropic-fixture"
+    assert cfg.model == "claude-haiku-4-5"
+    assert cfg.tokens == 4096
+}
+
+test "llm_ctrl_resolve raises the token default to 16384 when effort is set" {
+    let cfg = try {
+        llm_ctrl_resolve(LlmCtrlProvider.Openai, env_openai_effort_high)?
+    } catch {
+        _ => LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+    }
+    assert cfg.tokens == 16384
+    assert cfg.effort == "high"
+}
+
+test "llm_ctrl_resolve honors url, model and timeout overrides" {
+    let cfg = try {
+        llm_ctrl_resolve(LlmCtrlProvider.Openai, env_openai_custom)?
+    } catch {
+        _ => LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+    }
+    assert cfg.url == "https://llm.internal.example/v1"
+    assert cfg.model == "gpt-custom"
+    assert cfg.timeout_ms == 5000
+}
+
+test "llm_ctrl_resolve accepts a loopback http base url" {
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_loopback) == ""
+}
+
+test "llm_ctrl_resolve refuses every bad configuration by name" {
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_empty) == "missing_env"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_bad_tokens) == "invalid_tokens"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_bad_timeout) == "invalid_timeout"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_zero_tokens) == "bounds"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_tokens_over) == "bounds"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_zero_timeout) == "bounds"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_effort_turbo) == "unsupported_effort"
+    assert resolve_refusal(LlmCtrlProvider.Anthropic, env_anthropic_effort) == "anthropic_effort"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_newline_key) == "invalid_credential_or_model"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_empty_key) == "invalid_credential_or_model"
+    assert resolve_refusal(LlmCtrlProvider.Openai, env_openai_bad_url) == "insecure_url"
+}
+
+test "llm_ctrl_error_name renders the gleam sentences verbatim" {
+    assert llm_ctrl_error_name(LlmCtrlError.MissingEnv { var: "OPENAI_API_KEY" }) == "llm: missing OPENAI_API_KEY in environment"
+    assert llm_ctrl_error_name(LlmCtrlError.InsecureUrl) == "settings: provider URL must be HTTPS or loopback HTTP"
+    assert llm_ctrl_error_name(LlmCtrlError.Bounds) == "settings: max_tokens and timeout must be within bounds"
+    assert llm_ctrl_error_name(LlmCtrlError.AnthropicEffort) == "settings: Anthropic reasoning_effort is unsupported"
+    assert llm_ctrl_error_name(LlmCtrlError.InvalidCredentialOrModel) == "settings: invalid credential or model"
+}
+
+test "llm_ctrl_safe_url admits https anywhere and loopback http only" {
+    assert llm_ctrl_safe_url("https://api.openai.com/v1")
+    assert llm_ctrl_safe_url("https://llm.internal.example/v1")
+    assert llm_ctrl_safe_url("http://localhost:11434/v1")
+    assert llm_ctrl_safe_url("http://127.0.0.1:8080/v1")
+    assert llm_ctrl_safe_url("http://127.0.0.1")
+    assert llm_ctrl_safe_url("http://[::1]:8080/v1")
+    assert !llm_ctrl_safe_url("http://example.com/v1")
+    assert !llm_ctrl_safe_url("http://localhost.evil.com/v1")
+    assert !llm_ctrl_safe_url("http://localhost@evil.com/v1")
+    assert !llm_ctrl_safe_url("http://127.0.0.1.nip.io/v1")
+    assert !llm_ctrl_safe_url("ftp://api.openai.com")
+    assert !llm_ctrl_safe_url("https://")
+    assert !llm_ctrl_safe_url("")
+    assert !llm_ctrl_safe_url("https://api.openai.com/v1\n")
+}
+
+test "llm_ctrl_validate bounds tokens, effort and timeout" {
+    let bounds = try {
+        let _ = llm_ctrl_validate(LlmCtrlProvider.Openai, "https://api.openai.com/v1", "sk-k", "gpt-4o-mini", 0, 1000, "")?
+        "accepted"
+    } catch {
+        LlmCtrlError.Bounds => "bounds"
+        _ => "other"
+    }
+    assert bounds == "bounds"
+
+    let too_long = try {
+        let _ = llm_ctrl_validate(LlmCtrlProvider.Openai, "https://api.openai.com/v1", "sk-k", "gpt-4o-mini", 4096, llm_ctrl_max_timeout_ms + 1, "")?
+        "accepted"
+    } catch {
+        LlmCtrlError.Bounds => "bounds"
+        _ => "other"
+    }
+    assert too_long == "bounds"
+
+    let ok = try {
+        let _ = llm_ctrl_validate(LlmCtrlProvider.Openai, "https://api.openai.com/v1", "sk-k", "gpt-4o-mini", llm_ctrl_max_tokens, llm_ctrl_max_timeout_ms, "max")?
+        "accepted"
+    } catch {
+        _ => "refused"
+    }
+    assert ok == "accepted"
+
+    let blank_model = try {
+        let _ = llm_ctrl_validate(LlmCtrlProvider.Openai, "https://api.openai.com/v1", "sk-k", "", 4096, 1000, "")?
+        "accepted"
+    } catch {
+        LlmCtrlError.InvalidCredentialOrModel => "credential"
+        _ => "other"
+    }
+    assert blank_model == "credential"
+}
+
+test "llm_ctrl_attempts clamps to one through three" {
+    assert llm_ctrl_attempts(-4) == 1
+    assert llm_ctrl_attempts(0) == 1
+    assert llm_ctrl_attempts(1) == 1
+    assert llm_ctrl_attempts(2) == 2
+    assert llm_ctrl_attempts(3) == 3
+    assert llm_ctrl_attempts(99) == 3
+}
+
+test "llm_ctrl_retry_delay is linear and capped at one second" {
+    assert llm_ctrl_retry_delay(0, 1) == 0
+    assert llm_ctrl_retry_delay(-10, 1) == 0
+    assert llm_ctrl_retry_delay(250, 1) == 250
+    assert llm_ctrl_retry_delay(250, 2) == 500
+    assert llm_ctrl_retry_delay(600, 2) == 1000
+    assert llm_ctrl_retry_delay(5000, 1) == 1000
+    assert llm_ctrl_retry_delay(250, 0) == 0
+    assert llm_ctrl_retry_delay(250, 1000000) == 1000
+}
+
+test "llm_ctrl_retryable refuses terminal reasons and keeps the rest" {
+    assert !llm_ctrl_retryable("cancelled by caller")
+    assert !llm_ctrl_retryable("settings: invalid credential or model")
+    assert !llm_ctrl_retryable("decode: unexpected token")
+    assert !llm_ctrl_retryable("http 400 bad request")
+    assert !llm_ctrl_retryable("http 401 unauthorized")
+    assert !llm_ctrl_retryable("http 403 forbidden")
+    assert !llm_ctrl_retryable("http 404 not found")
+    assert !llm_ctrl_retryable("http 422 unprocessable")
+    assert llm_ctrl_retryable("http 429 too many requests")
+    assert llm_ctrl_retryable("http 500 internal server error")
+    assert llm_ctrl_retryable("connection reset by peer")
+    assert llm_ctrl_retryable("timeout after 60000ms")
+}
+
+test "llm_settle releases the slot once and meters a completed call" {
+    let b0 = llm_settle_admit(llm_settle_new(LlmCtrlProvider.Openai, 1000, 4))
+    assert b0.in_flight == 1
+    let b1 = try {
+        llm_settle_success(b0, LlmUsage { input_tokens: 300, output_tokens: 200 })?
+    } catch {
+        _ => b0
+    }
+    assert b1.in_flight == 0
+    assert b1.ok_calls == 1
+    assert b1.failed_calls == 0
+    assert b1.budget.used_tokens == 500
+    assert b1.budget.used_calls == 1
+    assert b1.budget.remaining_tokens() == 500
+}
+
+test "llm_settle refuses a release with nothing admitted" {
+    let fresh = llm_settle_new(LlmCtrlProvider.Anthropic, 1000, 4)
+    assert release_refusal_tag(fresh) == "not_admitted"
+    let admitted = llm_settle_admit(fresh)
+    let released = try { llm_settle_release(admitted)? } catch { _ => admitted }
+    assert released.in_flight == 0
+    assert release_refusal_tag(released) == "not_admitted"
+}
+
+test "llm_settle_failure releases the slot and leaves the budget alone" {
+    let b0 = llm_settle_admit(llm_settle_new(LlmCtrlProvider.Openai, 1000, 4))
+    let b1 = try { llm_settle_failure(b0)? } catch { _ => b0 }
+    assert b1.in_flight == 0
+    assert b1.failed_calls == 1
+    assert b1.ok_calls == 0
+    assert b1.budget.used_calls == 0
+    assert b1.budget.used_tokens == 0
+}
+
+test "llm_settle reports a refused spend as a value, never a crash" {
+    let tiny = llm_settle_admit(llm_settle_new(LlmCtrlProvider.Openai, 5, 4))
+    assert settle_refusal_tag(tiny, LlmUsage { input_tokens: 10, output_tokens: 20 }) == "token_budget"
+
+    let capped = llm_settle_admit(llm_settle_new(LlmCtrlProvider.Openai, 100000, 0))
+    assert settle_refusal_tag(capped, LlmUsage { input_tokens: 1, output_tokens: 1 }) == "call_budget"
+
+    let released_already = llm_settle_new(LlmCtrlProvider.Openai, 1000, 4)
+    assert settle_refusal_tag(released_already, LlmUsage { input_tokens: 1, output_tokens: 1 }) == "not_admitted"
+
+    let name = llm_settle_error_name(LlmSettleError.TokenBudgetExceeded { limit: 5, attempted: 30 }, LlmCtrlProvider.Openai)
+    assert name == "llm budget: could not spend for openai"
+    let release_name = llm_settle_error_name(LlmSettleError.NotAdmitted, LlmCtrlProvider.Anthropic)
+    assert release_name == "llm budget: could not release for anthropic"
+}
+
+test "llm_settle_witness is signed evidence a trust policy admits" {
+    let b0 = llm_settle_admit(llm_settle_new(LlmCtrlProvider.Openai, 1000, 4))
+    let settled = try {
+        llm_settle_success(b0, LlmUsage { input_tokens: 10, output_tokens: 20 })?
+    } catch {
+        _ => b0
+    }
+    let signer = new_signer("ci", "settlement-key")
+    let ev = llm_settle_witness(settled, signer, "llm.settlement", 1700000000)
+    assert verify(signer, ev)
+    assert !verify(new_signer("ci", "other-key"), ev)
+    assert ev.kind == Kind.Io
+    assert ev.payload == "provider=openai;ok=1;failed=0;used_calls=1;used_tokens=30"
+
+    let keys = Vec.new<TrustedKey>()
+    keys.push(active(new_signer("ci", "settlement-key"), 1699999000, never))
+    let pol = require_keys(keys, 3600)
+    assert admit_at(pol, ev.clone(), 1700000010).is_ok()
+    assert admit_at(pol, ev, 1700400000).is_err()
+}
+
+test "llm_mw_next_step retries transient failures and stops on terminal ones" {
+    let policy = llm_mw_retry_policy(3, 250)
+    assert llm_mw_next_step(policy, 1, LlmMwOutcome.Ok) == LlmMwStep.Stop
+
+    if llm_mw_next_step(policy, 1, LlmMwOutcome.Failed { reason: "http 429 too many requests" }) is LlmMwStep.RetryAfter { next_attempt, delay_ms } {
+        assert next_attempt == 2
+        assert delay_ms == 250
+    } else {
+        assert false
+    }
+
+    if llm_mw_next_step(policy, 2, LlmMwOutcome.Failed { reason: "http 500" }) is LlmMwStep.RetryAfter { next_attempt, delay_ms } {
+        assert next_attempt == 3
+        assert delay_ms == 500
+    } else {
+        assert false
+    }
+
+    // attempt three is the last the policy grants
+    assert llm_mw_next_step(policy, 3, LlmMwOutcome.Failed { reason: "http 500" }) == LlmMwStep.Stop
+
+    // terminal reasons never repeat a keyed call
+    assert llm_mw_next_step(policy, 1, LlmMwOutcome.Failed { reason: "http 401 unauthorized" }) == LlmMwStep.Stop
+    assert llm_mw_next_step(policy, 1, LlmMwOutcome.Failed { reason: "settings: invalid LLM_MAX_TOKENS" }) == LlmMwStep.Stop
+    assert llm_mw_next_step(policy, 1, LlmMwOutcome.Failed { reason: "decode: unexpected token" }) == LlmMwStep.Stop
+    assert llm_mw_next_step(policy, 1, LlmMwOutcome.Failed { reason: "cancelled" }) == LlmMwStep.Stop
+}
+
+test "llm_mw_retry_policy caps attempts at three and delays at one second" {
+    let greedy = llm_mw_retry_policy(10, 5000)
+    assert llm_ctrl_attempts(greedy.max_attempts) == 3
+    if llm_mw_next_step(greedy, 1, LlmMwOutcome.Failed { reason: "http 503" }) is LlmMwStep.RetryAfter { next_attempt, delay_ms } {
+        assert next_attempt == 2
+        assert delay_ms == 1000
+    } else {
+        assert false
+    }
+
+    // a policy of zero attempts still makes one call and never retries
+    let none = llm_mw_retry_policy(0, 250)
+    assert llm_mw_next_step(none, 1, LlmMwOutcome.Failed { reason: "http 503" }) == LlmMwStep.Stop
+}
+
+test "llm_mw_retry wraps a handler as data a driver can dispatch on" {
+    let inner = OpHandler.HandlerRef(name_ref("llm.complete"))
+    let wrapped = llm_mw_retry(inner, llm_mw_retry_policy(3, 250))
+    assert wrapped.inner == inner
+    assert wrapped.policy.max_attempts == 3
+    assert wrapped.policy.base_delay_ms == 250
+}

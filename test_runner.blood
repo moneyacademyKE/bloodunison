@@ -1,0 +1,577 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/test_runner.gleam
+//
+// Deliberate divergences from the Gleam original:
+//   * No `expect_handler`/`expect_frame`/`wrap_frames`. A Blood struct cannot
+//     carry a closure, so an OpHandler is a named DefinitionRef (see
+//     effects.blood) and transcript.blood's frame wrapper has no counterpart.
+//     The runner therefore reads the Test ability's assertions off the
+//     ELABORATED term (`assertions_in`) and evaluates each argument with the
+//     real evaluator, instead of recording calls through an ambient frame.
+//     The expect handler was the identity handler anyway — the assertion value
+//     is the argument — so the tallies come out the same: an assertion fails
+//     when its value is `0`, and a body with no assertion is an error.
+//   * No StorageAdapter and no `evidence.attach`. evidence.blood dropped the
+//     adapter (bloodunison.store keys refs by name in one `<branch>.ns` file,
+//     so there is no all-chunks ref scan to rebuild). `attach_results` is
+//     pure: it returns the records the caller stores
+//     (`store.put_object(root, evidence.serialize(a.record))`), and an orphan
+//     test still attaches nothing. With nothing left that can fail per record,
+//     there is no AttachError to carry.
+//   * No wall clock in this package, so `ts` is a parameter — the same call
+//     turnstile.blood and trust.blood make.
+//   * `(name, SurfaceDef)` tuples are `NamedSurfaceDef` values, the shape
+//     elab_types.blood already declares.
+//   * Loading records failures instead of skipping them silently: a test def
+//     that will not elaborate or infer becomes an `error` result naming the
+//     offender, not a test that quietly never ran.
+namespace bloodunison
+
+/// One test definition's outcome: assertion tallies from the Test ability.
+@derive(Eq)
+pub struct TestResult {
+    pub name: str
+    pub passed: u64
+    pub failed: u64
+    pub error: Option<str>
+}
+
+/// The Test ability's ref: surface-declared abilities are keyed by name hash.
+pub fn ability_ref() -> DefinitionRef {
+    name_ref("Test")
+}
+
+/// The op index of `expect` in the Test ability's declaration.
+priv fn expect_op_index() -> i64 {
+    0
+}
+
+/// The operation names the runner itself supplies a meaning for.
+priv fn test_ops() -> Vec<str> {
+    let ops = Vec.new<str>()
+    ops.push("expect")
+    ops
+}
+
+pub fn is_test_name(name: str) -> bool {
+    name.starts_with("test_")
+}
+
+pub fn verdict_of(r: TestResult) -> str {
+    if r.error is .Some(_) {
+        "error"
+    } else if r.failed == 0 {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+/// A definition that would not load, and the sentence saying why.
+@derive(Eq)
+pub struct LoadFailure {
+    pub name: str
+    pub message: str
+}
+
+/// One elaborated test body reduced to the assertion arguments it makes.
+@derive(Eq)
+pub struct ElabTest {
+    pub name: str
+    pub assertions: Vec<Term>
+}
+
+/// What a surface unit loads into: the codebase test bodies run against, the
+/// type cache it grew, the names it bound, and everything that refused.
+pub struct Loaded {
+    pub codebase: Codebase
+    pub cache: TypeCache
+    pub ctx: ElabCtx
+    pub tests: Vec<ElabTest>
+    pub failures: Vec<LoadFailure>
+}
+
+/// Load the unit: non-test defs are elaborated, inferred, and stored in the
+/// content-addressed codebase so test bodies can reference them by their
+/// subject ref; test defs are elaborated and reduced to their assertions.
+/// Defs load in list order (dependency order preserved): a def may name only
+/// what an earlier def bound.
+pub fn load_defs(defs: Vec<NamedSurfaceDef>, cache: TypeCache) -> Loaded {
+    let base_ctx = default_eval_ctx().with_ability("Test", ability_ref(), test_ops())
+    let state = Loaded {
+        codebase: empty_codebase()
+        cache: cache.clone()
+        ctx: base_ctx
+        tests: Vec.new<ElabTest>()
+        failures: Vec.new<LoadFailure>()
+    }
+    let i: u64 = 0
+    while i < defs.len() {
+        state = load_one(state, defs[i].clone())
+        i += 1
+    }
+    state
+}
+
+priv fn with_failure(state: Loaded, name: str, message: str) -> Loaded {
+    let failures = state.failures.clone()
+    failures.push(LoadFailure { name: name.clone(), message: message.clone() })
+    Loaded {
+        codebase: state.codebase.clone()
+        cache: state.cache.clone()
+        ctx: state.ctx.clone()
+        tests: state.tests.clone()
+        failures: failures
+    }
+}
+
+priv fn with_test(state: Loaded, name: str, assertions: Vec<Term>) -> Loaded {
+    let tests = state.tests.clone()
+    tests.push(ElabTest { name: name.clone(), assertions: assertions.clone() })
+    Loaded {
+        codebase: state.codebase.clone()
+        cache: state.cache.clone()
+        ctx: state.ctx.clone()
+        tests: tests
+        failures: state.failures.clone()
+    }
+}
+
+priv fn load_one(state: Loaded, entry: NamedSurfaceDef) -> Loaded {
+    match entry.def {
+        SurfaceDef.SurfaceAbilityDef { name, ops } => {
+            let op_names = Vec.new<str>()
+            let j: u64 = 0
+            while j < ops.len() {
+                op_names.push(ops[j].name.clone())
+                j += 1
+            }
+            Loaded {
+                codebase: state.codebase.clone()
+                cache: state.cache.clone()
+                ctx: state.ctx.with_ability(name.clone(), name_ref(name), op_names)
+                tests: state.tests.clone()
+                failures: state.failures.clone()
+            }
+        }
+        SurfaceDef.SurfaceTermDef(surf) => {
+            match try_elaborate(surf, state.ctx.clone()) {
+                .Err(msg) => with_failure(state, entry.name.clone(), msg)
+                .Ok(term) => match try_infer(term.clone(), state.cache.clone()) {
+                    .Err(msg) => with_failure(state, entry.name.clone(), msg)
+                    .Ok(typ) => {
+                        if is_test_name(entry.name) {
+                            let assertions = assertions_in(term)
+                            with_test(state, entry.name.clone(), assertions)
+                        } else {
+                            let cb = state.codebase.clone()
+                            let r = cb.insert(Definition.TermDef { term: term, typ: typ.clone() })
+                            let cache = state.cache.clone()
+                            cache.put_term(r, typ)
+                            Loaded {
+                                codebase: cb
+                                cache: cache
+                                ctx: state.ctx.with_name(entry.name.clone(), r)
+                                tests: state.tests.clone()
+                                failures: state.failures.clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => state
+    }
+}
+
+priv fn try_elaborate(surf: SurfaceTerm, ctx: ElabCtx) -> Result<Term, str> {
+    let term = try {
+        elaborate_term(surf, ctx)?.term
+    } catch {
+        e => return .Err(describe(e))
+    }
+    .Ok(term)
+}
+
+priv fn try_infer(term: Term, cache: TypeCache) -> Result<Type, str> {
+    let typ = try {
+        infer_term(term, cache)?
+    } catch {
+        e => return .Err(describe_inference_error(e))
+    }
+    .Ok(typ)
+}
+
+/// The arguments of every `do Test expect` in a term, in source order. The
+/// expect handler passes its argument through unchanged, so the assertion's
+/// value IS the argument term.
+pub fn assertions_in(term: Term) -> Vec<Term> {
+    let out = Vec.new<Term>()
+    collect_assertions(term, mut out)
+    out
+}
+
+priv fn collect_assertions(term: Term, mut out: Vec<Term>) {
+    match term {
+        Term.Located { inner, .. } => collect_assertions(inner, mut out)
+        Term.Int(_) => ()
+        Term.Float(_) => ()
+        Term.Text(_) => ()
+        Term.Hole => ()
+        Term.LocalVarRef(_) => ()
+        Term.RefTo(_) => ()
+        Term.List(ts) => collect_assertions_list(ts, mut out)
+        Term.Lambda { body, .. } => collect_assertions(body, mut out)
+        Term.Apply { function, arg } => {
+            collect_assertions(function, mut out)
+            collect_assertions(arg, mut out)
+        }
+        Term.Let { value, body, .. } => {
+            collect_assertions(value, mut out)
+            collect_assertions(body, mut out)
+        }
+        Term.Use { call, body, .. } => {
+            collect_assertions(call, mut out)
+            collect_assertions(body, mut out)
+        }
+        Term.Match { scrutinee, cases } => {
+            collect_assertions(scrutinee, mut out)
+            let i: u64 = 0
+            while i < cases.len() {
+                if cases[i].guard is .Some(g) {
+                    collect_assertions(g, mut out)
+                }
+                collect_assertions(cases[i].body, mut out)
+                i += 1
+            }
+        }
+        Term.Construct { args, .. } => collect_assertions_list(args, mut out)
+        Term.Do { ability, operation, args } => {
+            if ability == ability_ref() && operation.index == expect_op_index() {
+                let i: u64 = 0
+                while i < args.len() {
+                    out.push(args[i].clone())
+                    i += 1
+                }
+            } else {
+                collect_assertions_list(args, mut out)
+            }
+        }
+        Term.Handle { computation, handler, .. } => {
+            let i: u64 = 0
+            collect_assertions(computation, mut out)
+            collect_assertions(handler, mut out)
+            if i > 0 {
+                ()
+            }
+        }
+    }
+}
+
+priv fn collect_assertions_list(ts: Vec<Term>, mut out: Vec<Term>) {
+    let i: u64 = 0
+    while i < ts.len() {
+        collect_assertions(ts[i], mut out)
+        i += 1
+    }
+}
+
+/// Run every `test_`-named definition, tallying its Test assertions. Pure
+/// sweep: results are values; nothing is stored here.
+///
+/// Order: one result per elaborated test def in def order, then one error
+/// result per test def that would not load.
+pub fn run_suite(defs: Vec<NamedSurfaceDef>, cache: TypeCache) -> Vec<TestResult> {
+    let loaded = load_defs(defs, cache)
+    let out = Vec.new<TestResult>()
+    let i: u64 = 0
+    while i < loaded.tests.len() {
+        out.push(run_one(loaded.tests[i].clone(), loaded.codebase.clone()))
+        i += 1
+    }
+    let j: u64 = 0
+    while j < loaded.failures.len() {
+        let f = loaded.failures[j].clone()
+        if is_test_name(f.name) {
+            out.push(TestResult {
+                name: f.name.clone()
+                passed: 0
+                failed: 0
+                error: .Some(f.message.clone())
+            })
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn run_one(t: ElabTest, cb: Codebase) -> TestResult {
+    if t.assertions.len() == 0 {
+        return TestResult {
+            name: t.name.clone()
+            passed: 0
+            failed: 0
+            error: .Some("no assertions")
+        }
+    }
+    let failed: u64 = 0
+    let i: u64 = 0
+    while i < t.assertions.len() {
+        let arg = t.assertions[i].clone()
+        let v = try {
+            eval_term(arg, empty_env(), cb.clone())?
+        } catch {
+            EvalError { message } => return TestResult {
+                name: t.name.clone()
+                passed: 0
+                failed: 0
+                error: .Some(message.clone())
+            }
+        }
+        if v == Value.VInt(0) {
+            failed += 1
+        }
+        i += 1
+    }
+    TestResult {
+        name: t.name.clone()
+        passed: t.assertions.len() - failed
+        failed: failed
+        error: .None
+    }
+}
+
+/// Elaborate the unit and return the core definition for a name, so callers
+/// can hash the SUBJECT of a test (not the surface source).
+pub fn elaborated_def_for(
+    name: str,
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+) -> Result<Definition, str> {
+    let loaded = load_defs(defs, cache)
+    match loaded.ctx.names.lookup(name) {
+        .None => .Err("no def for $name")
+        .Some(r) => match loaded.codebase.lookup(r) {
+            .None => .Err("no def for $name")
+            .Some(def) => .Ok(def)
+        }
+    }
+}
+
+/// One attestation: the subject's hash, where the record lives, the payload
+/// sentence, and the record itself.
+@derive(Eq)
+pub struct Attached {
+    pub subject: str
+    pub evidence_ref: DefinitionRef
+    pub payload: str
+    pub record: Evidence
+}
+
+/// Attach one evidence record per test result to its subject's hash.
+/// A test named `test_foo` attests the definition `foo`. Orphan tests (no such
+/// subject), errored tests, and subjects that would not elaborate attach
+/// nothing. The records are returned, not stored: the caller persists them.
+pub fn attach_results(
+    results: Vec<TestResult>,
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+    ts: i64,
+) -> Vec<Attached> {
+    attach_with_signer(results, defs, cache, .None, ts)
+}
+
+pub fn attach_results_signed(
+    results: Vec<TestResult>,
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+    signer: Signer,
+    ts: i64,
+) -> Vec<Attached> {
+    attach_with_signer(results, defs, cache, .Some(signer.clone()), ts)
+}
+
+priv fn attach_with_signer(
+    results: Vec<TestResult>,
+    defs: Vec<NamedSurfaceDef>,
+    cache: TypeCache,
+    signer: Option<Signer>,
+    ts: i64,
+) -> Vec<Attached> {
+    let loaded = load_defs(defs, cache)
+    let out = Vec.new<Attached>()
+    let i: u64 = 0
+    while i < results.len() {
+        let r = results[i].clone()
+        match attestation_for(r, loaded, signer, ts) {
+            .Some(a) => out.push(a)
+            .None => ()
+        }
+        i += 1
+    }
+    out
+}
+
+/// The core definition a surface name elaborated to, or none.
+priv fn subject_def_for(loaded: Loaded, name: str) -> Option<Definition> {
+    match loaded.ctx.names.lookup(name) {
+        .Some(subject_ref) => loaded.codebase.lookup(subject_ref)
+        .None => .None
+    }
+}
+
+priv fn attestation_for(
+    r: TestResult,
+    loaded: Loaded,
+    signer: Option<Signer>,
+    ts: i64,
+) -> Option<Attached> {
+    if r.error is .Some(_) {
+        return .None
+    }
+    if !r.name.starts_with("test_") {
+        return .None
+    }
+    let subject_name = r.name[5..r.name.len()]
+    let def = match subject_def_for(loaded, subject_name) {
+        .Some(d) => d
+        .None => { return .None }
+    }
+    let subject_hex = hash_to_hex(hash_of_definition(def))
+    let payload = "${r.name}: ${r.passed} passed, ${r.failed} failed"
+    let verdict = verdict_of(r)
+    let record = if signer is .Some(s) {
+        sign(s, subject_hex.clone(), Kind.Test, verdict.clone(), payload.clone(), ts)
+    } else {
+        Evidence {
+            subject: subject_hex.clone()
+            kind: Kind.Test
+            verdict: verdict.clone()
+            payload: payload.clone()
+            ts: ts
+            signer: ""
+            signature: ""
+        }
+    }
+    let ev_ref = evidence_ref(record.clone())
+    .Some(Attached {
+        subject: subject_hex.clone()
+        evidence_ref: ev_ref
+        payload: payload.clone()
+        record: record
+    })
+}
+
+// --- tests ----------------------------------------------------------------
+
+priv fn sr_def(name: str, surf: SurfaceTerm) -> NamedSurfaceDef {
+    NamedSurfaceDef { name: name.clone(), def: SurfaceDef.SurfaceTermDef(surf.clone()) }
+}
+
+priv fn sr_expect(arg: SurfaceTerm) -> SurfaceTerm {
+    let args = Vec.new<SurfaceTerm>()
+    args.push(arg.clone())
+    SurfaceTerm.SDo { ability: "Test", operation: "expect", args: args }
+}
+
+priv fn sr_plus(left: SurfaceTerm, right: SurfaceTerm) -> SurfaceTerm {
+    SurfaceTerm.SApply {
+        function: SurfaceTerm.SApply { function: SurfaceTerm.SVar("+"), arg: left.clone() }
+        arg: right.clone()
+    }
+}
+
+test "run_suite tallies passing, failing, and assertion-free tests" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(sr_def("answer", SurfaceTerm.SInt(41)))
+    defs.push(sr_def(
+        "test_answer"
+        sr_expect(sr_plus(SurfaceTerm.SVar("answer"), SurfaceTerm.SInt(1)))
+    ))
+    defs.push(sr_def("test_broken", sr_expect(SurfaceTerm.SInt(0))))
+    defs.push(sr_def("test_silent", SurfaceTerm.SInt(1)))
+
+    let results = run_suite(defs, default_type_cache())
+    assert results.len() == 3
+
+    assert results[0].name == "test_answer"
+    assert results[0].passed == 1
+    assert results[0].failed == 0
+    assert results[0].error == .None
+    assert verdict_of(results[0].clone()) == "pass"
+
+    assert results[1].name == "test_broken"
+    assert results[1].passed == 0
+    assert results[1].failed == 1
+    assert verdict_of(results[1].clone()) == "fail"
+
+    assert results[2].name == "test_silent"
+    assert results[2].error == .Some("no assertions")
+    assert verdict_of(results[2].clone()) == "error"
+}
+
+test "a let-bound assertion counts and an unelaboratable test names its offender" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(sr_def(
+        "test_nested"
+        SurfaceTerm.SLet {
+            name: "x"
+            value: SurfaceTerm.SInt(7)
+            body: sr_expect(SurfaceTerm.SInt(7))
+        }
+    ))
+    defs.push(sr_def("test_typo", sr_expect(SurfaceTerm.SVar("no_such_def"))))
+
+    let results = run_suite(defs, default_type_cache())
+    assert results.len() == 2
+    assert results[0].name == "test_nested"
+    assert results[0].passed == 1
+    assert results[0].failed == 0
+    assert results[1].name == "test_typo"
+    if results[1].error is .Some(msg) {
+        assert msg.starts_with("no definition found for no_such_def")
+    } else {
+        assert false
+    }
+}
+
+test "attach_results binds each test to its subject hash and skips orphans" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(sr_def("answer", SurfaceTerm.SInt(41)))
+    defs.push(sr_def("broken", SurfaceTerm.SInt(9)))
+    defs.push(sr_def("test_answer", sr_expect(SurfaceTerm.SInt(1))))
+    defs.push(sr_def("test_broken", sr_expect(SurfaceTerm.SInt(0))))
+    defs.push(sr_def("test_orphan", sr_expect(SurfaceTerm.SInt(1))))
+
+    let cache = default_type_cache()
+    let results = run_suite(defs.clone(), cache.clone())
+    let attached = attach_results(results.clone(), defs.clone(), cache.clone(), 1700000000)
+
+    // test_orphan attests `orphan`, which does not exist: nothing attached.
+    assert attached.len() == 2
+    assert attached[0].subject != attached[1].subject
+    assert attached[0].payload == "test_answer: 1 passed, 0 failed"
+    assert attached[1].payload == "test_broken: 0 passed, 1 failed"
+    assert attached[0].record.verdict == "pass"
+    assert attached[1].record.verdict == "fail"
+    assert attached[0].record.kind == Kind.Test
+    assert attached[0].record.ts == 1700000000
+    assert attached[0].evidence_ref == evidence_ref(attached[0].record.clone())
+
+    match elaborated_def_for("answer", defs.clone(), cache.clone()) {
+        .Ok(def) => assert hash_to_hex(hash_of_definition(def)) == attached[0].subject
+        .Err(_) => assert false
+    }
+    let missing = match elaborated_def_for("nope", defs.clone(), cache.clone()) {
+        .Ok(_) => "found"
+        .Err(msg) => msg
+    }
+    assert missing == "no def for nope"
+
+    let signer = new_signer("ci", "s3cret")
+    let signed = attach_results_signed(results, defs, cache, signer.clone(), 42)
+    assert signed.len() == 2
+    assert signed[0].record.signer == "ci"
+    assert signed[0].record.ts == 42
+    assert verify(signer, signed[0].record.clone())
+    assert signed[0].record.verdict == "pass"
+}

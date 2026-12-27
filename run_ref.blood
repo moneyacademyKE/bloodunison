@@ -1,0 +1,1045 @@
+// Port of Gleamunison's run pipeline into the flat `bloodunison` namespace.
+//
+// Sources:
+//   /Users/moe/gleamunison/src/gleamunison/source_loader.gleam
+//   /Users/moe/gleamunison/src/gleamunison/run_closure.gleam
+//   /Users/moe/gleamunison/src/gleamunison/run_ref.gleam
+//   /Users/moe/gleamunison/src/gleamunison/run_error.gleam
+//
+// Deliberate divergences from the Gleam originals:
+//   * The Gleam code spans four modules; this port is one file, and every
+//     top-level helper carries a `runr_` prefix so nothing collides in the
+//     flat namespace. `cancellation.blood` already owns `RunError` and
+//     `describe_run_error`, so the vocabulary here is `RunrError` and
+//     `runr_describe_error`, with the same sentences.
+//   * Gleam's `storage.StorageAdapter` has no Blood counterpart. The store
+//     here is `codebase.blood`'s content-addressed `Codebase`; the branch's
+//     name bindings are `namespace.blood`'s `Namespace`; the on-disk objects
+//     are `store.blood`'s.
+//   * Gleam's `loader` compiles an Erlang module and loads it through FFI.
+//     Blood has no BEAM, so "loading" means compiling the module text
+//     (`pipeline.blood`) and keeping it in the walk's loader map. Execution
+//     is `eval.blood`'s native evaluator over the same term tree.
+//   * Gleam's `call_eval_ffi` applies `Dynamic` arguments to a loaded module.
+//     Blood's evaluator applies `Term`s, so arguments are terms applied to
+//     the definition's own term.
+//   * Gleam's `name_snapshot.Bindings` (name-ref -> content-ref) becomes
+//     `Namespace` (path -> ref); a name ref is still `identity.name_ref`.
+//   * Gleam's `bootstrap_types.is_type_ref` has no port: the known type names
+//     live in `runr_type_names`, beside the builtin names.
+//   * Gleam's `trust.production_policy` reads the environment and is not
+//     ported; the policy arrives in the caller's `RunrContext`.
+//   * Gleam's `loader.exports` asks the BEAM for a module's export table.
+//     Here the table is parsed out of the compiled module text.
+namespace bloodunison
+
+/// Why a ref did not run, and how to say it to a person.
+///
+/// The vocabulary is one type because three concerns share it: resolving the
+/// closure, executing the definition, and inspecting it without executing.
+@derive(Eq)
+pub enum RunrError {
+    Missing { def_ref: DefinitionRef }
+    Unreadable { def_ref: DefinitionRef, reason: str }
+    NotExecutable { def_ref: DefinitionRef, kind: str }
+    LoadFailed { def_ref: DefinitionRef, reason: str }
+    Cycle { def_ref: DefinitionRef }
+    ArityUnavailable { def_ref: DefinitionRef, expected: i64, supplied: i64 }
+    NoEvidence { def_ref: DefinitionRef, reason: str }
+    EvaluationFailed { def_ref: DefinitionRef, reason: str }
+}
+
+/// Say the error to a person, in the same words the Gleam original used.
+pub fn runr_describe_error(error: RunrError) -> str {
+    match error {
+        RunrError.Missing { def_ref } =>
+            "not in the store: ${ref_hex(def_ref)} (publish it or sync it first)"
+        RunrError.Unreadable { def_ref, reason } =>
+            "cannot read ${ref_hex(def_ref)}: $reason"
+        RunrError.NotExecutable { def_ref, kind } =>
+            "${ref_hex(def_ref)} is $kind, not a runnable term"
+        RunrError.LoadFailed { def_ref, reason } =>
+            "cannot load ${ref_hex(def_ref)}: $reason"
+        RunrError.Cycle { def_ref } =>
+            "dependency cycle at ${ref_hex(def_ref)}; the store disagrees with its refs"
+        RunrError.ArityUnavailable { def_ref, expected, supplied } => {
+            if supplied == 0 {
+                "${ref_hex(def_ref)} is a function of arity $expected; pass $expected argument(s), or inspect it without calling"
+            } else {
+                "${ref_hex(def_ref)} expects $expected argument(s), got $supplied"
+            }
+        }
+        RunrError.NoEvidence { def_ref, reason } =>
+            "${ref_hex(def_ref)} is not verified: $reason"
+        RunrError.EvaluationFailed { def_ref, reason } =>
+            "evaluation of ${ref_hex(def_ref)} failed: $reason"
+    }
+}
+
+/// Map a store-side read failure onto the run vocabulary: a missing ref is
+/// `Missing`, everything else is `Unreadable` carrying the store's reason.
+pub fn runr_read_error(def_ref: DefinitionRef, missing: bool, reason: str) -> RunrError {
+    if missing {
+        RunrError.Missing { def_ref: def_ref }
+    } else {
+        RunrError.Unreadable { def_ref: def_ref, reason: reason.clone() }
+    }
+}
+
+/// The walk-local compile/load memo.
+///
+/// A loader exists for one operation: one closure walk builds it, uses it and
+/// drops it. `loaded` is the set of refs whose module is already compiled for
+/// this walk, `modules` is the compiled module text keyed by runtime module
+/// name, and `failed` remembers the refs that could not be compiled. Nothing
+/// survives the operation, so there is no eviction policy to get wrong.
+pub struct RunrLoader {
+    pub loaded: Vec<DefinitionRef>
+    pub modules: Map<str, str>
+    pub failed: Map<str, str>
+}
+
+pub fn runr_new_loader() -> RunrLoader {
+    RunrLoader {
+        loaded: Vec.new<DefinitionRef>()
+        modules: Map.new<str, str>()
+        failed: Map.new<str, str>()
+    }
+}
+
+/// Whether this walk already compiled the ref's module.
+pub fn runr_is_loaded(ld: RunrLoader, ref: DefinitionRef) -> bool {
+    ld.loaded.contains(ref.clone())
+}
+
+/// The compiled module text for a ref, when this walk has it.
+pub fn runr_module_text(ld: RunrLoader, ref: DefinitionRef) -> Option<str> {
+    let name = compile_module_name_for(ref.clone())
+    match ld.modules.lookup(name) {
+        .Some(text) => .Some(text),
+        .None => .None
+    }
+}
+
+/// Compile the ref's module and record it in the walk.
+///
+/// A ref whose module is already compiled is a no-op, so a definition that
+/// mentions the same dependency twice compiles it once.
+pub fn runr_ensure_loaded(mut ld: RunrLoader, ref: DefinitionRef, def: Definition) -> Result<(), RunrError> {
+    if runr_is_loaded(ld, ref.clone()) {
+        return .Ok(())
+    }
+    let text = compile_definition(def, ref.clone())
+    if text.is_empty() {
+        ld.failed.insert(ref_hex(ref.clone()), "compile failed: empty module")
+        return .Err(RunrError.LoadFailed { def_ref: ref.clone(), reason: "compile failed: empty module" })
+    }
+    ld.modules.insert(compile_module_name_for(ref.clone()), text)
+    ld.loaded.push(ref.clone())
+    .Ok(())
+}
+
+/// The bootstrap environment: the builtin names the elaborator wires by name.
+///
+/// Gleam's `repl_eval.bootstrap_defs` returns a type cache and a map of
+/// bootstrap definitions. Blood's `default_eval_ctx` already holds the
+/// builtin names as content addresses, so that map is this context's `names`.
+pub fn runr_bootstrap_defs() -> ElabCtx {
+    default_eval_ctx()
+}
+
+/// Whether a ref names something the baseline environment already provides.
+///
+/// The elaborator references a dependency as `ref_for_name(name)` — sha256 of
+/// the name — for every bootstrap entry, terms included. Both shapes name the
+/// same builtin, so both count.
+priv fn runr_is_bootstrap_ref(ref: DefinitionRef) -> bool {
+    let ctx = runr_bootstrap_defs()
+    let keys = ctx.names.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if ctx.names.lookup(key) is .Some(found) {
+            if found == ref {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The type names the baseline environment provides.
+priv fn runr_type_names() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("List")
+    out.push("Dict")
+    out.push("Set")
+    out.push("Pair")
+    out.push("Box")
+    out.push("HostValue")
+    out
+}
+
+/// Whether a ref names one of the baseline type constructors.
+priv fn runr_is_type_ref(ref: DefinitionRef) -> bool {
+    let names = runr_type_names()
+    let i: u64 = 0
+    while i < names.len() {
+        if name_ref(names[i].clone()) == ref {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Resolve a dependency ref through the branch's name bindings.
+///
+/// A name ref is the sha256 of the bound name, so a branch that binds `inc`
+/// resolves the ref `name_ref("inc")` to the content it points at.
+pub fn runr_namespace_lookup(ns: Namespace, ref: DefinitionRef) -> Option<DefinitionRef> {
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        let entry = ns.entries[i]
+        if name_ref(entry.path.clone()) == ref {
+            return .Some(entry.def_ref)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Walk a ref's dependency closure and load it, dependencies first.
+///
+/// A compiled module calls its dependencies by module name at run time, so
+/// loading one definition honestly means loading everything it points at
+/// before it. This is that walk and the decision of what counts as already
+/// present in the runtime; it does not execute anything and does not know
+/// about the evidence gate.
+pub fn runr_resolve(
+    cb: Codebase,
+    mut ld: RunrLoader,
+    ref: DefinitionRef,
+    visiting: Vec<DefinitionRef>,
+    ns: Namespace,
+) -> Result<(), RunrError> {
+    if runr_is_loaded(ld, ref.clone()) {
+        return .Ok(())
+    }
+    match cb.lookup(ref.clone()) {
+        .Some(def) => runr_resolve_definition(cb, mut ld, ref, def, visiting, ns),
+        .None => {
+            // Resolve the selected branch before consulting the runtime's
+            // builtin table: the branch may bind the name this ref names.
+            match runr_namespace_lookup(ns, ref.clone()) {
+                .Some(content_ref) => match cb.lookup(content_ref.clone()) {
+                    .Some(def) => runr_resolve_definition(cb, mut ld, ref.clone(), def, visiting, ns),
+                    .None => runr_resolve_runtime_ref(ld, ref),
+                },
+                .None => runr_resolve_runtime_ref(ld, ref),
+            }
+        }
+    }
+}
+
+/// Resolve one definition: its dependencies first, then the definition itself.
+pub fn runr_resolve_definition(
+    cb: Codebase,
+    mut ld: RunrLoader,
+    ref: DefinitionRef,
+    def: Definition,
+    visiting: Vec<DefinitionRef>,
+    ns: Namespace,
+) -> Result<(), RunrError> {
+    if visiting.contains(ref.clone()) {
+        // Content addressing makes this unreachable by construction: a
+        // definition cannot hash its own hash. Reaching it means the store
+        // admitted content that does not match its key.
+        return .Err(RunrError.Cycle { def_ref: ref.clone() })
+    }
+    let next_visiting = Vec.new<DefinitionRef>()
+    next_visiting.push(ref.clone())
+    let i: u64 = 0
+    while i < visiting.len() {
+        next_visiting.push(visiting[i].clone())
+        i += 1
+    }
+    let deps = refs_of_definition(def)
+    let j: u64 = 0
+    while j < deps.len() {
+        runr_resolve(cb, mut ld, deps[j].clone(), next_visiting.clone(), ns)?
+        j += 1
+    }
+    runr_ensure_loaded(mut ld, ref, def)
+}
+
+/// A ref the runtime already provides: a baseline type or a bootstrap builtin.
+///
+/// No store entry is needed for either, so a stored definition that adds two
+/// numbers does not have to carry the definition of `+`.
+priv fn runr_resolve_runtime_ref(ld: RunrLoader, ref: DefinitionRef) -> Result<(), RunrError> {
+    if runr_is_type_ref(ref.clone()) || runr_is_bootstrap_ref(ref.clone()) {
+        .Ok(())
+    } else {
+        .Err(RunrError.Missing { def_ref: ref.clone() })
+    }
+}
+
+// ── execution authority ────────────────────────────────────────────────────
+
+/// The branch a caller falls back to when no release branch was named.
+pub const runr_default_branch: str = "main"
+
+/// One export of a compiled module: the Gleam `{Name, Arity}` tuple.
+@derive(Eq)
+pub struct RunrExport {
+    pub name: str
+    pub arity: i64
+}
+
+/// What a stored function is, without calling it.
+pub struct RunrFunctionInfo {
+    pub module: str
+    pub arity: i64
+    pub exports: Vec<RunrExport>
+}
+
+/// The evidence ledger consulted at the moment of execution, the policy that
+/// judges its records, and the escape hatch for local stores.
+///
+/// Gleam's `trust.production_policy` reads the environment; the port keeps no
+/// such side door. `allow_unverified` stands in for the escape hatch, `ledger`
+/// stands in for `evidence.snapshot(adapter)`, and `trust`/`now` are the policy
+/// and the wall clock a production caller would have read out of its
+/// environment — passed in here, never read.
+pub struct RunrContext {
+    pub ledger: Vec<Evidence>
+    pub trust: TrustPolicy
+    pub now: i64
+    pub allow_unverified: bool
+}
+
+/// An empty ledger under a keyless policy: nothing is admitted.
+pub fn runr_context() -> RunrContext {
+    RunrContext {
+        ledger: Vec.new<Evidence>()
+        trust: policy(Vec.new<TrustedKey>())
+        now: 0
+        allow_unverified: false
+    }
+}
+
+/// The production shape: the caller's ledger, the caller's policy, and the
+/// instant the attestation age is measured against.
+pub fn runr_context_at(move ledger: Vec<Evidence>, move trust: TrustPolicy, at: i64) -> RunrContext {
+    RunrContext {
+        ledger: ledger
+        trust: trust
+        now: at
+        allow_unverified: false
+    }
+}
+
+/// The local-store escape hatch: the gate answers before it asks.
+pub fn runr_context_unverified(move ledger: Vec<Evidence>) -> RunrContext {
+    RunrContext {
+        ledger: ledger
+        trust: policy(Vec.new<TrustedKey>())
+        now: 0
+        allow_unverified: true
+    }
+}
+
+/// The runtime module name a ref compiles to.
+pub fn runr_module_name(ref: DefinitionRef) -> str {
+    compile_module_name_for(ref)
+}
+
+/// Parse the export table out of a compiled module's text.
+///
+/// Gleam asked the BEAM what a loaded module exports. There is no BEAM here, so
+/// the answer is read off the `-export([...])` attribute the compiler emitted —
+/// the same table the module actually loaded with, because it is the only one.
+pub fn runr_parse_exports(text: str) -> Vec<RunrExport> {
+    let out = Vec.new<RunrExport>()
+    let marker = "-export(["
+    if text.contains(marker) == false {
+        return out
+    }
+    let open = (text.find(marker) ?? 0) + marker.len()
+    let close = text.find_from("]", open) ?? 0
+    if close <= open {
+        return out
+    }
+    // Cells are cut one at a time and owned immediately: a Vec of views into
+    // `text` would outlive the text it was cut from.
+    let start = open
+    while start < close {
+        let comma = text.find_from(",", start) ?? close
+        let stop = if comma < close { comma } else { close }
+        let cell = runr_trim(text[start..stop].clone())
+        if cell.len() > 0 && cell.starts_with("'") {
+            match runr_parse_export(cell) {
+                .Some(export) => out.push(export),
+                .None => ()
+            }
+        }
+        start = stop + 1
+    }
+    out
+}
+
+/// One `'name'/arity` cell, or nothing if the text is not shaped like one.
+priv fn runr_parse_export(entry: str) -> Option<RunrExport> {
+    let quote = entry.find_from("'", 1) ?? 0
+    let after = entry.find_from("/", quote) ?? 0
+    if quote <= 1 || after <= quote {
+        return .None
+    }
+    let name = entry[1..quote]
+    let arity_text = runr_trim(entry[(after + 1)..entry.len()])
+    match runr_digits(arity_text) {
+        .Some(arity) => .Some(RunrExport { name: name.clone(), arity: arity }),
+        .None => .None
+    }
+}
+
+/// A non-negative decimal numeral, or nothing when the text is not one.
+///
+/// Written by hand rather than through `std.num.parse_i64` because that one
+/// raises, and an export table with a malformed cell is a shape this parser is
+/// meant to skip, not a failure to report to whoever asked for the export list.
+/// The bound keeps a runaway digit string from reaching i64 overflow: no real
+/// arity is anywhere near it.
+priv fn runr_digits(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = s.byte(i)
+        if d < 48 || d > 57 {
+            return .None
+        }
+        if n > 1000000 {
+            return .None
+        }
+        n = n * 10 + (d - 48).to_i64()
+        i += 1
+    }
+    .Some(n)
+}
+
+priv fn runr_trim(s: str) -> str {
+    let out = s.trim()
+    out.replace("\n", "").replace("\r", "")
+}
+
+/// Whether the runtime can supply this ref without a store entry.
+///
+/// The type constructors are in the baseline table unconditionally; a bootstrap
+/// builtin counts only when it compiles to a module the walk could load.
+pub fn runr_module_available(ref: DefinitionRef) -> bool {
+    if runr_is_type_ref(ref.clone()) {
+        return true
+    }
+    if runr_is_bootstrap_ref(ref.clone()) == false {
+        return false
+    }
+    let def = Definition.TermDef {
+        term: Term.RefTo(ref.clone()),
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let text = compile_definition(def, ref.clone())
+    text.is_empty() == false
+}
+
+/// The stored definition a ref names, resolving the selected branch's name
+/// bindings before giving up.
+pub fn runr_stored_definition(cb: Codebase, ns: Namespace, ref: DefinitionRef) -> Result<Definition, RunrError> {
+    match cb.lookup(ref.clone()) {
+        .Some(def) => .Ok(def),
+        .None => match runr_namespace_lookup(ns, ref.clone()) {
+            .Some(content_ref) => match cb.lookup(content_ref.clone()) {
+                .Some(def) => .Ok(def),
+                .None => .Err(runr_read_error(ref.clone(), true, "not in the store"))
+            },
+            .None => .Err(runr_read_error(ref.clone(), true, "not in the store"))
+        }
+    }
+}
+
+/// A definition's declared arity: parameters along the curried function chain.
+///
+/// The surface language curries `(define (f a b) ...)` into nested one-argument
+/// lambdas, so `fn a b -> ...` types as `Fn([Int], Fn([Int], Int))`: arity is
+/// the sum along the chain, not the top-level parameter count. Anything that is
+/// not a function is a value, which takes no arguments.
+pub fn runr_arity_of(typ: Type) -> i64 {
+    match typ {
+        Type.Fn { params, result, .. } => params.len().to_i64() + runr_arity_of(result)
+        _ => 0
+    }
+}
+
+/// The steps shared by running and inspecting: the stored definition, then the
+/// refusal of anything that is not a term. A type and an ability stay two
+/// different sentences.
+/// The stored definition behind a ref, when it is something that can run.
+///
+/// The steps shared by running and inspecting: read the definition, then refuse
+/// anything that is not a term. A type and an ability stay two different
+/// sentences, because an operator acts on them differently.
+pub fn runr_term_type(cb: Codebase, ns: Namespace, ref: DefinitionRef) -> Result<Definition, RunrError> {
+    let def = runr_stored_definition(cb, ns, ref.clone())?
+    match def {
+        Definition.TermDef { .. } => .Ok(def),
+        Definition.TypeDef(_) => .Err(RunrError.NotExecutable {
+            def_ref: ref.clone(),
+            kind: "a type definition"
+        }),
+        Definition.AbilityDecl(_) => .Err(RunrError.NotExecutable {
+            def_ref: ref.clone(),
+            kind: "an ability declaration"
+        })
+    }
+}
+
+/// The evidence gate, as the turnstile spells it.
+///
+/// A definition runs only when evidence covers its content hash — the same rule
+/// `publish` applies, asked again at the moment of execution because a store can
+/// be filled by `sync` or `pkg install` long after admission. Test evidence
+/// admits anything; Io evidence admits only what is genuinely effectful, so the
+/// gate that lets content in and the gate that executes it are one rule.
+pub fn runr_gate_evidence(ctx: RunrContext, def: Definition, ref: DefinitionRef) -> Result<(), RunrError> {
+    if ctx.allow_unverified {
+        return .Ok(())
+    }
+    let subject = ref_hex(ref.clone())
+    let effectful = definition_is_effectful(def)
+    let corpus = ctx.ledger.view_of()
+    if runr_evidenced(corpus, subject.clone(), Kind.Test, ctx.trust, ctx.now) {
+        return .Ok(())
+    }
+    if effectful && runr_evidenced(corpus, subject.clone(), Kind.Io, ctx.trust, ctx.now) {
+        return .Ok(())
+    }
+    .Err(RunrError.NoEvidence {
+        def_ref: ref,
+        reason: runr_refusal_text(corpus, subject, effectful, ctx.trust, ctx.now)
+    })
+}
+
+/// One kind's answer, and the reason it cannot simply be `trust.admits_at`:
+/// an empty candidate set admits vacuously, so "the policy has no objection"
+/// and "this definition is evidenced" are different claims. Both are required —
+/// a passing record must exist for exactly this hex, and the policy must admit
+/// the records that do. The kind selection (Test always, Io only when effectful)
+/// is `turnstile.passes_gate`'s rule; this is that rule with a real policy
+/// substituted for the fixtures predicate, so admission and execution cannot
+/// drift apart into two spellings of "is this evidenced".
+priv fn runr_evidenced(
+    corpus: [Evidence],
+    subject: str,
+    kind: Kind,
+    pol: TrustPolicy,
+    now: i64
+) -> bool {
+    let records = select_passing(corpus, subject.clone(), kind, default_verdicts())
+    records.is_empty() == false && verified_at(corpus, subject, kind, pol, now).is_none()
+}
+
+/// Name the refusal the way an operator acts on it: which kind is short, and why.
+priv fn runr_refusal_text(
+    corpus: [Evidence],
+    subject: str,
+    effectful: bool,
+    pol: TrustPolicy,
+    now: i64
+) -> str {
+    let test_reason = runr_kind_refusal(corpus, subject.clone(), Kind.Test, pol, now)
+    if effectful {
+        let io_reason = runr_kind_refusal(corpus, subject, Kind.Io, pol, now)
+        "${test_reason}, ${io_reason}"
+    } else {
+        test_reason
+    }
+}
+
+/// Trust's named refusal when a candidate record exists but is not believed, and
+/// plain absence when nothing was ever attested for this subject and kind.
+priv fn runr_kind_refusal(
+    corpus: [Evidence],
+    subject: str,
+    kind: Kind,
+    pol: TrustPolicy,
+    now: i64
+) -> str {
+    match verified_at(corpus, subject, kind, pol, now) {
+        .Some(refusal) => "${kind_name(kind)}:${trust_refusal_name(refusal)}",
+        .None => "${kind_name(kind)}:no_passing_record"
+    }
+}
+
+// ── running and inspecting ───────────────────────────────────────────────────────────
+
+/// Compile a ref's whole dependency closure and hand back the walk's loader.
+///
+/// The loader is deliberately walk-local: it proves the closure is complete and
+/// carries the compiled module table, and nothing about it outlives the call.
+/// A caller that wants the table asks for it; a caller that only wants to run
+/// does not carry one.
+pub fn runr_load(cb: Codebase, ref: DefinitionRef, ns: Namespace) -> Result<RunrLoader, RunrError> {
+    let ld = runr_new_loader()
+    runr_resolve(cb, mut ld, ref, Vec.new<DefinitionRef>(), ns)?
+    .Ok(ld)
+}
+
+/// The term inside a runnable definition.
+///
+/// `runr_term_type` already refused everything else, so the fallback arm is
+/// unreachable: it repeats the refusal rather than inventing a panic.
+priv fn runr_definition_term(def: Definition, ref: DefinitionRef) -> Result<Term, RunrError> {
+    match def {
+        Definition.TermDef { term, .. } => .Ok(term.clone()),
+        _ => .Err(RunrError.NotExecutable { def_ref: ref, kind: "not a runnable term" })
+    }
+}
+
+/// The declared type of a definition. A non-term has none and reads as a value,
+/// which is what its caller was told when it was refused.
+priv fn runr_definition_type(def: Definition) -> Type {
+    match def {
+        Definition.TermDef { typ, .. } => typ.clone()
+        _ => Type.Builtin(BuiltinType.IntType)
+    }
+}
+
+/// Apply the supplied arguments left to right.
+///
+/// The surface language curries, so calling `f a b` is `((f a) b)` — one
+/// application per argument, which is also why arity is counted along the chain.
+priv fn runr_apply_all(term: Term, args: Vec<Term>) -> Term {
+    let out = term.clone()
+    let i: u64 = 0
+    while i < args.len() {
+        out = Term.Apply { function: out, arg: args[i].clone() }
+        i += 1
+    }
+    out
+}
+
+/// Evaluate, translating an evaluator failure into the run vocabulary.
+///
+/// The evaluator's own message is kept verbatim: it names the operation that
+/// failed, and rewriting it here would cost the caller the only detail they can
+/// act on.
+priv fn runr_evaluate(term: Term, cb: Codebase, ref: DefinitionRef) -> Result<Value, RunrError> {
+    let outcome = try {
+        .Ok(eval_term(term, empty_env(), cb)?)
+    } catch {
+        EvalError { message } => .Err(RunrError.EvaluationFailed {
+            def_ref: ref.clone(),
+            reason: message.clone()
+        })
+    }
+    outcome
+}
+
+/// Run a stored definition with exactly `args` applied to it.
+///
+/// The order is load, gate, evaluate. Loading first means a definition with a
+/// missing dependency is reported as missing before anything else is decided;
+/// gating before evaluating is the whole point of the port — the BEAM would have
+/// happily run a loaded module with no evidence behind it.
+pub fn runr_run(
+    cb: Codebase,
+    ref: DefinitionRef,
+    args: Vec<Term>,
+    ns: Namespace,
+    ctx: RunrContext,
+) -> Result<Value, RunrError> {
+    let def = runr_term_type(cb, ns, ref.clone())?
+    let supplied = args.len().to_i64()
+    let expected = runr_arity_of(runr_definition_type(def.clone()))
+    if supplied != expected {
+        return .Err(RunrError.ArityUnavailable {
+            def_ref: ref.clone(),
+            expected: expected,
+            supplied: supplied
+        })
+    }
+    // The loader is dropped here on purpose: its job was to prove the closure is
+    // complete, not to be threaded through the call.
+    runr_load(cb, ref.clone(), ns)?
+    runr_gate_evidence(ctx, def.clone(), ref.clone())?
+    let term = runr_apply_all(runr_definition_term(def, ref.clone())?, args)
+    runr_evaluate(term, cb, ref)
+}
+
+/// What a stored function is, without calling it.
+///
+/// Inspection is gated like execution: the export table and the arity of a
+/// definition are information about what would run, so leaking them past the
+/// evidence gate would make `inspect` a side door around `run`.
+pub fn runr_inspect(
+    cb: Codebase,
+    ref: DefinitionRef,
+    ns: Namespace,
+    ctx: RunrContext,
+) -> Result<RunrFunctionInfo, RunrError> {
+    let def = runr_term_type(cb, ns, ref.clone())?
+    let ld = runr_load(cb, ref.clone(), ns)?
+    runr_gate_evidence(ctx, def.clone(), ref.clone())?
+    let typ = runr_definition_type(def.clone())
+    let module = runr_module_name(ref.clone())
+    // Prefer the text the walk compiled; fall back to compiling on demand so a
+    // ref satisfied by the runtime's builtin table still reports an export row.
+    let text = match runr_module_text(ld, ref.clone()) {
+        .Some(found) => found,
+        .None => compile_definition(def.clone(), ref.clone())
+    }
+    .Ok(RunrFunctionInfo {
+        module: module
+        arity: runr_arity_of(typ)
+        exports: runr_parse_exports(text)
+    })
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+priv fn runr_int_type() -> Type {
+    Type.Builtin(BuiltinType.IntType)
+}
+
+priv fn runr_no_reqs() -> Requirement {
+    Requirement { abilities: Vec.new<ReqElement>() }
+}
+
+/// `Int -> Int`: one parameter along a curried chain whose result is a value.
+priv fn runr_fn_type(move param: Type, move result: Type) -> Type {
+    let ps = Vec.new<Type>()
+    ps.push(move param)
+    Type.Fn { params: ps, result: result, reqs: runr_no_reqs() }
+}
+
+priv fn runr_int_def(n: i64) -> Definition {
+    Definition.TermDef { term: Term.Int(n), typ: runr_int_type() }
+}
+
+/// A definition that only needs the runtime's builtin table to load.
+priv fn runr_builtin_def(op: str, arg: i64) -> Definition {
+    Definition.TermDef {
+        term: Term.Apply { function: Term.RefTo(name_ref(op)), arg: Term.Int(arg) }
+        typ: runr_int_type()
+    }
+}
+
+/// A ref for a definition with no store to put it in.
+priv fn runr_ref_of(move def: Definition) -> DefinitionRef {
+    let cb = empty_codebase()
+    cb.insert(move def)
+}
+
+priv fn runr_no_args() -> Vec<Term> {
+    Vec.new<Term>()
+}
+
+priv fn runr_one_arg(n: i64) -> Vec<Term> {
+    let out = Vec.new<Term>()
+    out.push(Term.Int(n))
+    out
+}
+
+priv fn runr_two_args(a: i64, b: i64) -> Vec<Term> {
+    let out = Vec.new<Term>()
+    out.push(Term.Int(a))
+    out.push(Term.Int(b))
+    out
+}
+
+priv fn runr_no_ledger() -> Vec<Evidence> {
+    Vec.new<Evidence>()
+}
+
+priv fn runr_no_branch() -> Namespace {
+    empty_namespace()
+}
+
+priv fn runr_keyless() -> TrustPolicy {
+    policy(Vec.new<TrustedKey>())
+}
+
+/// The eight refusals, in the original's words — including the two places the
+/// sentence changes shape (arity at zero supplied arguments, read failure at a
+/// missing ref).
+test "every refusal says it in the original's words" {
+    let r = name_ref("add")
+    let hex = ref_hex(r)
+    assert runr_describe_error(RunrError.Missing { def_ref: r.clone() }) ==
+        "not in the store: $hex (publish it or sync it first)"
+    assert runr_describe_error(RunrError.Unreadable { def_ref: r.clone(), reason: "bad utf8" }) ==
+        "cannot read $hex: bad utf8"
+    assert runr_describe_error(RunrError.NotExecutable { def_ref: r.clone(), kind: "a type definition" }) ==
+        "$hex is a type definition, not a runnable term"
+    assert runr_describe_error(RunrError.LoadFailed { def_ref: r.clone(), reason: "no module" }) ==
+        "cannot load $hex: no module"
+    assert runr_describe_error(RunrError.Cycle { def_ref: r.clone() }) ==
+        "dependency cycle at $hex; the store disagrees with its refs"
+    assert runr_describe_error(RunrError.NoEvidence { def_ref: r.clone(), reason: "test:no_passing_record" }) ==
+        "$hex is not verified: test:no_passing_record"
+    assert runr_describe_error(RunrError.EvaluationFailed { def_ref: r.clone(), reason: "not a function" }) ==
+        "evaluation of $hex failed: not a function"
+    // Zero arguments gets the sentence that offers inspection instead; a wrong
+    // count gets the plain expectation.
+    assert runr_describe_error(RunrError.ArityUnavailable { def_ref: r.clone(), expected: 2, supplied: 0 }) ==
+        "$hex is a function of arity 2; pass 2 argument(s), or inspect it without calling"
+    assert runr_describe_error(RunrError.ArityUnavailable { def_ref: r.clone(), expected: 2, supplied: 1 }) ==
+        "$hex expects 2 argument(s), got 1"
+    // A store read failure splits on missing vs unreadable, and only the second
+    // carries the store's own reason.
+    assert runr_read_error(r.clone(), true, "ignored") == RunrError.Missing { def_ref: r.clone() }
+    assert runr_read_error(r.clone(), false, "short read") ==
+        RunrError.Unreadable { def_ref: r.clone(), reason: "short read" }
+}
+
+/// The loader is a memo, so compiling the same ref twice must be free — a
+/// definition mentioning one dependency repeatedly would otherwise recompile it
+/// once per mention.
+test "the walk compiles each ref once and remembers its module" {
+    let def = runr_int_def(7)
+    let r = runr_ref_of(def.clone())
+    let ld = runr_new_loader()
+    assert runr_is_loaded(ld, r.clone()) == false
+    assert runr_module_text(ld, r.clone()).is_none()
+    runr_ensure_loaded(mut ld, r.clone(), def.clone())?
+    assert runr_is_loaded(ld, r.clone())
+    let text = match runr_module_text(ld, r.clone()) {
+        .Some(found) => found
+        .None => ""
+    }
+    assert text.contains("-export([")
+    // Stored under the name the walk looks it up by, so the two cannot drift.
+    assert ld.modules.contains(runr_module_name(r.clone()))
+    runr_ensure_loaded(mut ld, r.clone(), def)?
+    assert ld.loaded.len() == 1
+}
+
+/// Arity is the sum along the curried chain, not the top-level parameter list:
+/// a value takes nothing, one arrow takes one, two arrows take two.
+test "arity is counted along the curried chain" {
+    let int = runr_int_type()
+    assert runr_arity_of(int.clone()) == 0
+    assert runr_arity_of(runr_fn_type(int.clone(), int.clone())) == 1
+    let curried = runr_fn_type(int.clone(), runr_fn_type(int.clone(), int.clone()))
+    assert runr_arity_of(curried.clone()) == 2
+    // A multi-parameter arrow counts its parameters, then keeps walking.
+    let ps = Vec.new<Type>()
+    ps.push(int.clone())
+    ps.push(int.clone())
+    let wide = Type.Fn { params: ps, result: curried, reqs: runr_no_reqs() }
+    assert runr_arity_of(wide) == 4
+}
+
+/// The export table is read off the emitted text, and a cell that is not shaped
+/// like `name/arity` is skipped rather than reported as a failure.
+test "the export table is read off the emitted module" {
+    let text = "-module(m_demo).\n-export(['op_0'/0, 'op_1'/2, 'broken'/x]).\n"
+    let got = runr_parse_exports(text)
+    assert got.len() == 2
+    assert got[0] == RunrExport { name: "op_0", arity: 0 }
+    assert got[1] == RunrExport { name: "op_1", arity: 2 }
+    // No table, an empty table, and a table with no closing bracket all read as
+    // "nothing exported" instead of raising.
+    assert runr_parse_exports("-module(x).\n").is_empty()
+    assert runr_parse_exports("-export([]).\n").is_empty()
+    assert runr_parse_exports("-export(['op_0'/0").is_empty()
+    // A real compiled module reports at least its own entry point.
+    let def = runr_int_def(3)
+    let r = runr_ref_of(def.clone())
+    assert runr_parse_exports(compile_definition(def, r)).len() >= 1
+}
+
+/// The escape hatch is the only way around the gate, and a plain value runs
+/// through the same load-then-gate-then-evaluate path as anything else.
+test "a stored value runs once its closure loads and the gate is off" {
+    let cb = empty_codebase()
+    let def = runr_int_def(41)
+    let r = cb.insert(move def)
+    let got = runr_run(cb, r.clone(), runr_no_args(), runr_no_branch(), runr_context_unverified(runr_no_ledger()))
+    assert got == .Ok(Value.VInt(41))
+    // The closure walk proved out first: an unverified context still loads.
+    let walked = runr_load(cb, r, runr_no_branch())
+    assert walked.is_ok()
+    let loaded = match walked {
+        .Ok(done) => done.loaded.len()
+        .Err(_) => 0
+    }
+    assert loaded == 1
+}
+
+/// No evidence, no execution — and the refusal names the missing kind and why,
+/// which is the difference between "go run the tests" and a stack trace.
+test "nothing runs without evidence, and the reason names the gap" {
+    let cb = empty_codebase()
+    let def = runr_int_def(1)
+    let r = cb.insert(move def)
+    let ctx = runr_context_at(runr_no_ledger(), runr_keyless(), 100)
+    let refused = runr_run(cb, r, runr_no_args(), runr_no_branch(), ctx)
+    assert refused.is_err()
+    let reason = match refused {
+        .Err(RunrError.NoEvidence { reason, .. }) => reason
+        _ => ""
+    }
+    assert reason.contains(kind_name(Kind.Test))
+    assert reason.contains("no_passing_record")
+    // A pure def is refused on the Test kind alone; no Io clause is offered.
+    assert reason.contains(kind_name(Kind.Io)) == false
+    // The default context is the same refusal: it is not an open door.
+    assert runr_run(cb, name_ref("whatever"), runr_no_args(), runr_no_branch(), runr_context()).is_err()
+}
+
+/// The gate is trust, not a verdict scan: one signed ledger is green under a
+/// policy holding the key and red under a keyless one.
+test "a passing record the policy believes admits the run" {
+    let cb = empty_codebase()
+    let def = runr_int_def(2)
+    let r = cb.insert(move def)
+    let subject = ref_hex(r.clone())
+    let ledger = runr_no_ledger()
+    ledger.push(sign(new_signer("ci", "key"), subject, Kind.Test, "pass", "1 passed, 0 failed", 100))
+    let keys = Vec.new<TrustedKey>()
+    keys.push(active(new_signer("ci", "key"), 0, 200))
+    let trusted = runr_context_at(ledger.clone(), policy(keys), 100)
+    assert runr_run(cb, r.clone(), runr_no_args(), runr_no_branch(), trusted) == .Ok(Value.VInt(2))
+    // The same ledger, no key: the record exists and is believed by nobody.
+    let strict = runr_context_at(ledger.clone(), runr_keyless(), 100)
+    let why = match runr_run(cb, r.clone(), runr_no_args(), runr_no_branch(), strict) {
+        .Err(RunrError.NoEvidence { reason, .. }) => reason
+        _ => ""
+    }
+    assert why.contains("no_passing_record") == false
+    assert why.is_empty() == false
+    // A passing record for a different hash admits nothing: subject is identity.
+    let unrelated = runr_no_ledger()
+    unrelated.push(sign(new_signer("ci", "key"), "deadbeef", Kind.Test, "pass", "ok", 100))
+    let unrelated_keys = Vec.new<TrustedKey>()
+    unrelated_keys.push(active(new_signer("ci", "key"), 0, 200))
+    assert runr_run(cb, r, runr_no_args(), runr_no_branch(),
+        runr_context_at(unrelated, policy(unrelated_keys), 100)).is_err()
+}
+
+/// The arity refusal is checked before anything is loaded or gated, so a
+/// misapplied call is reported as a misuse rather than an evaluation failure.
+test "the arity the type declares is the arity the call must supply" {
+    let cb = empty_codebase()
+    let def = Definition.TermDef {
+        term: Term.Int(9)
+        typ: runr_fn_type(runr_int_type(), runr_int_type())
+    }
+    let r = cb.insert(move def)
+    let ctx = runr_context_unverified(runr_no_ledger())
+    let bare = runr_run(cb, r.clone(), runr_no_args(), runr_no_branch(), ctx.clone())
+    assert bare == .Err(RunrError.ArityUnavailable { def_ref: r.clone(), expected: 1, supplied: 0 })
+    assert runr_describe_error(RunrError.Missing { def_ref: r.clone() }).contains("not in the store")
+    assert runr_describe_error(match bare {
+        .Err(e) => e
+        .Ok(_) => RunrError.Cycle { def_ref: r.clone() }
+    }).contains("or inspect it without calling")
+    assert runr_run(cb, r, runr_two_args(1, 2), runr_no_branch(), ctx) ==
+        .Err(RunrError.ArityUnavailable { def_ref: r.clone(), expected: 1, supplied: 2 })
+}
+
+/// The evaluator's own words survive the translation into the run vocabulary:
+/// applying a value is not something this layer may rewrite as a generic failure.
+test "an evaluator failure keeps the evaluator's message" {
+    let cb = empty_codebase()
+    let def = Definition.TermDef {
+        term: Term.Int(9)
+        typ: runr_fn_type(runr_int_type(), runr_int_type())
+    }
+    let r = cb.insert(move def)
+    let got = runr_run(cb, r, runr_one_arg(5), runr_no_branch(), runr_context_unverified(runr_no_ledger()))
+    assert got.is_err()
+    let reason = match got {
+        .Err(RunrError.EvaluationFailed { reason, .. }) => reason
+        _ => ""
+    }
+    assert reason.is_empty() == false
+}
+
+/// Inspection is gated like execution — otherwise `inspect` is a side door around
+/// `run` for anyone who only wants the module name, the arity and the exports.
+test "inspection reports module, arity and exports without calling" {
+    let cb = empty_codebase()
+    let def = Definition.TermDef {
+        term: Term.Int(4)
+        typ: runr_fn_type(runr_int_type(), runr_int_type())
+    }
+    let r = cb.insert(move def)
+    let info = match runr_inspect(cb, r.clone(), runr_no_branch(), runr_context_unverified(runr_no_ledger())) {
+        .Ok(found) => found
+        .Err(_) => RunrFunctionInfo { module: "", arity: -1, exports: Vec.new<RunrExport>() }
+    }
+    assert info.module == runr_module_name(r.clone())
+    assert info.arity == 1
+    assert info.exports.len() >= 1
+    assert runr_inspect(cb, r, runr_no_branch(), runr_context()).is_err()
+}
+
+/// A branch binding is the one indirection between a name and content: the walk
+/// reads through it, and a name nobody bound stays missing.
+test "a branch binding resolves a name ref to content" {
+    let content = runr_ref_of(runr_int_def(8))
+    let entries = Vec.new<NsEntry>()
+    entries.push(NsEntry { path: "inc", def_ref: content.clone() })
+    let ns = Namespace { entries: entries }
+    assert runr_namespace_lookup(ns.clone(), name_ref("inc")) == .Some(content.clone())
+    assert runr_namespace_lookup(ns.clone(), name_ref("nope")).is_none()
+    assert runr_namespace_lookup(runr_no_branch(), name_ref("inc")).is_none()
+    // Reading the definition goes through the same binding.
+    let cb = empty_codebase()
+    assert runr_stored_definition(cb, ns.clone(), name_ref("inc")).is_err()
+    // ...but a ref the store holds is returned untouched.
+    let cb2 = empty_codebase()
+    let def = runr_int_def(8)
+    let r = cb2.insert(move def)
+    assert runr_stored_definition(cb2, runr_no_branch(), r.clone()) == .Ok(runr_int_def(8))
+    assert runr_term_type(cb2, runr_no_branch(), r).is_ok()
+    assert runr_term_type(cb2, runr_no_branch(), name_ref("absent")) ==
+        .Err(RunrError.Missing { def_ref: name_ref("absent") })
+}
+
+/// Builtins and type constructors need no store entry, so a definition that adds
+/// two numbers does not have to carry the definition of `+` — while a name that
+/// is neither stored nor builtin is a hard miss, not a silent skip.
+test "the runtime supplies builtins without a store entry" {
+    assert runr_module_available(name_ref("List"))
+    assert runr_module_available(name_ref("+"))
+    assert runr_module_available(name_ref("nothing-that-exists")) == false
+    assert runr_is_type_ref(name_ref("Dict"))
+    assert runr_is_type_ref(name_ref("+")) == false
+    assert runr_is_bootstrap_ref(name_ref("+"))
+    assert runr_is_bootstrap_ref(name_ref("nothing-that-exists")) == false
+    let cb = empty_codebase()
+    let def = runr_builtin_def("+", 1)
+    let r = cb.insert(move def)
+    let ld = runr_new_loader()
+    runr_resolve(cb, mut ld, r.clone(), Vec.new<DefinitionRef>(), runr_no_branch())?
+    assert runr_is_loaded(ld, r.clone())
+    // Only the definition itself was compiled: the builtin was already there.
+    assert ld.loaded.len() == 1
+    let bad = Definition.TermDef {
+        term: Term.RefTo(name_ref("nothing-that-exists"))
+        typ: runr_int_type()
+    }
+    let br = cb.insert(move bad)
+    let ld2 = runr_new_loader()
+    let missed = runr_resolve(cb, mut ld2, br.clone(), Vec.new<DefinitionRef>(), runr_no_branch())
+    assert missed.is_err()
+    let walked = runr_load(cb, br, runr_no_branch())
+    assert walked.is_err()
+}

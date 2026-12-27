@@ -1,0 +1,198 @@
+// Ported from /Users/moe/gleamunison/src/gleamunison/store_deps.gleam
+//
+// Checked retraction decisions: the branch-binding queries the retraction
+// commands share. Mutation callers build ONE verified snapshot
+// (dependency_snapshot.read) and reuse it for all checks — the one-shot
+// `*_checked` wrappers that used to live here re-read the whole store per
+// question, existed only for tests, and are deleted (bk-f7ea); tests now
+// use the production shape directly.
+//
+// The error is a plain String because that is the only thing any producer
+// here can report: branch_scope.branches_binding fails with a namespace
+// reason and nothing else. The old three-variant error type carried storage
+// and corrupt-definition cases, neither of which any function in this module
+// could construct (bk-ef72).
+//
+// Deliberate divergences from the Gleam original:
+//   * `storage.StorageAdapter` is gone. `branch_scope` here is a read model
+//     over a store root, so these functions take `root: str` and inherit
+//     `branch_scope`'s effect row: `needs { std.sys.Fs }` fails
+//     `{ std.sys.IoError, std.Malformed, StoreError }`. Gleam's `Result<_, String>`
+//     was a flattened string; Blood keeps the typed failure, which is what the
+//     rest of `bloodunison` already does.
+//   * The `#(String, String)` pair becomes `BranchBinding` (branch, name), the
+//     struct `branch_scope.blood` already returns — nothing re-packs it.
+//   * No `result.map`/`list.filter` combinators: `Vec` loops, as elsewhere in
+//     this package.
+namespace bloodunison
+
+/// Content is shared by every branch, so a retraction decision needs to know
+/// whether a branch other than the selected one still binds the ref: deleting
+/// bytes another branch resolves to leaves a binding nobody can load.
+///
+/// One (branch, name) pair per binding the OTHER branches hold, sorted by
+/// branch then name (the order `branch_scope.branches_binding` produces).
+pub fn branches_binding_elsewhere(root: str, r: DefinitionRef, selected: str) -> Vec<BranchBinding> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let known = branches(root)?
+    branches_binding_elsewhere_in(root, known, r, selected)?
+}
+
+/// The same question against an already-discovered branch set, for a caller
+/// asking it about many refs at once.
+pub fn branches_binding_elsewhere_in(root: str, known: Vec<str>, r: DefinitionRef, selected: str) -> Vec<BranchBinding> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let found = branches_binding_in(root, known, r)?
+    let out = Vec.new<BranchBinding>()
+    let i: u64 = 0
+    while i < found.len() {
+        let pair = found[i]
+        if pair.branch != selected {
+            out.push(BranchBinding { branch: pair.branch.clone(), name: pair.name.clone() })
+        }
+        i += 1
+    }
+    out
+}
+
+/// `dev (a), feature (b)`: which branch holds it, and under what names.
+/// One spelling of the refusal, so both retraction commands name the same
+/// thing the same way. Branches are grouped in first-appearance order, and
+/// each branch's names in the order they were given.
+pub fn describe_branch_bindings(held: Vec<BranchBinding>) -> str {
+    let branches = Vec.new<str>()
+    let names = Vec.new<Vec<str>>()
+    let i: u64 = 0
+    while i < held.len() {
+        let pair = held[i]
+        let at = index_of_branch(branches.view_of(), pair.branch)
+        if at is .Some(idx) {
+            names[idx].push(pair.name.clone())
+        } else {
+            let group = Vec.new<str>()
+            group.push(pair.name.clone())
+            branches.push(pair.branch.clone())
+            names.push(move group)
+        }
+        i += 1
+    }
+    let parts = Vec.new<str>()
+    let j: u64 = 0
+    while j < branches.len() {
+        let joined = std.text.join(names[j], ", ")
+        parts.push("${branches[j]} ($joined)")
+        j += 1
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn index_of_branch(branches: [str], branch: str) -> Option<u64> {
+    let n = branches.len()
+    let i: u64 = 0
+    while i < n {
+        if branches[i] == branch {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn binding(move branch: str, move name: str) -> BranchBinding {
+    BranchBinding { branch: branch, name: name }
+}
+
+test "branches_binding_elsewhere names every other branch that still binds the ref" {
+    provide { std.sys.MemFs } {
+            let root = "/mem/store-deps-elsewhere"
+            let shared = put_object(root, "(lam x x)")?
+            put_ref(root, "main", "id", shared)?
+            put_ref(root, "main", "identity", shared)?
+            put_ref(root, "feature", "id", shared)?
+            put_ref(root, "release", "alias", shared)?
+            // Selected branch's own bindings never appear: they are the ones
+            // the retraction is about to remove.
+            let others = branches_binding_elsewhere(root, shared, "main")?
+            assert others.len() == 2
+            assert others[0].branch == "feature"
+            assert others[0].name == "id"
+            assert others[1].branch == "release"
+            assert others[1].name == "alias"
+            // Selecting a branch that does not bind it reports all binders.
+            assert branches_binding_elsewhere(root, shared, "ghost")?.len() == 4
+            // Content no branch binds: nothing else holds it, so deleting is safe.
+            let orphan = put_object(root, "(lam x 2)")?
+            assert branches_binding_elsewhere(root, orphan, "main")?.len() == 0
+    }
+}
+
+test "branches_binding_elsewhere_in searches only the branch set it is handed" {
+    provide { std.sys.MemFs } {
+            let root = "/mem/store-deps-elsewhere-in"
+            let shared = put_object(root, "(lam x x)")?
+            put_ref(root, "main", "id", shared)?
+            put_ref(root, "feature", "id", shared)?
+            put_ref(root, "release", "id", shared)?
+            // The caller discovered its branch set once and reuses it.
+            let known = Vec.new<str>()
+            known.push("main")
+            known.push("feature")
+            let others = branches_binding_elsewhere_in(root, known, shared, "main")?
+            assert others.len() == 1
+            assert others[0].branch == "feature"
+            // An empty branch set cannot see other binders, corrupt files and all.
+            assert branches_binding_elsewhere_in(root, Vec.new<str>(), shared, "main")?.len() == 0
+    }
+}
+
+test "store_deps refuses rather than guessing when a handed branch cannot be read" {
+    // Discovery skips an unreadable branch file (`branch_scope.survey_branches`
+    // is where that gap gets reported), so the discovered set holds only the
+    // readable branches. A caller that already has a branch set including the
+    // broken branch gets a refusal, not a silent "nothing else binds it".
+    provide { std.sys.MemFs } {
+            let root = "/mem/store-deps-corrupt"
+            let r = put_object(root, "(lam x x)")?
+            put_ref(root, "main", "id", r)?
+            put_ref(root, "feature", "id", r)?
+            std.sys.write_text(std.path.join(std.path.join(root, "refs"), "broken.ns"), "id=nothex\n")?
+            let others = branches_binding_elsewhere(root, r, "main")?
+            assert others.len() == 1
+            assert others[0].branch == "feature"
+            let known = Vec.new<str>()
+            known.push("main")
+            known.push("broken")
+            let caught = try {
+                let _ = branches_binding_elsewhere_in(root, known, r, "main")?
+                false
+            } catch {
+                _ => true
+            }
+            assert caught
+    }
+}
+
+test "describe_branch_bindings groups names under the branch that holds them" {
+    assert describe_branch_bindings(Vec.new<BranchBinding>()) == ""
+    let one = Vec.new<BranchBinding>()
+    one.push(binding("main", "id"))
+    assert describe_branch_bindings(one) == "main (id)"
+    // One branch, two names: one group, both names in the order given.
+    let same = Vec.new<BranchBinding>()
+    same.push(binding("main", "id"))
+    same.push(binding("main", "identity"))
+    assert describe_branch_bindings(same) == "main (id, identity)"
+    // Two branches, interleaved input: one group per branch, first-appearance
+    // order, and the names inside a group stay in the order they arrived.
+    let spread = Vec.new<BranchBinding>()
+    spread.push(binding("dev", "a"))
+    spread.push(binding("feature", "b"))
+    spread.push(binding("dev", "c"))
+    assert describe_branch_bindings(spread) == "dev (a, c), feature (b)"
+    // The refusal sentence is identical whichever retraction command asks.
+    let mixed = Vec.new<BranchBinding>()
+    mixed.push(binding("dev", "a"))
+    mixed.push(binding("dev", "b"))
+    mixed.push(binding("feature", "c"))
+    assert describe_branch_bindings(mixed) == "dev (a, b), feature (c)"
+}

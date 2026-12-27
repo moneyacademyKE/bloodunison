@@ -1,0 +1,224 @@
+namespace bloodunison
+
+/// A stateful REPL over the bloodunison pipeline: elaboration environment,
+/// type cache, and codebase in one value. Every accepted `define` extends all
+/// three, so a later line can refer to an earlier name by its content address.
+@derive(Eq)
+pub struct ReplState {
+    pub ctx: ElabCtx
+    pub cache: TypeCache
+    pub codebase: Codebase
+}
+
+pub fn new_repl() -> ReplState {
+    ReplState {
+        ctx: default_eval_ctx()
+        cache: default_type_cache()
+        codebase: empty_codebase()
+    }
+}
+
+/// Render a value the way the REPL prints it: text is quoted, lists are
+/// parenthesized, closures and builtins are named.
+pub fn format_repl_value(v: Value) -> str {
+    match v {
+        Value.VInt(n) => "$n"
+        Value.VFloat(f) => f.clone()
+        Value.VText(s) => "\"$s\""
+        Value.VList(xs) => {
+            let parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < xs.len() {
+                parts.push(format_repl_value(xs[i]))
+                i += 1
+            }
+            let inner = std.text.join(parts, " ")
+            "(list $inner)"
+        }
+        Value.VClosure { .. } => "<closure>"
+        Value.VBuiltin { name, .. } => "<builtin:$name>"
+        Value.VConstruct { ctor_ref, args } => {
+            let hx = short_ref_hex(ctor_ref)
+            "(#$hx ...${args.len()})"
+        }
+    }
+}
+
+/// A `(define ...)` form is `(define name value)` after the parser has
+/// desugared the function shape into curried lambdas. Return the name and the
+/// value surface term when the form has that shape.
+priv fn as_define(surf: SurfaceTerm) -> Option<DefineForm> {
+    if surf is SurfaceTerm.SList(items) {
+        if items.len() == 3 {
+            if items[0] is SurfaceTerm.SVar(head) {
+                if head == "define" {
+                    if items[1] is SurfaceTerm.SVar(name) {
+                        // `name` is a view into `items`; DefineForm owns a str, so
+                        // it must be cloned at the boundary.
+                        return .Some(DefineForm { name: name.clone(), value: items[2].clone() })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv struct DefineForm {
+    pub name: str
+    pub value: SurfaceTerm
+}
+
+/// `:type <expr>` — infer and pretty-print a type without touching state.
+priv fn repl_type_line(state: ReplState, expr: str) -> str {
+    let surf = try {
+        parse_string(expr)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    let term = try {
+        elaborate_term(surf, state.ctx.clone())?.term
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    try {
+        pretty_print(infer_term(term, state.cache.clone())?)
+    } catch {
+        e => "type error: ${describe_inference_error(e)}"
+    }
+}
+
+/// `:hash <expr>` — the content address of the elaborated, typed definition.
+priv fn repl_hash_line(state: ReplState, expr: str) -> str {
+    let surf = try {
+        parse_string(expr)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    let term = try {
+        elaborate_term(surf, state.ctx.clone())?.term
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    let typ = try {
+        infer_term(term.clone(), state.cache.clone())?
+    } catch {
+        e => return "type error: ${describe_inference_error(e)}"
+    }
+    let def = Definition.TermDef { term: term, typ: typ }
+    ref_hex(DefinitionRef { hash: hash_of_definition(def) })
+}
+
+/// `(define name value)` — elaborate, infer, store by content address, teach
+/// the cache the new definition's type, and bind the name to its ref.
+priv fn repl_define_line(mut state: ReplState, form: DefineForm) -> str {
+    let term = try {
+        elaborate_term(form.value.clone(), state.ctx.clone())?.term
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    let typ = try {
+        infer_term(term.clone(), state.cache.clone())?
+    } catch {
+        e => return "type error: ${describe_inference_error(e)}"
+    }
+    let def = Definition.TermDef { term: term, typ: typ.clone() }
+    let r = state.codebase.insert(move def)
+    state.cache.put_term(r, typ.clone())
+    state.ctx = state.ctx.with_name(form.name.clone(), r)
+    "defined ${form.name} : ${pretty_print(typ)}"
+}
+
+/// A bare expression: parse, elaborate, typecheck, evaluate, render.
+priv fn repl_eval_line_expr(state: ReplState, surf: SurfaceTerm) -> str {
+    let term = try {
+        elaborate_term(surf, state.ctx.clone())?.term
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    let _ = try {
+        infer_term(term.clone(), state.cache.clone())?
+    } catch {
+        e => return "type error: ${describe_inference_error(e)}"
+    }
+    let v = try {
+        eval_term(term, empty_env(), state.codebase.clone())?
+    } catch {
+        EvalError { message } => return "eval error: $message"
+    }
+    format_repl_value(v)
+}
+
+/// Read one REPL line: `(define ...)`, `:type <expr>`, `:hash <expr>`, or a
+/// plain expression. Mutates `state` only when a definition is accepted, so a
+/// failed line leaves the session exactly as it was.
+pub fn repl_eval_line(mut state: ReplState, line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with(":type ") {
+        return repl_type_line(state, trimmed.replace(":type ", ""))
+    }
+    if trimmed.starts_with(":hash ") {
+        return repl_hash_line(state, trimmed.replace(":hash ", ""))
+    }
+    let surf = try {
+        parse_string(trimmed)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    if as_define(surf.clone()) is .Some(df) {
+        return repl_define_line(mut state, df)
+    }
+    repl_eval_line_expr(state, surf)
+}
+
+test "repl defines a value, a function, and uses both in later lines" {
+    let st = new_repl()
+    let r1 = repl_eval_line(mut st, "(define answer 42)")
+    assert r1 == "defined answer : Int"
+    let r2 = repl_eval_line(mut st, "(define (double x) (* x 2))")
+    assert r2 == "defined double : a -> Int"
+    let r3 = repl_eval_line(mut st, "(double answer)")
+    assert r3 == "84"
+    // The definition is content-addressed in the codebase under its own name.
+    assert st.codebase.len() == 2
+}
+
+test "repl :type and :hash answer without mutating session state" {
+    let st = new_repl()
+    let _ = repl_eval_line(mut st, "(define inc (lam (x) (+ x 1)))")
+    assert repl_eval_line(mut st, ":type (inc 41)") == "Int"
+    assert repl_eval_line(mut st, ":type (lam (x) (concat x x))") == "a -> Text"
+    let h = repl_eval_line(mut st, ":hash 42")
+    assert h.len() == 64
+    assert repl_eval_line(mut st, ":hash 43") != h
+    // Only the one define was stored.
+    assert st.codebase.len() == 1
+}
+
+test "repl reports errors without losing the previous state" {
+    let st = new_repl()
+    let _ = repl_eval_line(mut st, "(define base 10)")
+    let bad = repl_eval_line(mut st, "(+ base \"nope\")")
+    assert bad == "type error: argument type mismatch: expected Int, got Text"
+    let unknown = repl_eval_line(mut st, "missing_name")
+    assert unknown.starts_with("elaborate error: no definition found for missing_name")
+    let broken = repl_eval_line(mut st, "(+ 1")
+    assert broken.starts_with("parse error at ")
+    // 1/0 fails at runtime; the session still holds `base`.
+    let div = repl_eval_line(mut st, "(/ 1 0)")
+    assert div == "eval error: division by zero"
+    assert repl_eval_line(mut st, "base") == "10"
+    assert st.codebase.len() == 1
+}
+
+test "repl renders text, lists, and closures the way the CLI does" {
+    let st = new_repl()
+    assert repl_eval_line(mut st, "\"hi\"") == "\"hi\""
+    assert repl_eval_line(mut st, "(list 1 2 3)") == "(list 1 2 3)"
+    assert repl_eval_line(mut st, "(lam (x) x)") == "<closure>"
+    assert repl_eval_line(mut st, "(len (list 1 2))") == "2"
+    assert repl_eval_line(mut st, "   ") == ""
+}

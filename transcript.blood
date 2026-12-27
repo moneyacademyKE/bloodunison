@@ -1,0 +1,479 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/transcript.gleam
+//
+// Deliberate divergences from the Gleam original:
+//   * No `Dynamic` and no process dictionary. Gleam's recorded entry is
+//     {AbilityKey, OpIdx, ArgsDynamic, ResultDynamic, Seq} held in the BEAM
+//     process dict; here an entry is plain data (RawEntry) held in the
+//     Recorder itself, so two recorders are two values — the token indirection
+//     (new_token/log_start/log_append/log_stop) disappears because there is no
+//     shared mutable dictionary to key.
+//   * `wrap_frames` / `wrap_op` are omitted. An OpHandler in this package is a
+//     named DefinitionRef (see effects.blood), not a closure, so there is
+//     nothing to wrap: the seam is `Recorder.record_call`, which a dispatch
+//     site calls with the key+op it already has, and which applies the capture
+//     policy in exactly one place.
+//   * `run_with_playback` is omitted (it wraps a thunk in handler frames).
+//     Playback survives as data: `playback_start` builds a FIFO cursor over a
+//     tape's raw entries and `Playback.next` serves recorded results in order,
+//     failing loud on divergence. `playback_keys` names the frames to push.
+//   * The raw payload is text (the captured args/result rendering), because
+//     Blood has no type-erased term. `args_b64` / `result_b64` therefore
+//     encode the payload text — same audit shape, no term_to_binary blob.
+namespace bloodunison
+
+/// One recorded effect call. args_repr/result_repr are inspect-renderings:
+/// faithful for the JSON-at-the-boundary abilities (LLM, HTTP), best-effort
+/// for opaque values. Live replay uses the raw captured values, not these.
+@derive(Eq)
+pub struct OpRecord {
+    pub ability: str
+    pub op: i64
+    pub args_repr: str
+    pub result_repr: str
+    pub seq: i64
+}
+
+pub fn new_op_record(ability: str, op: i64, args_repr: str, result_repr: str, seq: i64) -> OpRecord {
+    OpRecord { ability: ability.clone(), op: op, args_repr: args_repr.clone(), result_repr: result_repr.clone(), seq: seq }
+}
+
+/// One raw captured call: what replay re-serves, in call order.
+@derive(Eq)
+pub struct RawEntry {
+    pub ability: str
+    pub op: i64
+    pub args: str
+    pub result: str
+    pub seq: i64
+}
+
+pub fn new_raw_entry(ability: str, op: i64, args: str, result: str, seq: i64) -> RawEntry {
+    RawEntry { ability: ability.clone(), op: op, args: args.clone(), result: result.clone(), seq: seq }
+}
+
+fn copy_raw_entry(e: RawEntry) -> RawEntry {
+    new_raw_entry(e.ability, e.op, e.args, e.result, e.seq)
+}
+
+/// The serializable artifact: what gets stored in the DAG for audit.
+/// Fields stay module-private (Gleam's `pub opaque type`): tape assembly goes
+/// through from_entries / from_entries_and_raw, reading through tape_entries.
+pub struct Tape {
+    entries: Vec<OpRecord>
+    raw: Vec<RawEntry>
+}
+
+/// Capture policy: the default redacts privacy-sensitive ability payloads
+/// at capture time; CaptureAll is the explicit opt-in for deliberate
+/// fixture recording (tape-to-test), whose artifacts are committed by hand.
+@derive(Copy, Eq)
+pub enum CapturePolicy {
+    RedactPrivate
+    CaptureAll
+}
+
+/// Opaque handle to one recording log. Two recorders are two values, so two
+/// recorders in the same process own separate tapes.
+pub struct Recorder {
+    pub policy: CapturePolicy
+    log: Vec<RawEntry>
+}
+
+pub fn start() -> Recorder {
+    start_with(.RedactPrivate)
+}
+
+/// Deliberate full capture: fixture recording (tape-to-test) and replay
+/// auditing. Artifacts contain whatever the recorded code sent — never run
+/// this against prompts or sources you would not commit.
+pub fn start_with(policy: CapturePolicy) -> Recorder {
+    Recorder { policy: policy, log: Vec.new<RawEntry>() }
+}
+
+/// Append one op call to the log, applying the capture policy. The recorded
+/// result is what the inner handler passes to the continuation.
+pub fn Recorder.record_call(mut rec: Recorder, ability: str, op: i64, move args: str, move result: str) {
+    let seq: i64 = 0
+    let n = rec.log.len()
+    seq = n.to_i64()
+    if rec.policy == .RedactPrivate && is_private_ability(ability) {
+        // Redaction boundary at capture: under the default policy,
+        // privacy-sensitive abilities record that the call happened (ability,
+        // op, sequence) but never their payload — prompts and completions
+        // never reach a durable artifact.
+        rec.log.push(new_raw_entry(ability, op, redacted_marker(), redacted_marker(), seq))
+    } else {
+        rec.log.push(new_raw_entry(ability, op, args, result, seq))
+    }
+}
+
+/// The privacy set is named ability refs, computed the same way the runtime
+/// keys frames. Today: exactly the LLM ability.
+pub fn is_private_ability(key: str) -> bool {
+    key == ability_key(llm_ability_ref())
+}
+
+/// The LLM ability's ref, derived by name hash the way llm.ability_ref does.
+pub fn llm_ability_ref() -> DefinitionRef {
+    name_ref("LLM")
+}
+
+pub fn redacted_marker() -> str {
+    "[redacted:private-ability-payload]"
+}
+
+/// Entries recorded so far, in call order (inspect-rendered view).
+pub fn Recorder.entries(rec: Recorder) -> Vec<OpRecord> {
+    tape_entries(rec.capture())
+}
+
+/// Capture the log as a Tape: serializable entries plus the raw values
+/// needed for in-process replay.
+pub fn Recorder.capture(rec: Recorder) -> Tape {
+    let raw = Vec.new<RawEntry>()
+    let i: u64 = 0
+    while i < rec.log.len() {
+        raw.push(copy_raw_entry(rec.log[i]))
+        i += 1
+    }
+    Tape { entries: decode_entries(raw), raw: raw }
+}
+
+/// Entries of a tape in call order.
+pub fn tape_entries(tape: Tape) -> Vec<OpRecord> {
+    let out = Vec.new<OpRecord>()
+    let i: u64 = 0
+    while i < tape.entries.len() {
+        let e = tape.entries[i]
+        out.push(new_op_record(e.ability, e.op, e.args_repr, e.result_repr, e.seq))
+        i += 1
+    }
+    out
+}
+
+/// Build a tape from bare entries (no raw values: audit only,
+/// playback from it is empty by construction).
+pub fn from_entries(move entries: Vec<OpRecord>) -> Tape {
+    Tape { entries: entries, raw: Vec.new<RawEntry>() }
+}
+
+/// Build a tape from entries plus their rebuilt raw payloads — the v2
+/// reader's counterpart to from_entries (the Tape constructor is private, so
+/// tape assembly stays inside this module).
+pub fn from_entries_and_raw(move entries: Vec<OpRecord>, move raw: Vec<RawEntry>) -> Tape {
+    Tape { entries: entries, raw: raw }
+}
+
+fn decode_entries(raw: Vec<RawEntry>) -> Vec<OpRecord> {
+    let out = Vec.new<OpRecord>()
+    let i: u64 = 0
+    while i < raw.len() {
+        let e = raw[i]
+        out.push(new_op_record(e.ability, e.op, e.args, e.result, e.seq))
+        i += 1
+    }
+    out
+}
+
+/// The audit entry with no raw payload: the shape a from_entries tape has.
+@derive(std.Json)
+struct AuditEntry {
+    ability: str
+    op: i64
+    args: str
+    result: str
+    seq: i64
+}
+
+/// The replayable audit entry: the reprs plus base64 of the raw payload text.
+@derive(std.Json)
+struct RawAuditEntry {
+    ability: str
+    op: i64
+    args: str
+    result: str
+    seq: i64
+    args_b64: str
+    result_b64: str
+}
+
+fn raw_index(raw: Vec<RawEntry>) -> Map<i64, RawEntry> {
+    let m = Map.new<i64, RawEntry>()
+    let i: u64 = 0
+    while i < raw.len() {
+        let e = raw[i]
+        m.insert(e.seq, copy_raw_entry(e))
+        i += 1
+    }
+    m
+}
+
+/// Serialize a tape for audit AND replay: alongside the human-readable
+/// reprs, each entry with a raw payload carries base64 of it. A tape loaded
+/// back from this format replays for real. Tapes built from_entries (no raw)
+/// serialize in the audit-only shape.
+pub fn to_json(tape: Tape) -> str {
+    let raw_by_seq = raw_index(tape.raw)
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < tape.entries.len() {
+        let e = tape.entries[i]
+        if raw_by_seq.lookup(e.seq) is .Some(raw) {
+            parts.push(std.json.encode(RawAuditEntry {
+                ability: e.ability,
+                op: e.op,
+                args: e.args_repr,
+                result: e.result_repr,
+                seq: e.seq,
+                args_b64: encode_text(raw.args),
+                result_b64: encode_text(raw.result),
+            }))
+        } else {
+            parts.push(std.json.encode(AuditEntry {
+                ability: e.ability,
+                op: e.op,
+                args: e.args_repr,
+                result: e.result_repr,
+                seq: e.seq,
+            }))
+        }
+        i += 1
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// True when the tape carries raw values and can drive a real replay.
+/// A tape containing redacted entries is NOT replayable: their payloads
+/// were removed at capture, so replay would return markers instead of
+/// completions. Run those live. (CaptureAll tapes carry real payloads and
+/// stay replayable.)
+pub fn is_replayable(tape: Tape) -> bool {
+    if tape.raw.len() == 0 {
+        return false
+    }
+    let marker = redacted_marker()
+    let i: u64 = 0
+    while i < tape.entries.len() {
+        let e = tape.entries[i]
+        if e.args_repr.contains(marker) || e.result_repr.contains(marker) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Replay divergence: the tape's next recorded call is a different
+/// ability+op, or the tape ran out.
+@derive(Eq)
+pub struct PlaybackError {
+    pub reason: str
+}
+
+/// A FIFO cursor over a tape's raw entries. Playback is verification: any
+/// divergence (wrong ability, wrong op, exhausted tape) fails loud.
+pub struct Playback {
+    entries: Vec<RawEntry>
+    cursor: u64
+}
+
+pub fn playback_start(tape: Tape) -> Playback {
+    Playback { entries: tape.raw.clone(), cursor: 0 }
+}
+
+/// The recorded result for the next call, consumed in order.
+pub fn Playback.next(mut p: Playback, ability: str, op: i64) -> str fails { PlaybackError } {
+    if p.cursor >= p.entries.len() {
+        fail PlaybackError { reason: "playback_exhausted" }
+    }
+    let head = copy_raw_entry(p.entries[p.cursor])
+    if head.ability != ability || head.op != op {
+        fail PlaybackError { reason: "playback_mismatch: expected ${head.ability}/${head.op}, got $ability/$op" }
+    }
+    p.cursor += 1
+    head.result
+}
+
+/// The ability keys a tape touches, first-seen order — one playback frame
+/// per key, exactly as the runtime keys handlers.
+pub fn playback_keys(tape: Tape) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < tape.raw.len() {
+        let key = tape.raw[i].ability
+        if !out.contains(key) {
+            out.push(key.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+test "recorder appends calls in order with sequence numbers" {
+    let rec = start()
+    rec.record_call("m_state", 0, "get", "42")
+    rec.record_call("m_state", 1, "set", "ok")
+    let entries = rec.entries()
+    assert entries.len() == 2
+    assert entries[0].ability == "m_state"
+    assert entries[0].op == 0
+    assert entries[0].args_repr == "get"
+    assert entries[0].result_repr == "42"
+    assert entries[0].seq == 0
+    assert entries[1].op == 1
+    assert entries[1].seq == 1
+}
+
+test "default policy redacts the LLM ability payload and nothing else" {
+    let rec = start()
+    let llm_key = ability_key(llm_ability_ref())
+    let http_key = ability_key(name_ref("HTTP"))
+    rec.record_call(llm_key, 0, "secret prompt", "secret completion")
+    rec.record_call(http_key, 0, "GET /x", "200")
+    let entries = rec.entries()
+    assert entries.len() == 2
+    // The call happened: ability, op, sequence survive; payloads do not.
+    assert entries[0].ability == llm_key
+    assert entries[0].op == 0
+    assert entries[0].seq == 0
+    assert entries[0].args_repr == redacted_marker()
+    assert entries[0].result_repr == redacted_marker()
+    assert entries[1].args_repr == "GET /x"
+    assert entries[1].result_repr == "200"
+}
+
+test "CaptureAll keeps the LLM payload verbatim" {
+    let rec = start_with(.CaptureAll)
+    let llm_key = ability_key(llm_ability_ref())
+    rec.record_call(llm_key, 3, "prompt", "completion")
+    let entries = rec.entries()
+    assert entries[0].args_repr == "prompt"
+    assert entries[0].result_repr == "completion"
+}
+
+test "two recorders own separate logs" {
+    let a = start()
+    let b = start()
+    a.record_call("m_a", 0, "x", "y")
+    assert a.entries().len() == 1
+    assert b.entries().len() == 0
+    b.record_call("m_b", 0, "p", "q")
+    assert b.entries()[0].ability == "m_b"
+    assert a.entries()[0].ability == "m_a"
+}
+
+test "a captured tape is replayable and serves recorded results in order" {
+    let rec = start()
+    rec.record_call("m_state", 0, "get", "42")
+    rec.record_call("m_state", 1, "set", "ok")
+    let tape = rec.capture()
+    assert is_replayable(tape)
+    let pb = playback_start(tape)
+    let first = pb.next("m_state", 0)?
+    assert first == "42"
+    let second = pb.next("m_state", 1)?
+    assert second == "ok"
+    let exhausted = try {
+        let _ = pb.next("m_state", 0)?
+        false
+    } catch {
+        PlaybackError { reason } => reason == "playback_exhausted"
+    }
+    assert exhausted
+}
+
+test "playback fails loud on a diverged ability or op" {
+    let rec = start()
+    rec.record_call("m_state", 0, "get", "42")
+    let tape = rec.capture()
+    let pb = playback_start(tape)
+    let wrong_op = try {
+        let _ = pb.next("m_state", 7)?
+        false
+    } catch {
+        PlaybackError { .. } => true
+    }
+    assert wrong_op
+    let other = playback_start(tape)
+    let wrong_ability = try {
+        let _ = other.next("m_other", 0)?
+        false
+    } catch {
+        PlaybackError { .. } => true
+    }
+    assert wrong_ability
+}
+
+test "a redacted tape is not replayable; a CaptureAll one is" {
+    let key = ability_key(llm_ability_ref())
+    let redacted = start()
+    redacted.record_call(key, 0, "prompt", "completion")
+    assert !is_replayable(redacted.capture())
+
+    let all = start_with(.CaptureAll)
+    all.record_call(key, 0, "prompt", "completion")
+    let tape = all.capture()
+    assert is_replayable(tape)
+    let pb = playback_start(tape)
+    let got = pb.next(key, 0)?
+    assert got == "completion"
+}
+
+test "from_entries carries no raw payload and cannot replay" {
+    let entries = Vec.new<OpRecord>()
+    entries.push(new_op_record("m_state", 0, "get", "42", 0))
+    let tape = from_entries(move entries)
+    assert tape_entries(tape).len() == 1
+    assert !is_replayable(tape)
+    assert playback_keys(tape).len() == 0
+    let pb = playback_start(tape)
+    let exhausted = try {
+        let _ = pb.next("m_state", 0)?
+        false
+    } catch {
+        PlaybackError { reason } => reason == "playback_exhausted"
+    }
+    assert exhausted
+}
+
+test "playback_keys names each ability once, first-seen order" {
+    let rec = start()
+    rec.record_call("m_state", 0, "a", "1")
+    rec.record_call("m_http", 0, "b", "2")
+    rec.record_call("m_state", 1, "c", "3")
+    let keys = playback_keys(rec.capture())
+    assert keys.len() == 2
+    assert keys[0] == "m_state"
+    assert keys[1] == "m_http"
+}
+
+test "to_json carries base64 raw payloads only when the tape has raw values" {
+    let rec = start()
+    rec.record_call("m_state", 0, "get", "42")
+    let json = to_json(rec.capture())
+    assert json.starts_with("[")
+    assert json.ends_with("]")
+    assert json.contains("\"ability\":\"m_state\"")
+    assert json.contains("\"op\":0")
+    assert json.contains("\"args\":\"get\"")
+    assert json.contains("\"result\":\"42\"")
+    assert json.contains("\"seq\":0")
+    assert json.contains("\"args_b64\":")
+    assert json.contains("\"result_b64\":")
+
+    let entries = Vec.new<OpRecord>()
+    entries.push(new_op_record("m_state", 0, "get", "42", 0))
+    let audit = to_json(from_entries(move entries))
+    assert audit.contains("\"ability\":\"m_state\"")
+    assert !audit.contains("\"args_b64\":")
+    assert !audit.contains("\"result_b64\":")
+}
+
+test "to_json escapes payloads that would otherwise break the frame" {
+    let rec = start()
+    rec.record_call("m_state", 0, "a\"b\\c\nd", "e\tf")
+    let json = to_json(rec.capture())
+    assert json.contains("\\\"")
+    assert json.contains("\\n")
+    assert !json.contains("a\"b")
+}

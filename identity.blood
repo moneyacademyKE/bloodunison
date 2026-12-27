@@ -1,0 +1,183 @@
+namespace bloodunison
+
+/// Content-addressed SHA-256 identity (bit-for-bit compatible with Gleamunison).
+@derive(Copy, Eq)
+pub struct Hash {
+    pub bytes: [u8; 32]
+}
+
+@derive(Copy, Eq)
+pub struct DefinitionRef {
+    pub hash: Hash
+}
+
+@derive(Copy, Eq)
+pub struct LocalVar {
+    pub index: i64
+}
+
+pub struct RefParseError {
+    pub message: str
+}
+
+/// Compute a SHA-256 hash from arbitrary bytes. Takes the owned `Vec<u8>` shape
+/// `std.crypto.sha256` wants (Gleam's BitArray); `hash_str` handles text.
+pub fn hash_bytes(move data: Vec<u8>) -> Hash {
+    Hash { bytes: std.crypto.sha256(data.view_of()) }
+}
+
+pub fn hash_str(s: str) -> Hash {
+    hash_bytes(std.bytes.of_str(s))
+}
+
+pub fn hash_equal(a: Hash, b: Hash) -> bool {
+    a == b
+}
+
+/// The raw 32 digest bytes behind a hash (Gleam's `hash_to_bytes`).
+pub fn hash_to_bytes(h: Hash) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 32 {
+        out.push(h.bytes[i])
+        i += 1
+    }
+    out
+}
+
+/// Build a Hash from its raw 32 digest bytes (Gleam's `hash_from_bytes`).
+pub fn hash_from_bytes(move contents: Vec<u8>) -> Hash {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    let n = contents.len()
+    while i < n && i < 32 {
+        out[i] = contents[i]
+        i += 1
+    }
+    Hash { bytes: out }
+}
+
+/// Produce hex text for display/debugging.
+pub fn hash_to_hex(h: Hash) -> str {
+    std.enc.hex_32(h.bytes)
+}
+
+/// The canonical byte input a hash contributes when another hash is derived
+/// over it (structural hashing in codebase). FROZEN: this is the hash's 64-char
+/// lowercase hex text re-encoded as UTF-8 bytes, NOT the raw 32 digest bytes of
+/// `hash_to_bytes`. Every stored definition ref was derived over these bytes;
+/// switching to raw bytes would orphan all stored content. The derivation lives
+/// here, with the other hash authorities, so no other module keeps a private
+/// copy of it.
+pub fn hash_to_hash_input(h: Hash) -> Vec<u8> {
+    std.bytes.of_str(hash_to_hex(h))
+}
+
+/// Shorten an already-rendered hash without reparsing display data.
+pub fn short_hash_hex(hex: str) -> str {
+    let pref = hex[0..12]
+    "$pref"
+}
+
+/// A definition ref's hash, without reaching through the struct field.
+pub fn ref_hash(r: DefinitionRef) -> Hash {
+    r.hash
+}
+
+/// The ref a *name* derives to: SHA-256 of its UTF-8 bytes (frozen Gleamunison rule).
+pub fn name_ref(name: str) -> DefinitionRef {
+    DefinitionRef { hash: hash_str(name) }
+}
+
+pub fn ref_hex(r: DefinitionRef) -> str {
+    hash_to_hex(ref_hash(r))
+}
+
+/// Runtime module identity: "m_" plus the final eight hex digits.
+pub fn runtime_module_name(r: DefinitionRef) -> str {
+    let hex = ref_hex(r)
+    let tail = hex[56..64]
+    "m_$tail"
+}
+
+/// The canonical short display of a definition reference.
+pub fn short_ref_hex(r: DefinitionRef) -> str {
+    short_hash_hex(ref_hex(r))
+}
+
+pub fn parse_ref_hex(hex: str) -> DefinitionRef fails { RefParseError } {
+    if hex.len() != 64 {
+        fail RefParseError { message: "invalid reference: expected 64 hexadecimal SHA-256 digits" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let decoded = std.enc.hex_decode(hex, mut out) catch {
+        std.Malformed { .. } => fail RefParseError { message: "invalid hex in reference" }
+    }
+    if decoded != 32 {
+        fail RefParseError { message: "invalid decoded byte length" }
+    }
+    DefinitionRef { hash: Hash { bytes: out } }
+}
+
+test "identity SHA-256 matches standard vector and Gleamunison name_ref" {
+    // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    let r = name_ref("abc")
+    assert ref_hex(r) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert short_ref_hex(r) == "ba7816bf8f01"
+    assert runtime_module_name(r) == "m_f20015ad"
+}
+
+test "identity parse_ref_hex roundtrips and rejects bad lengths" {
+    let r = name_ref("add")
+    let hex = ref_hex(r)
+    let parsed = parse_ref_hex(hex) catch {
+        RefParseError { .. } => {
+            assert false
+            r
+        }
+    }
+    assert parsed == r
+    let bad = try {
+        let _ = parse_ref_hex("deadbeef")?
+        false
+    } catch {
+        RefParseError { .. } => true
+    }
+    assert bad
+}
+
+test "hash_to_hash_input re-encodes the hex text, never the raw digest" {
+    let h = hash_str("abc")
+    let hex = hash_to_hex(h)
+    let input = hash_to_hash_input(h)
+    // The frozen rule, pinned: 64 UTF-8 bytes of lowercase hex, not 32 digest bytes.
+    assert input.len() == 64
+    assert input == std.bytes.of_str("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert hash_to_bytes(h).len() == 32
+    assert hash_bytes(input) == hash_str(hex)
+    assert hash_bytes(hash_to_bytes(h)) != hash_str(hex)
+}
+
+test "hash_from_bytes and hash_to_bytes roundtrip a digest" {
+    let h = hash_str("identity")
+    let back = hash_from_bytes(hash_to_bytes(h))
+    assert back == h
+    assert hash_to_hex(back) == hash_to_hex(h)
+    // A ref parsed from hex and a ref derived from a name agree byte-for-byte.
+    let r = name_ref("add")
+    let parsed = parse_ref_hex(ref_hex(r)) catch {
+        RefParseError { .. } => {
+            assert false
+            r
+        }
+    }
+    assert hash_from_bytes(hash_to_bytes(ref_hash(parsed))) == ref_hash(r)
+}
+
+test "short_hash_hex shortens rendered display text" {
+    let h = hash_str("abc")
+    let r = name_ref("abc")
+    assert ref_hash(r) == h
+    assert short_hash_hex(hash_to_hex(h)) == "ba7816bf8f01"
+    assert short_hash_hex(ref_hex(r)) == short_ref_hex(r)
+}

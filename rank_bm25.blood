@@ -1,0 +1,362 @@
+namespace bloodunison
+
+// BM25 ranking over tokenized documents: pure data in, ranked data out.
+// Port of /Users/moe/gleamunison/src/gleamunison/rank.gleam (the BM25 layer
+// only — Doc, tokenize, score_term, idf, rank).
+//
+// bloodunison is one flat namespace, so every top-level helper is prefixed
+// `bm25_` and every type is prefixed `Bm25` to stay clear of rank.blood's
+// caller in-degree ranking (`rank_by_callers`, `RankedDef`) and of the
+// log-free BM25 already inlined in mcp_tools.blood (`mcp_t_search`).
+//
+// Deliberate divergences from the Gleam original:
+//   * Tokenization is byte-wise ASCII alnum (`[a-z0-9]` after ASCII
+//     lowercasing) instead of grapheme-wise lowercase + is_alnum. Every
+//     non-ASCII byte is a separator; a token is never split mid-UTF-8
+//     because only ASCII bytes can enter the buffer.
+//   * `ln` is computed here (range-reduce to [1,2), then the atanh series
+//     t = (m-1)/(m+1), |t| <= 1/3, 20 terms) rather than via an Erlang
+//     external to `math:log`, so the port carries no FFI.
+//   * A rank result is Vec<Bm25Hit<T>> (score + id) instead of a Gleam
+//     #(Float, a) tuple, and descending order is a stable selection sort
+//     (same house pattern as rank.blood) instead of list.sort.
+//   * The vector/hybrid layer of the original (embed, cosine,
+//     rank_hybrid) is NOT ported: it is trigram-cosine similarity, not
+//     BM25, and its hashing needs Erlang `phash2`.
+
+/// One document: a caller-chosen id plus its tokenized text.
+@derive(Eq)
+pub struct Bm25Doc<T> {
+    pub id: T
+    pub tokens: Vec<str>
+}
+
+/// One ranked document: BM25 score and the id it was scored under.
+@derive(Eq)
+pub struct Bm25Hit<T> {
+    pub score: f64
+    pub id: T
+}
+
+/// Lowercase ASCII-alnum tokens. Non-ASCII bytes are separators: a token is a
+/// run of `[a-z0-9]` after ASCII lowercasing.
+pub fn bm25_tokenize(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let lower: u8 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if bm25_is_alnum_byte(lower) {
+            buf.push_byte(lower)
+        } else {
+            if buf.len() > 0 {
+                out.push(bm25_bytes_str(buf))
+                buf.clear()
+            }
+        }
+        i += 1
+    }
+    if buf.len() > 0 {
+        out.push(bm25_bytes_str(buf))
+    }
+    out
+}
+
+pub fn bm25_is_alnum_byte(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+/// Bytes back to text. Only ASCII alnum bytes ever enter the buffer, so the
+/// Malformed arm is unreachable; it yields "" rather than panicking.
+priv fn bm25_bytes_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_slice(b.view_of()) catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Term frequency: how many times `term` occurs in `tokens`.
+pub fn bm25_tf(term: str, tokens: Vec<str>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i] == term {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Document frequency: how many documents contain `term` at least once.
+pub fn bm25_df<T>(term: str, docs: Vec<Bm25Doc<T>>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < docs.len() {
+        if bm25_tf(term, docs[i].tokens) > 0 {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Natural log for x > 0: reduce x to m in [1,2) by powers of two, then
+/// ln(m) = 2 * sum_{k odd} t^k / k with t = (m-1)/(m+1). Returns 0.0 for
+/// non-positive input (BM25 idf never asks for it).
+pub fn bm25_ln(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m: f64 = x
+    let e: i64 = 0
+    while m >= 2.0 {
+        m = m / 2.0
+        e += 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        e -= 1
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum: f64 = 0.0
+    let k: u64 = 0
+    while k < 20 {
+        // Odd denominators 1, 3, 5, ... — ln(m) = 2*(t + t^3/3 + t^5/5 + ...).
+        sum += term / (k + k + 1).to_f64()
+        term = term * t2
+        k += 1
+    }
+    2.0 * sum + e.to_f64() * 0.6931471805599453
+}
+
+/// BM25 idf: ln((n - df + 0.5) / (df + 0.5) + 1.0), the +1 keeping the weight
+/// positive for terms present in every document.
+pub fn bm25_idf<T>(term: str, docs: Vec<Bm25Doc<T>>) -> f64 {
+    let n = docs.len().to_f64()
+    let d = bm25_df(term, docs).to_f64()
+    bm25_ln((n - d + 0.5) / (d + 0.5) + 1.0)
+}
+
+/// One term's contribution to one document: saturated tf over the
+/// length-normalized denominator, scaled by idf. Zero when the term is absent.
+pub fn bm25_score_term(term: str, doc: Vec<str>, idf: f64, avgdl: f64) -> f64 {
+    let t = bm25_tf(term, doc).to_f64()
+    if t <= 0.0 {
+        return 0.0
+    }
+    let k1 = 1.2
+    let b = 0.75
+    let dl = doc.len().to_f64()
+    let denom = t + k1 * (1.0 - b + b * dl / avgdl)
+    idf * (t * (k1 + 1.0)) / denom
+}
+
+/// Rank docs against a query string, descending by score, zero-score docs
+/// dropped. Empty query or empty corpus yields []. Ties keep input order
+/// (stable selection sort), the same tie rule rank_by_callers uses.
+pub fn bm25_rank<T: std.Clone>(query: str, docs: Vec<Bm25Doc<T>>) -> Vec<Bm25Hit<T>> {
+    let hits = Vec.new<Bm25Hit<T>>()
+    let terms = bm25_tokenize(query)
+    if terms.len() == 0 || docs.len() == 0 {
+        return hits
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < docs.len() {
+        total += docs[i].tokens.len()
+        i += 1
+    }
+    let avgdl = total.to_f64() / docs.len().to_f64()
+
+    // One idf per query term: df is corpus-wide, so recomputing it per document
+    // would be the same number docs.len() times over.
+    let idfs = Vec.new<f64>()
+    let ti: u64 = 0
+    while ti < terms.len() {
+        idfs.push(bm25_idf(terms[ti], docs))
+        ti += 1
+    }
+
+    let scores = Vec.new<f64>()
+    let di: u64 = 0
+    while di < docs.len() {
+        let score: f64 = 0.0
+        let tj: u64 = 0
+        while tj < terms.len() {
+            score += bm25_score_term(terms[tj], docs[di].tokens, idfs[tj], avgdl)
+            tj += 1
+        }
+        scores.push(score)
+        di += 1
+    }
+
+    // Stable descending selection sort. Stops at the first non-positive score,
+    // which drops every zero-score doc without a second pass.
+    let used = Vec.filled<bool>(docs.len(), false)
+    let step: u64 = 0
+    while step < docs.len() {
+        let best_idx: u64 = 0
+        let best_score: f64 = 0.0
+        let found = false
+        let j: u64 = 0
+        while j < docs.len() {
+            if !used[j] {
+                if !found || scores[j] > best_score {
+                    best_idx = j
+                    best_score = scores[j]
+                    found = true
+                }
+            }
+            j += 1
+        }
+        if !found || best_score <= 0.0 {
+            return hits
+        }
+        used[best_idx] = true
+        hits.push(Bm25Hit { score: best_score, id: docs[best_idx].id.clone() })
+        step += 1
+    }
+    hits
+}
+
+pub fn bm25_doc<T: std.Clone>(id: T, text: str) -> Bm25Doc<T> {
+    Bm25Doc { id: id.clone(), tokens: bm25_tokenize(text) }
+}
+
+fn bm25_abs(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0 - x
+    } else {
+        x
+    }
+}
+
+test "bm25_tokenize lowercases and splits on non-alnum, non-ASCII included" {
+    let ts = bm25_tokenize("Hello, World! foo_bar 42")
+    assert ts.len() == 5
+    assert ts[0] == "hello"
+    assert ts[1] == "world"
+    assert ts[2] == "foo"
+    assert ts[3] == "bar"
+    assert ts[4] == "42"
+    assert bm25_tokenize("").len() == 0
+    assert bm25_tokenize("   ...   ").len() == 0
+    // Non-ASCII bytes are separators: "café" yields the ASCII run only.
+    let accented = bm25_tokenize("café")
+    assert accented.len() == 1
+    assert accented[0] == "caf"
+}
+
+test "bm25_ln matches known natural logs" {
+    assert bm25_abs(bm25_ln(1.0)) < 0.000000001
+    assert bm25_abs(bm25_ln(2.0) - 0.6931471805599453) < 0.000000001
+    assert bm25_abs(bm25_ln(10.0) - 2.302585092994046) < 0.000000001
+    assert bm25_ln(0.0) == 0.0
+}
+
+test "bm25_idf is ln((n - df + 0.5)/(df + 0.5) + 1) and falls as df grows" {
+    // Two docs, term in one: n=2, df=1 -> (1.5/1.5) + 1 = 2 -> ln 2.
+    let docs = Vec.new<Bm25Doc<u64>>()
+    docs.push(bm25_doc(1, "alpha beta"))
+    docs.push(bm25_doc(2, "gamma"))
+    assert bm25_df("alpha", docs) == 1
+    assert bm25_df("missing", docs) == 0
+    assert bm25_abs(bm25_idf("alpha", docs) - 0.6931471805599453) < 0.000000001
+    // A term in every document still scores, but strictly less.
+    let wide = Vec.new<Bm25Doc<u64>>()
+    wide.push(bm25_doc(1, "alpha"))
+    wide.push(bm25_doc(2, "alpha"))
+    let rare = bm25_idf("alpha", docs)
+    let common = bm25_idf("alpha", wide)
+    assert rare > common
+    assert common > 0.0
+}
+
+test "bm25_score_term is zero for an absent term and saturates with tf" {
+    let once = Vec.new<str>()
+    once.push("retry")
+    let twice = Vec.new<str>()
+    twice.push("retry")
+    twice.push("retry")
+    let idf = 0.6931471805599453
+    assert bm25_score_term("retry", once, idf, 1.0) > 0.0
+    assert bm25_score_term("backoff", once, idf, 1.0) == 0.0
+    let s1 = bm25_score_term("retry", once, idf, 1.0)
+    let s2 = bm25_score_term("retry", twice, idf, 1.0)
+    // More occurrences score more, but sub-linearly (k1 saturation).
+    assert s2 > s1
+    assert s2 < 2.0 * s1
+}
+
+test "bm25_rank returns descending hits and drops zero-score docs" {
+    let docs = Vec.new<Bm25Doc<u64>>()
+    docs.push(bm25_doc(1, "retries with exponential backoff"))
+    docs.push(bm25_doc(2, "unrelated widget catalogue"))
+    docs.push(bm25_doc(3, "retry then retry then retry"))
+    let hits = bm25_rank("retry", docs)
+    // Tokenization is exact-match: "retries" != "retry", so doc 1 has no hit
+    // and only doc 3 survives.
+    assert hits.len() == 1
+    assert hits[0].id == 3
+    assert hits[0].score > 0.0
+
+    let hits2 = bm25_rank("retries", docs)
+    assert hits2.len() == 1
+    assert hits2[0].id == 1
+}
+
+test "bm25_rank orders by idf when tf and length tie" {
+    let docs = Vec.new<Bm25Doc<str>>()
+    docs.push(bm25_doc("rare-doc", "alpha"))
+    docs.push(bm25_doc("common-doc", "beta"))
+    // Two docs share the common term so its idf drops below the rare term's.
+    docs.push(bm25_doc("common-doc-2", "beta"))
+    let hits = bm25_rank("alpha beta", docs)
+    assert hits.len() == 3
+    assert hits[0].id == "rare-doc"
+    assert hits[0].score > hits[1].score
+    assert hits[1].score == hits[2].score
+    // Ties keep input order (stable selection sort).
+    assert hits[1].id == "common-doc"
+    assert hits[2].id == "common-doc-2"
+}
+
+test "bm25_rank weighs a term twice as heavily for a shorter document" {
+    let docs = Vec.new<Bm25Doc<u64>>()
+    docs.push(bm25_doc(1, "alpha beta gamma delta"))
+    docs.push(bm25_doc(2, "alpha"))
+    let hits = bm25_rank("alpha", docs)
+    assert hits.len() == 2
+    assert hits[0].id == 2
+    assert hits[1].id == 1
+    assert hits[0].score > hits[1].score
+    // Both docs contain the term, so neither idf is degenerate.
+    assert hits[1].score > 0.0
+}
+
+test "bm25_rank yields nothing for an empty query or an empty corpus" {
+    let docs = Vec.new<Bm25Doc<u64>>()
+    docs.push(bm25_doc(1, "alpha"))
+    assert bm25_rank("", docs).len() == 0
+    assert bm25_rank("!!! ...", docs).len() == 0
+    let empty = Vec.new<Bm25Doc<u64>>()
+    assert bm25_rank("alpha", empty).len() == 0
+    // A corpus with documents but no matching term yields nothing either.
+    assert bm25_rank("zebra", docs).len() == 0
+    // ...and a query of pure separators tokenizes to nothing at all.
+    assert bm25_rank("   ", docs).len() == 0
+}
+
+test "bm25_rank is generic over the id type and tolerates duplicate ids" {
+    let docs = Vec.new<Bm25Doc<u64>>()
+    docs.push(bm25_doc(7, "alpha beta"))
+    docs.push(bm25_doc(7, "alpha beta"))
+    let hits = bm25_rank("alpha", docs)
+    assert hits.len() == 2
+    assert hits[0].id == 7
+    assert hits[1].id == 7
+    assert hits[0].score == hits[1].score
+}

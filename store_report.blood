@@ -1,0 +1,891 @@
+// Ported from /Users/moe/gleamunison/src/gleamunison/store_report.gleam
+//
+// What a store is made of, and whether it still holds together.
+//
+// Content addressing is a promise: bytes stored under a hash hash to that hash.
+// Until now that promise was checked one ref at a time, on the way to some other
+// action, so a rotted blob looked exactly like a healthy one until something
+// happened to touch it. This module answers the two questions a store owner
+// actually asks:
+//
+//   - is anything damaged? Bytes that do not hash to their key, that no longer
+//     decode, or that the index names but the store cannot produce. Damage is the
+//     store lying about content it claims to hold, and every later reader
+//     inherits the lie.
+//   - what is in here that nothing needs? Intact content no branch can reach.
+//     Not a fault — the ordinary residue of retraction — but it is exactly the
+//     set a purge reclaims, so naming it is the difference between a store you
+//     can reason about and one that only grows.
+//
+// Pure by construction: the caller reads bytes, this reasons about them. No
+// filesystem and no clock here, so the analysis is testable on plain vectors and
+// a read-only command cannot quietly become a write.
+//
+// Deliberate divergences from the Gleam original:
+//   * `storage.StorageAdapter` is gone, as in `store_deps.blood`: the caller
+//     hands over `Vec<Blob>` read out of `store.blood`, so this module carries no
+//     effect row. `verify_content` is the same comparison `store.get_object`
+//     makes on every read, applied to the whole store at once.
+//   * There is no `definition_codec` in this package (no envelope, no magic), so
+//     the "is this blob a definition" question needs an envelope of its own:
+//     `definition_marker`, stamped by `definition_body` and read by
+//     `decode_definition`. Unmarked bytes are never guessed to be definitions —
+//     an evidence record that happens to start with `(` would otherwise be
+//     reported as an undecodable definition, which is worse than no audit.
+//     Gleam's `decode` handed back a whole `Definition`; this package already
+//     owns ref extraction in `definition_refs.blood`, so an envelope carries the
+//     structural identity plus the refs that authority walked, rather than a
+//     second term encoder being invented only to be re-walked.
+//   * Gleam's store holds mutable branch pointers *as blobs*, so a scan has to
+//     recognise and skip them. Here a branch pointer is a `refs/<branch>.ns` file
+//     that is not an object at all, so it never enters `blobs`. The skip and the
+//     three-way `BlobKind` stay: a pointer names content it does not contain, so
+//     pointer-shaped bytes must never be decoded, walked, counted as a
+//     definition, or reported as an orphan. `pointer_refs` keeps the same
+//     protective role for the name-derived refs a caller models from
+//     `branch_scope`.
+//   * `name_snapshot.Bindings` (a `Dict`) becomes `Scope`, the ordered
+//     `Vec<NamedRef>` `store.list_refs` already returns: a caller hands over what
+//     it read without re-packing. One `Scope` per branch is Gleam's
+//     `List(Bindings)`, and `resolve_dep` is the port of `name_snapshot.resolve`.
+//   * Map keys are ref hex text and reachability sets are ordered `Vec`s.
+//     `DefinitionRef` carries `Eq` but is no `std.Map`/`std.Set` member in this
+//     package (`codebase_index.blood` makes the same hex-key choice), and the
+//     ordering Gleam gets from `string.compare` is spelled in `compare_ref_hex`
+//     because `str` has no comparison operator here.
+//   * `Result<_, StorageError>` flattening: damage is the typed `ReportError` the
+//     rest of the package uses, rendered by `describe_report_error` the way
+//     `store_deps.describe_branch_bindings` renders a refusal, so a finding has
+//     one spelling. `render` and `kind_of` are `render_report` and `blob_kind`
+//     here: `bloodunison` is one flat namespace and both short names are taken.
+//   * `bit_array.byte_size` becomes `str.len()` (UTF-8 bytes) and the counts are
+//     `u64`, Blood's unsigned width.
+namespace bloodunison
+
+/// One branch's name bindings, in the shape `store.list_refs` returns them.
+pub struct Scope {
+    pub entries: Vec<NamedRef>
+}
+
+/// One stored blob: the ref the store files it under, and the text it holds.
+///
+/// The caller reads these out of `store.blood`; this module never touches the
+/// filesystem, which is what keeps a whole-store audit testable on plain data and
+/// keeps a read-only command from becoming a write.
+pub struct Blob {
+    pub def_ref: DefinitionRef
+    pub body: str
+}
+
+/// What a blob claims to be.
+///
+/// A store is not a bag of definitions. It also holds evidence records, branch
+/// heads, namespace snapshots, and package manifests — each with its own
+/// envelope. Judging those with the definition decoder is how a perfectly healthy
+/// store gets reported as 42 corrupt blobs, which is worse than no audit at all:
+/// it trains the reader to ignore the tool.
+@derive(Eq)
+pub enum BlobKind {
+    DefinitionBlob
+    PointerBlob
+    OtherBlob
+}
+
+/// Store damage with no home in another module's error type: a blob whose bytes
+/// are not the content its ref names.
+@derive(Eq)
+pub struct ReportError {
+    pub reason: str
+}
+
+/// One damage finding: a ref the store names, and why it cannot be trusted.
+@derive(Eq)
+pub struct CorruptEntry {
+    pub def_ref: DefinitionRef
+    pub reason: str
+}
+
+/// What a definition envelope carries: the structural identity it was sealed
+/// under, and the refs its body mentions.
+@derive(Eq)
+pub struct StoredEdges {
+    pub identity: str
+    pub deps: Vec<DefinitionRef>
+}
+
+pub struct Report {
+    /// Every ref the store's index names, branch pointers included.
+    pub blobs: u64
+    /// Blobs that verified and decoded as definitions.
+    pub definitions: u64
+    /// Verified blobs that are not definitions: evidence records, branch heads,
+    /// namespace snapshots, package manifests. Hash-checked like everything else,
+    /// but not decoded and not walked.
+    pub other_blobs: u64
+    /// Bytes held by definition blobs. Branch pointers are names, not code, so
+    /// they are counted in `blobs` and not here.
+    pub definition_bytes: u64
+    /// Refs reachable from some branch root, damage excluded.
+    pub reachable: u64
+    /// False when the store has no branch to root from. Every blob then looks
+    /// unreachable, and "all your content is garbage" would be a lie rather than
+    /// a finding — so orphans are reported as none and `rooted` says why.
+    pub rooted: bool
+    pub corrupt: Vec<CorruptEntry>
+    pub orphans: Vec<DefinitionRef>
+}
+
+/// The one rendering of a damage reason, so a finding reads the way a refusal
+/// reads in `store_deps`.
+pub fn describe_report_error(err: ReportError) -> str {
+    err.reason.clone()
+}
+
+/// The envelope marker a stored definition body carries. One spelling, on the
+/// owner of the question — the port of Gleam's `definition_codec.magic`.
+pub fn definition_marker() -> str {
+    "(bloodunison.def "
+}
+
+/// Seal `definition` into store text: its structural identity, then every ref its
+/// body mentions, in the order `definition_refs.blood` walks them.
+///
+/// The edges travel inside the envelope because a Blood store keys an object by
+/// the hash of its bytes (`store.put_object`), not by the definition's own
+/// structural hash, so a reader cannot re-derive the edges from the key.
+pub fn definition_body(definition: Definition) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(definition_marker())
+    buf.push_str(hash_to_hex(hash_of_definition(definition)))
+    let deps = refs_of_definition(definition)
+    let i: u64 = 0
+    while i < deps.len() {
+        buf.push_byte(32u8)
+        buf.push_str(ref_hex(deps[i]))
+        i += 1
+    }
+    buf.push_str(")")
+    buf.to_str()?
+}
+
+/// The ref these exact bytes are filed under.
+///
+/// One spelling of the store's keying rule, so a report and a `put_object` can
+/// never disagree about where content lives.
+pub fn blob_ref(body: str) -> DefinitionRef {
+    DefinitionRef { hash: hash_str(body) }
+}
+
+/// The content-addressing promise, checked without the filesystem: these bytes
+/// under this ref, or damage.
+fn verify_content(r: DefinitionRef, body: str) -> Result<(), ReportError> {
+    let expected = ref_hex(r)
+    let actual = hash_to_hex(hash_str(body))
+    if actual != expected {
+        return .Err(ReportError { reason: "content hash mismatch: expected $expected got $actual" })
+    }
+    .Ok(())
+}
+
+/// Is this ref/body pair a branch pointer rather than content? See the module
+/// header for why the question survives a store whose pointers are `.ns` files.
+fn is_branch_pointer(r: DefinitionRef, body: str) -> bool {
+    body.starts_with("bloodunison.ns ") && r == name_ref(branch_of_pointer(body))
+}
+
+/// The branch a pointer body names: the word after the `bloodunison.ns ` marker.
+fn branch_of_pointer(body: str) -> str {
+    let head = body[15..body.len()]
+    let at = try {
+        head.find(" ")?
+    } catch {
+        std.NotFound { .. } => head.len()
+    }
+    head[0..at].clone()
+}
+
+/// A blob's kind, decided on its bytes: pointer shape, then definition envelope,
+/// then "something else the store keeps".
+fn blob_kind(r: DefinitionRef, body: str) -> BlobKind {
+    if is_branch_pointer(r, body) {
+        BlobKind.PointerBlob
+    } else if body.starts_with(definition_marker()) {
+        BlobKind.DefinitionBlob
+    } else {
+        BlobKind.OtherBlob
+    }
+}
+
+/// Read a definition envelope back: the identity it claims and the refs it walks.
+///
+/// A body whose marker is broken, or whose identity or edge is not a full SHA-256
+/// hex ref, is undecodable — the store is naming content it cannot produce, which
+/// is damage even when the bytes hash correctly to their key.
+fn decode_definition(body: str) -> Result<StoredEdges, str> {
+    let bad = "undecodable definition payload"
+    let open = definition_marker().len()
+    if body.len() <= open + 1 {
+        return .Err(bad)
+    }
+    if !body.ends_with(")") {
+        return .Err(bad)
+    }
+    let inner = body[open..(body.len() - 1)].clone()
+    let tokens = inner.split(" ")
+    let identity = tokens[0]
+    if !is_full_ref_hex(identity) {
+        return .Err(bad)
+    }
+    let deps = Vec.new<DefinitionRef>()
+    let i: u64 = 1
+    while i < tokens.len() {
+        match ref_from_hex(tokens[i]) {
+            .Some(dep) => deps.push(dep),
+            .None => return .Err(bad),
+        }
+        i += 1
+    }
+    .Ok(StoredEdges { identity: identity.clone(), deps: deps })
+}
+
+/// Is this text a full SHA-256 ref, in the spelling `store.blood` writes?
+fn is_full_ref_hex(text: str) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lower_hex = b >= 97u8 && b <= 102u8
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A ref from its hex text, or `.None` when the text is not one. The report reads
+/// display data it cannot trust, so a bad ref is data, never a panic.
+priv fn ref_from_hex(text: str) -> Option<DefinitionRef> {
+    try {
+        .Some(parse_ref_hex(text)?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// The branch pointers of these branches, in the given order: what a caller hands
+/// as `analyse`'s `pointer_refs`, so a name-derived ref is never counted as
+/// unreachable content.
+pub fn pointer_branches(names: Vec<str>) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < names.len() {
+        out.push(name_ref(names[i].clone()))
+        i += 1
+    }
+    out
+}
+
+/// Fold one snapshot of a store into a report.
+///
+/// `absent` are refs the index lists that the store cannot produce — a different
+/// failure from a bad hash, and worth its own name. `scopes` is one binding set
+/// per branch. `pointer_refs` are the branch pointers: roots in their own right,
+/// and never orphans.
+pub fn analyse(
+    blobs: Vec<Blob>,
+    absent: Vec<DefinitionRef>,
+    scopes: Vec<Scope>,
+    pointer_refs: Vec<DefinitionRef>,
+) -> Report {
+    let uses = Map.new<str, Vec<DefinitionRef>>()
+    let held = Vec.new<DefinitionRef>()
+    let corrupt = Vec.new<CorruptEntry>()
+    let definition_bytes: u64 = 0
+    let other_blobs: u64 = 0
+    let i: u64 = 0
+    while i < blobs.len() {
+        let r = blobs[i].def_ref
+        let body = blobs[i].body
+        let kind = blob_kind(r, body)
+        // A pointer chunk is a store fact, not a definition: nothing to decode
+        // and no refs to walk.
+        if kind != BlobKind.PointerBlob {
+            // Hash verification is universal — every blob promises its own
+            // address, whatever envelope it carries. Only the decode step is
+            // kind-specific.
+            let verdict = verify_content(r, body)
+            if !verdict.is_ok() {
+                corrupt.push(CorruptEntry { def_ref: r, reason: verify_reason(verdict) })
+            } else if kind == BlobKind.OtherBlob {
+                other_blobs += 1
+            } else {
+                let size = body.len()
+                definition_bytes += size
+                match decode_definition(body) {
+                    .Err(reason) => {
+                        corrupt.push(CorruptEntry { def_ref: r, reason: reason })
+                    }
+                    .Ok(edges) => {
+                        if !held.contains(r) {
+                            held.push(r)
+                        }
+                        uses.insert(ref_hex(r), edges.deps)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < absent.len() {
+        corrupt.push(CorruptEntry {
+            def_ref: absent[j],
+            reason: "indexed but absent from the store",
+        })
+        j += 1
+    }
+    // Roots are the branch bindings, but a pointer cell is a name, not content:
+    // counting it as a reachable ref would inflate every report by the number of
+    // branches. Reachability is measured over content.
+    let reachable = Vec.new<DefinitionRef>()
+    let m: u64 = 0
+    while m < scopes.len() {
+        let reached = reachable_from(scope_seeds(scopes[m]), uses, scopes[m])
+        let k: u64 = 0
+        while k < reached.len() {
+            if !reachable.contains(reached[k]) {
+                reachable.push(reached[k])
+            }
+            k += 1
+        }
+        m += 1
+    }
+    let rooted = scopes.len() > 0
+    let damaged = Vec.new<DefinitionRef>()
+    let d: u64 = 0
+    while d < corrupt.len() {
+        if !damaged.contains(corrupt[d].def_ref) {
+            damaged.push(corrupt[d].def_ref)
+        }
+        d += 1
+    }
+    // Orphans are unreachable *definitions*. Evidence, heads, and namespace
+    // snapshots have their own lifecycles — an evidence record whose subject is
+    // gone is stale, not orphaned code — so they are excluded from the question
+    // rather than answered by it.
+    let orphans = Vec.new<DefinitionRef>()
+    if rooted {
+        let o: u64 = 0
+        while o < held.len() {
+            let r = held[o]
+            if !pointer_refs.contains(r) && !damaged.contains(r) && !reachable.contains(r) {
+                orphans.push(r)
+            }
+            o += 1
+        }
+        orphans.sort_by(compare_ref)
+    }
+    corrupt.sort_by(compare_corrupt)
+    Report {
+        blobs: blobs.len() + absent.len(),
+        definitions: uses.len(),
+        other_blobs: other_blobs,
+        definition_bytes: definition_bytes,
+        reachable: reachable.len(),
+        rooted: rooted,
+        corrupt: corrupt,
+        orphans: orphans,
+    }
+}
+
+fn verify_reason(verdict: Result<(), ReportError>) -> str {
+    match verdict {
+        .Err(err) => describe_report_error(err)
+        .Ok(()) => ""
+    }
+}
+
+/// The refs one branch's names bind, in binding order, deduplicated.
+fn scope_seeds(scope: Scope) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < scope.entries.len() {
+        let r = scope.entries[i].def_ref
+        if !out.contains(r) {
+            out.push(r)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Transitive closure of stored refs reachable from `seeds`, resolving each edge
+/// through this scope's names. The resolution rule lives in `resolve_dep`: an
+/// unbound dep resolves to itself.
+fn reachable_from(
+    seeds: Vec<DefinitionRef>,
+    uses: Map<str, Vec<DefinitionRef>>,
+    scope: Scope,
+) -> Vec<DefinitionRef> {
+    let seen = Vec.new<DefinitionRef>()
+    let frontier = Vec.new<DefinitionRef>()
+    let next = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < seeds.len() {
+        let r = seeds[i]
+        if !seen.contains(r) {
+            seen.push(r)
+            frontier.push(r)
+        }
+        i += 1
+    }
+    while frontier.len() > 0 {
+        let f: u64 = 0
+        while f < frontier.len() {
+            match uses.lookup(ref_hex(frontier[f])) {
+                .Some(deps) => {
+                    let d: u64 = 0
+                    while d < deps.len() {
+                        let dep = resolve_dep(scope, deps[d])
+                        if !seen.contains(dep) {
+                            seen.push(dep)
+                            next.push(dep)
+                        }
+                        d += 1
+                    }
+                }
+                .None => ()
+            }
+            f += 1
+        }
+        frontier.clear()
+        let k: u64 = 0
+        while k < next.len() {
+            frontier.push(next[k])
+            k += 1
+        }
+        next.clear()
+    }
+    seen
+}
+
+/// Resolve a dependency ref through one branch's bindings.
+///
+/// A dep that names nothing on this branch resolves to itself: content refs are
+/// already absolute, so an unbound ref is a finished address. The port of
+/// `name_snapshot.resolve`, over the ordered bindings the store returns rather
+/// than a dict keyed by name ref.
+fn resolve_dep(scope: Scope, dep: DefinitionRef) -> DefinitionRef {
+    let i: u64 = 0
+    while i < scope.entries.len() {
+        let e = scope.entries[i]
+        if name_ref(e.name) == dep {
+            return e.def_ref
+        }
+        i += 1
+    }
+    dep
+}
+
+/// Byte order over hex text: the total order Gleam's `by_ref` gets from
+/// `string.compare`, spelled because `str` has no comparison operator here.
+fn compare_ref_hex(a: str, b: str) -> Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+        i += 1
+    }
+    if ab.len() < bb.len() {
+        .Less
+    } else if ab.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_ref(a: DefinitionRef, b: DefinitionRef) -> Ordering {
+    compare_ref_hex(ref_hex(a), ref_hex(b))
+}
+
+priv fn compare_corrupt(a: CorruptEntry, b: CorruptEntry) -> Ordering {
+    compare_ref(a.def_ref, b.def_ref)
+}
+
+pub fn is_intact(report: Report) -> bool {
+    report.corrupt.len() == 0
+}
+
+/// The one rendering of a report. Ordering is stable, so two runs diff to what
+/// changed rather than to what moved.
+pub fn render_report(report: Report) -> str {
+    let headline = if report.corrupt.len() == 0 {
+        "store: intact"
+    } else {
+        "store: DAMAGED — ${report.corrupt.len()} corrupt blob(s)"
+    }
+    let counts = "blobs: ${report.blobs} (${report.definitions} definitions, ${report.other_blobs} other, ${report.definition_bytes} definition bytes)"
+    let lines = Vec.new<str>()
+    lines.push(headline)
+    lines.push(counts)
+    lines.push("reachable refs: ${report.reachable}")
+    let orphans = orphan_lines(report)
+    let i: u64 = 0
+    while i < orphans.len() {
+        lines.push(orphans[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < report.corrupt.len() {
+        let finding = report.corrupt[j]
+        lines.push("corrupt ${ref_hex(finding.def_ref)}: ${finding.reason}")
+        j += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+fn orphan_lines(report: Report) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !report.rooted {
+        out.push("orphans: not assessed (no branch roots in this store)")
+        return out
+    }
+    if report.orphans.len() == 0 {
+        out.push("orphans: none")
+        return out
+    }
+    out.push("orphans: ${report.orphans.len()} unreachable from any branch (purge reclaims these)")
+    let i: u64 = 0
+    while i < report.orphans.len() {
+        out.push("  ${ref_hex(report.orphans[i])}")
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn no_refs() -> Vec<DefinitionRef> {
+    Vec.new<DefinitionRef>()
+}
+
+priv fn no_blobs() -> Vec<Blob> {
+    Vec.new<Blob>()
+}
+
+priv fn no_scopes() -> Vec<Scope> {
+    Vec.new<Scope>()
+}
+
+priv fn scope_of(entries: Vec<NamedRef>) -> Vec<Scope> {
+    let out = Vec.new<Scope>()
+    out.push(Scope { entries: entries.clone() })
+    out
+}
+
+priv fn named(name: str, r: DefinitionRef) -> NamedRef {
+    NamedRef { name: name.clone(), def_ref: r }
+}
+
+priv fn blob_from(body: str) -> Blob {
+    let r = blob_ref(body)
+    Blob { def_ref: r, body: body.clone() }
+}
+
+priv fn push_blob(move blobs: Vec<Blob>, b: Blob) -> Vec<Blob> {
+    blobs.push(b.clone())
+    blobs
+}
+
+priv fn answer_def() -> Definition {
+    Definition.TermDef { term: Term.Int(42), typ: Type.Builtin(BuiltinType.IntType) }
+}
+
+priv fn state_def() -> Definition {
+    Definition.TermDef {
+        term: Term.RefTo(name_ref("State")),
+        typ: Type.Builtin(BuiltinType.IntType),
+    }
+}
+
+priv fn num_def(n: i64) -> Definition {
+    Definition.TermDef { term: Term.Int(n), typ: Type.Builtin(BuiltinType.IntType) }
+}
+
+/// Seal a definition the way `store.put_object` files it: keyed by the hash of
+/// the bytes, not by the definition's own structural hash.
+priv fn sealed(def: Definition) -> Blob fails { std.Malformed } {
+    blob_from(definition_body(def)?)
+}
+
+test "the envelope round trips and every other shape is classified by its marker" {
+    let def = answer_def()
+    let body = definition_body(def)?
+    let identity = hash_to_hex(hash_of_definition(def))
+    assert body.starts_with(definition_marker())
+    assert body.ends_with(")")
+    assert body.contains(identity)
+    match decode_definition(body) {
+        .Ok(edges) => {
+            assert edges.identity == identity
+            assert edges.deps.len() == 0u64
+        }
+        .Err(_) => assert false
+    }
+    // A definition that mentions another name carries that ref in the envelope:
+    // the edges a walk needs, sealed at the same time as the identity.
+    let with_dep = definition_body(state_def())?
+    match decode_definition(with_dep) {
+        .Ok(edges) => {
+            assert edges.deps.len() == 1u64
+            assert edges.deps[0] == name_ref("State")
+        }
+        .Err(_) => assert false
+    }
+    // A blob that is not definition-shaped is not a definition, so the decoder is
+    // never pointed at it.
+    let evidence = "kind=evidence\nsubject=abc\n"
+    assert blob_kind(blob_ref(evidence), evidence) == BlobKind.OtherBlob
+    let pointer = "bloodunison.ns main 1 ref=deadbeef"
+    assert blob_kind(name_ref("main"), pointer) == BlobKind.PointerBlob
+    // Same bytes under a ref that is not the branch's own name-derived ref: a
+    // claim, not a pointer, so it stays in the scan.
+    assert blob_kind(blob_ref(pointer), pointer) == BlobKind.OtherBlob
+    assert branch_of_pointer("bloodunison.ns feature 3 head") == "feature"
+    assert branch_of_pointer("bloodunison.ns zeta") == "zeta"
+    assert describe_report_error(ReportError { reason: "content hash mismatch" }) == "content hash mismatch"
+}
+
+test "a healthy store reports intact, counts its blobs, and orphans nothing it reaches" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/store-report-healthy"
+        let answer = sealed(answer_def())?
+        let state = sealed(state_def())?
+        put_object(root, answer.body)?
+        put_object(root, state.body)?
+        let blobs = push_blob(push_blob(no_blobs(), answer), state)
+        // `answer` is bound on main directly; `state` is reached through the name
+        // ref "State", which this branch also binds.
+        put_ref(root, "main", "answer", answer.def_ref)?
+        put_ref(root, "main", "State", state.def_ref)?
+        let report = analyse(
+            blobs,
+            no_refs(),
+            scope_of(list_refs(root, "main")?),
+            pointer_branches(["main"]),
+        )
+        assert is_intact(report)
+        assert report.blobs == 2u64
+        assert report.definitions == 2u64
+        assert report.other_blobs == 0u64
+        assert report.definition_bytes == 0u64 + answer.body.len() + state.body.len()
+        assert report.rooted
+        assert report.reachable == 2u64
+        assert report.orphans.len() == 0u64
+        let text = render_report(report)
+        assert text.starts_with("store: intact")
+        assert text.contains("orphans: none")
+        assert text.contains("reachable refs: 2")
+        assert text.contains("blobs: 2 (2 definitions, 0 other")
+    }
+}
+
+test "a rotting blob is damage and every later reader inherits the lie" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/store-report-bitrot"
+        let good = sealed(answer_def())?
+        put_object(root, good.body)?
+        let liar = name_ref("liar")
+        // Definition-shaped bytes that do not hash to the key they are filed
+        // under: the store is promising an address it cannot keep.
+        let tampered = "${definition_marker()}${hash_to_hex(hash_of_definition(state_def()))})"
+        let forged = Blob { def_ref: liar, body: tampered }
+        let blobs = push_blob(push_blob(no_blobs(), good), forged)
+        put_ref(root, "main", "answer", good.def_ref)?
+        let report = analyse(blobs, no_refs(), scope_of(list_refs(root, "main")?), no_refs())
+        assert !is_intact(report)
+        assert report.corrupt.len() == 1u64
+        assert report.corrupt[0].def_ref == liar
+        assert report.corrupt[0].reason.contains("content hash mismatch")
+        // A damaged blob is not counted as a definition, and is not an orphan
+        // either: its bytes cannot be trusted to mean anything.
+        assert report.definitions == 1u64
+        assert report.blobs == 2u64
+        assert report.orphans.len() == 0u64
+        let text = render_report(report)
+        assert text.contains("store: DAMAGED — 1 corrupt blob(s)")
+        assert text.contains("corrupt ${ref_hex(liar)}")
+    }
+}
+
+test "an unmarked payload is other content, never a guessed definition" {
+    let lisp = "(lam x (+ x 1))"
+    let blobs = push_blob(no_blobs(), blob_from(lisp))
+    let report = analyse(blobs, no_refs(), scope_of(Vec.new<NamedRef>()), no_refs())
+    // Hashed and counted, but not decoded and not walked.
+    assert is_intact(report)
+    assert report.other_blobs == 1u64
+    assert report.definitions == 0u64
+    assert report.definition_bytes == 0u64
+    assert report.reachable == 0u64
+    assert report.orphans.len() == 0u64
+}
+
+test "a marked body that will not decode is refused, not skipped" {
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let lower_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let broken = "(bloodunison.def not-a-real-ref)"
+    let report = analyse(push_blob(no_blobs(), blob_from(broken)), no_refs(), scope_of(Vec.new<NamedRef>()), no_refs())
+    assert report.corrupt.len() == 1u64
+    assert report.corrupt[0].reason == "undecodable definition payload"
+    // Undecodable content is still definition bytes: it is charged to the
+    // definitions it was sealed as, so the size accounting stays honest.
+    assert report.definition_bytes == broken.len()
+    assert report.definitions == 0u64
+    // A truncated or malformed envelope is refused the same way, never read as an
+    // identity.
+    assert decode_definition(definition_marker()).is_err()
+    assert decode_definition("(bloodunison.def ${zeros}").is_err()
+    assert decode_definition("(bloodunison.def ${zeros} zz)").is_err()
+    assert decode_definition("(bloodunison.def ${zeros[0..63]} ${lower_a})").is_err()
+    match decode_definition("(bloodunison.def ${zeros} ${lower_a})") {
+        .Ok(edges) => {
+            assert edges.identity == zeros
+            assert edges.deps.len() == 1u64
+            assert edges.deps[0] == parse_ref_hex(lower_a)?
+        }
+        .Err(_) => assert false
+    }
+    // One spelling of a ref, so an envelope cannot smuggle a short or non-hex one
+    // through.
+    assert is_full_ref_hex(zeros)
+    assert !is_full_ref_hex(zeros[0..63])
+    assert !is_full_ref_hex(lower_a.replace("a", "g"))
+    assert ref_from_hex(zeros).is_some()
+    assert ref_from_hex("nope").is_none()
+}
+
+test "intact content no branch can reach is an orphan, sorted for a stable diff" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/store-report-orphans"
+        let kept = sealed(num_def(1))?
+        let first = sealed(num_def(2))?
+        let second = sealed(num_def(3))?
+        put_object(root, kept.body)?
+        put_object(root, first.body)?
+        put_object(root, second.body)?
+        put_ref(root, "main", "kept", kept.def_ref)?
+        let blobs = push_blob(push_blob(push_blob(no_blobs(), kept), first), second)
+        let scopes = scope_of(list_refs(root, "main")?)
+        let report = analyse(blobs.clone(), no_refs(), scopes, no_refs())
+        assert is_intact(report)
+        assert report.orphans.len() == 2u64
+        // Sorted by ref hex, so two runs diff to what changed, not what moved.
+        assert compare_ref_hex(ref_hex(report.orphans[0]), ref_hex(report.orphans[1])) == .Less
+        let text = render_report(report)
+        assert text.contains("orphans: 2")
+        assert text.contains("unreachable from any branch")
+        // Content a branch still points at is never an orphan.
+        let shielded = analyse(blobs, no_refs(), scopes, [first.def_ref])
+        assert shielded.orphans.len() == 1u64
+        assert !shielded.orphans.contains(first.def_ref)
+        assert shielded.orphans[0] == second.def_ref
+    }
+}
+
+test "a store with no branch roots reports no orphans rather than a lie" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/store-report-unrooted"
+        let lone = sealed(answer_def())?
+        put_object(root, lone.body)?
+        let report = analyse(push_blob(no_blobs(), lone), no_refs(), no_scopes(), no_refs())
+        assert !report.rooted
+        assert report.orphans.len() == 0u64
+        assert report.reachable == 0u64
+        assert report.definitions == 1u64
+        assert render_report(report).contains("orphans: not assessed")
+    }
+}
+
+test "an indexed ref the store cannot produce is its own kind of damage" {
+    let missing = name_ref("deleted-too-early")
+    let report = analyse(no_blobs(), [missing], no_scopes(), no_refs())
+    assert !is_intact(report)
+    assert report.blobs == 1u64
+    assert report.corrupt.len() == 1u64
+    assert report.corrupt[0].def_ref == missing
+    assert report.corrupt[0].reason == "indexed but absent from the store"
+    assert render_report(report).contains("corrupt ${ref_hex(missing)}: indexed but absent")
+}
+
+test "branch pointers are counted but never decoded, walked, or reclaimed" {
+    let branch = "main"
+    let pointer = "bloodunison.ns $branch 1 ref=deadbeef"
+    let blobs = Vec.new<Blob>()
+    blobs.push(Blob { def_ref: name_ref(branch), body: pointer.clone() })
+    let report = analyse(blobs, no_refs(), no_scopes(), pointer_branches([branch]))
+    // A pointer is a store fact: not a definition, not other content, and not
+    // damage, even though its bytes certainly do not hash to its name-derived ref.
+    assert is_intact(report)
+    assert report.blobs == 1u64
+    assert report.definitions == 0u64
+    assert report.other_blobs == 0u64
+    assert report.definition_bytes == 0u64
+    assert report.orphans.len() == 0u64
+}
+
+test "an unbound dep resolves to itself and a bound one through the branch" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/store-report-resolve"
+        let state = sealed(state_def())?
+        put_object(root, state.body)?
+        let blobs = push_blob(no_blobs(), state)
+        // Nothing named "State" on this branch: the dep is an absolute address for
+        // content the branch never names, so the definition is held but unreached.
+        let bare = analyse(blobs.clone(), no_refs(), scope_of(Vec.new<NamedRef>()), no_refs())
+        assert bare.reachable == 0u64
+        assert bare.orphans.len() == 1u64
+        assert bare.orphans[0] == state.def_ref
+        // Named on the branch, it resolves to the stored content and is reached
+        // from a pointer-free root set: the name itself is not a content ref.
+        put_ref(root, "main", "State", state.def_ref)?
+        let bound = analyse(blobs.clone(), no_refs(), scope_of(list_refs(root, "main")?), no_refs())
+        assert bound.reachable == 1u64
+        assert bound.orphans.len() == 0u64
+        // Two names for one piece of content: reached once, not twice.
+        put_ref(root, "main", "alias", state.def_ref)?
+        let aliased = analyse(blobs, no_refs(), scope_of(list_refs(root, "main")?), no_refs())
+        assert aliased.reachable == 1u64
+        assert aliased.orphans.len() == 0u64
+    }
+}
+
+test "the report and the store agree on where content lives" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/store-report-keys"
+        let state = sealed(state_def())?
+        put_object(root, state.body)?
+        assert get_object(root, state.def_ref)? == state.body
+        assert ref_hex(state.def_ref) == hash_to_hex(hash_str(state.body))
+        // A ref the branch binds but the store cannot produce is damage, not a
+        // hole in the walk: `branch_scope` reports the naming gap, the report
+        // names the missing content.
+        let ghosts = scope_of([named("State", name_ref("evicted"))])
+        let report = analyse(no_blobs(), [name_ref("evicted")], ghosts, no_refs())
+        assert !is_intact(report)
+        assert report.corrupt[0].reason == "indexed but absent from the store"
+        assert report.orphans.len() == 0u64
+    }
+}

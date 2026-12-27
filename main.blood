@@ -1,0 +1,322 @@
+namespace bloodunison
+
+/// Native CLI and JSON-RPC 2.0 stdio MCP server for bloodunison.
+/// Zero external deps — compiles to a single sub-5ms native Mach-O/ELF binary.
+priv fn format_value(v: Value) -> str {
+    match v {
+        Value.VInt(n) => "$n"
+        Value.VFloat(f) => f.clone()
+        Value.VText(s) => "\"$s\""
+        Value.VList(xs) => {
+            let parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < xs.len() {
+                parts.push(format_value(xs[i]))
+                i += 1
+            }
+            let inner = std.text.join(parts, " ")
+            "(list $inner)"
+        }
+        Value.VClosure { .. } => "<closure>"
+        Value.VBuiltin { name, .. } => "<builtin:$name>"
+        Value.VConstruct { ctor_ref, args } => {
+            let hx = short_ref_hex(ctor_ref)
+            "(#$hx ...${args.len()})"
+        }
+    }
+}
+
+pub fn eval_expr_text(expr: str) -> str {
+    let ctx = default_eval_ctx()
+    let tc = default_type_cache()
+    let cb = empty_codebase()
+    let surf = try {
+        parse_string(expr)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    let elab = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    let _ = try {
+        infer_term(elab.term, tc)?
+    } catch {
+        e => return "type error: ${describe_inference_error(e)}"
+    }
+    try {
+        format_value(eval_term(elab.term, empty_env(), cb)?)
+    } catch {
+        EvalError { message } => "eval error: $message"
+    }
+}
+
+pub fn type_expr_text(expr: str) -> str {
+    let ctx = default_eval_ctx()
+    let tc = default_type_cache()
+    let surf = try {
+        parse_string(expr)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    let elab = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    try {
+        pretty_print(infer_term(elab.term, tc)?)
+    } catch {
+        e => "type error: ${describe_inference_error(e)}"
+    }
+}
+
+pub fn hash_expr_text(expr: str) -> str {
+    let ctx = default_eval_ctx()
+    let tc = default_type_cache()
+    let surf = try {
+        parse_string(expr)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    let elab = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    let typ = try {
+        infer_term(elab.term, tc)?
+    } catch {
+        e => return "type error: ${describe_inference_error(e)}"
+    }
+    let def = Definition.TermDef { term: elab.term, typ: typ }
+    let r = DefinitionRef { hash: hash_of_definition(def) }
+    ref_hex(r)
+}
+
+pub fn format_expr_text(expr: str) -> str {
+    try {
+        format_source(expr)?
+    } catch {
+        ParseError { message, span } => "parse error at ${span.line}:${span.col}: $message"
+    }
+}
+
+pub fn handle_cli(args: Vec<str>) -> str {
+    if args.len() == 0 {
+        return "bloodunison 0.1.0 — usage: bloodunison <eval|type|hash|format> <expr> | bloodunison <repl|mcp>"
+    }
+    let cmd = args[0]
+    if cmd == "eval" && args.len() >= 2 {
+        return eval_expr_text(args[1])
+    }
+    if cmd == "type" && args.len() >= 2 {
+        return type_expr_text(args[1])
+    }
+    if cmd == "hash" && args.len() >= 2 {
+        return hash_expr_text(args[1])
+    }
+    if cmd == "format" && args.len() >= 2 {
+        return format_expr_text(args[1])
+    }
+    if cmd == "version" || cmd == "--version" {
+        return "bloodunison 0.1.0"
+    }
+    "unknown command: $cmd (expected eval|type|hash|format|repl|mcp|version)"
+}
+
+priv fn json_escape(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn mcp_ok_text(id_json: str, text: str) -> str {
+    let esc = json_escape(text)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":$esc}]}}"
+}
+
+priv fn mcp_error(id_json: str, code: i64, msg: str) -> str {
+    let esc = json_escape(msg)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":$esc}}"
+}
+
+/// Handle one line-delimited JSON-RPC 2.0 MCP request; returns Option<str> (None for notifications).
+pub fn handle_mcp_line(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let id_json = try {
+        if cur.opt_field("id")? is .Some(id_c) {
+            let id_raw = id_c.raw()?
+            std.text.from_utf8_slice(id_raw)?
+        } else {
+            ""
+        }
+    } catch {
+        _ => "null"
+    }
+    let method = try {
+        cur.str_or("method", "")?
+    } catch {
+        _ => return .Some(mcp_error("null", -32700, "invalid JSON-RPC request"))
+    }
+    // Notification (no id) -> no response
+    if id_json.is_empty() {
+        return .None
+    }
+    if method == "initialize" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodunison\",\"version\":\"0.1.0\"}}}")
+    }
+    if method == "tools/list" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":[{\"name\":\"eval\",\"description\":\"Typecheck and evaluate a bloodunison S-expression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"type\",\"description\":\"Infer the Hindley-Milner type of a bloodunison expression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"hash\",\"description\":\"Compute canonical Gleamunison-compatible SHA-256 content hash\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"format\",\"description\":\"Format bloodunison S-expression source (72-col, comment-preserving)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"sandbox_admit\",\"description\":\"Validate an execution profile against SandboxPolicy\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"}},\"required\":[\"profile\"]}}]}}")
+    }
+    if method == "tools/call" {
+        let params_opt = try { cur.opt_field("params")? } catch { _ => .None }
+        if params_opt is .Some(pcur) {
+            let tname = try { pcur.str_or("name", "")? } catch { _ => "" }
+            let args_opt = try { pcur.opt_field("arguments")? } catch { _ => .None }
+            if args_opt is .Some(acur) {
+                if tname == "eval" {
+                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    return .Some(mcp_ok_text(id_json, eval_expr_text(expr)))
+                }
+                if tname == "type" {
+                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    return .Some(mcp_ok_text(id_json, type_expr_text(expr)))
+                }
+                if tname == "hash" {
+                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    return .Some(mcp_ok_text(id_json, hash_expr_text(expr)))
+                }
+                if tname == "format" {
+                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    return .Some(mcp_ok_text(id_json, format_expr_text(expr)))
+                }
+                if tname == "sandbox_admit" {
+                    let prof = try { acur.str_or("profile", "")? } catch { _ => "" }
+                    let msg = match admit_profile(prof) {
+                        .Ok(p) => "admitted: ${profile_name(p)}"
+                        .Err(r) => "refused: $r"
+                    }
+                    return .Some(mcp_ok_text(id_json, msg))
+                }
+            }
+            return .Some(mcp_error(id_json, -32602, "unknown tool or missing arguments: $tname"))
+        }
+        return .Some(mcp_error(id_json, -32602, "missing params"))
+    }
+    .Some(mcp_error(id_json, -32601, "method not found: $method"))
+}
+
+priv fn run_mcp_stdio() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let all = std.sys.Stdio.read_all_bytes(16777216)?
+    let text = all.to_str()?
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if handle_mcp_line(lines[i]) is .Some(resp) {
+            let line_out = "$resp\n"
+            let out_bytes = std.bytes.of_str(line_out)
+            std.sys.Stdio.write_out(out_bytes.view_of())?
+        }
+        i += 1
+    }
+}
+
+priv fn run_repl_stdio() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let all = std.sys.Stdio.read_all_bytes(16777216)?
+    let text = all.to_str()?
+    let lines = text.lines()
+    let state = new_repl()
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if !trimmed.is_empty() {
+            let res = repl_eval_line(mut state, trimmed)
+            let line_out = "$res\n"
+            let out_bytes = std.bytes.of_str(line_out)
+            std.sys.Stdio.write_out(out_bytes.view_of())?
+        }
+        i += 1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "mcp" {
+            try {
+                run_mcp_stdio()?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        } else if args.len() >= 1 && args[0] == "repl" {
+            try {
+                run_repl_stdio()?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        } else {
+            let out = match ucli_dispatch(args.clone()) {
+                .Some(.Ok(body)) => body
+                .Some(.Err(err)) => "error: $err"
+                .None => handle_cli(args)
+            }
+            let line = "$out\n"
+            let bs = std.bytes.of_str(line)
+            try {
+                std.sys.Stdio.write_out(bs.view_of())?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        }
+    }
+}
+
+test "CLI eval, type, and hash subcommands work end-to-end" {
+    let a1 = Vec.new<str>()
+    a1.push("eval")
+    a1.push("(+ 20 22)")
+    assert handle_cli(a1) == "42"
+
+    let a2 = Vec.new<str>()
+    a2.push("type")
+    a2.push("(+ 20 22)")
+    assert handle_cli(a2) == "Int"
+
+    let a3 = Vec.new<str>()
+    a3.push("hash")
+    a3.push("42")
+    let expected = ref_hex(DefinitionRef {
+        hash: hash_of_definition(Definition.TermDef {
+            term: Term.Int(42)
+            typ: Type.Builtin(BuiltinType.IntType)
+        })
+    })
+    assert handle_cli(a3) == expected
+}
+
+test "MCP stdio JSON-RPC handles initialize, tools/list, and tools/call" {
+    if handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") is .Some(r1) {
+        assert r1.contains("\"name\":\"bloodunison\"")
+    } else {
+        assert false
+    }
+    if handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") is .Some(r2) {
+        assert r2.contains("\"sandbox_admit\"")
+    } else {
+        assert false
+    }
+    if handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"expr\":\"((lam (x y) (+ x y)) 19 23)\"}}}") is .Some(r3) {
+        assert r3.contains("\"text\":\"42\"")
+    } else {
+        assert false
+    }
+    assert handle_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == .None
+}

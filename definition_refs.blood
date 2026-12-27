@@ -1,0 +1,446 @@
+namespace bloodunison
+
+/// Every content ref a definition mentions.
+///
+/// The store is a graph keyed by ref, so loading one definition honestly means
+/// loading what it points at first. This module is that edge list and nothing
+/// else: no I/O, no ordering policy, no notion of what "loaded" means. Ordering
+/// belongs to the caller that walks the closure.
+///
+/// Port of gleamunison/definition_refs.gleam. Gleam's `list.flat_map` becomes
+/// `mut out` accumulator loops (Blood has no list comprehension); visit order
+/// matches the original, and `list.unique` is `dedupe` — first-seen order kept.
+pub fn refs_of_definition(definition: Definition) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    match definition {
+        Definition.TermDef { term, typ } => {
+            collect_term(term, mut out)
+            collect_type(typ, mut out)
+        }
+        Definition.TypeDef(decl) => {
+            match decl {
+                TypeDeclaration.Structural { constructors, .. } => collect_constructors(constructors, mut out),
+                TypeDeclaration.Unique { constructors, .. } => collect_constructors(constructors, mut out),
+            }
+        }
+        Definition.AbilityDecl(decl) => collect_operations(decl.operations, mut out),
+    }
+    dedupe(out)
+}
+
+/// First-seen-order unique: the shape of Gleam's `list.unique`.
+priv fn dedupe(items: Vec<DefinitionRef>) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < items.len() {
+        let r = items[i].clone()
+        if !out.contains(r.clone()) {
+            out.push(r)
+        }
+        i += 1
+    }
+    out
+}
+
+fn refs_of_term(term: Term) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    collect_term(term, mut out)
+    out
+}
+
+priv fn collect_term(term: Term, mut out: Vec<DefinitionRef>) {
+    match term {
+        Term.RefTo(ref) => out.push(ref.clone())
+        Term.LocalVarRef(_) => ()
+        Term.Int(_) => ()
+        Term.Float(_) => ()
+        Term.Text(_) => ()
+        Term.Hole => ()
+        Term.List(terms) => {
+            let i: u64 = 0
+            while i < terms.len() {
+                collect_term(terms[i], mut out)
+                i += 1
+            }
+        }
+        Term.Lambda { body, .. } => collect_term(body, mut out)
+        Term.Apply { function, arg } => {
+            collect_term(function, mut out)
+            collect_term(arg, mut out)
+        }
+        Term.Let { value, body, .. } => {
+            collect_term(value, mut out)
+            collect_term(body, mut out)
+        }
+        Term.Match { scrutinee, cases } => {
+            collect_term(scrutinee, mut out)
+            let i: u64 = 0
+            while i < cases.len() {
+                collect_case(cases[i], mut out)
+                i += 1
+            }
+        }
+        Term.Do { ability, args, .. } => {
+            out.push(ability.clone())
+            let i: u64 = 0
+            while i < args.len() {
+                collect_term(args[i], mut out)
+                i += 1
+            }
+        }
+        Term.Handle { computation, handler, ability } => {
+            out.push(ability.clone())
+            collect_term(computation, mut out)
+            collect_term(handler, mut out)
+        }
+        Term.Construct { ctor_ref, args } => {
+            out.push(ctor_ref.clone())
+            let i: u64 = 0
+            while i < args.len() {
+                collect_term(args[i], mut out)
+                i += 1
+            }
+        }
+        Term.Use { call, body, .. } => {
+            collect_term(call, mut out)
+            collect_term(body, mut out)
+        }
+        Term.Located { inner, .. } => collect_term(inner, mut out)
+    }
+}
+
+priv fn collect_case(case_: Case, mut out: Vec<DefinitionRef>) {
+    collect_pattern(case_.pattern, mut out)
+    match case_.guard {
+        .Some(term) => collect_term(term, mut out),
+        .None => (),
+    }
+    collect_term(case_.body, mut out)
+}
+
+priv fn collect_pattern(pattern: Pattern, mut out: Vec<DefinitionRef>) {
+    match pattern {
+        Pattern.PatVar(_) => ()
+        Pattern.PatInt(_) => ()
+        Pattern.PatText(_) => ()
+        Pattern.PatCons { .. } => ()
+        Pattern.PatEmptyList => ()
+        Pattern.PatAs { inner, .. } => collect_pattern(inner, mut out)
+        Pattern.PatConstructor { ctor_ref, args } => {
+            out.push(ctor_ref.clone())
+            let i: u64 = 0
+            while i < args.len() {
+                collect_pattern(args[i], mut out)
+                i += 1
+            }
+        }
+    }
+}
+
+fn refs_of_type(typ: Type) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    collect_type(typ, mut out)
+    out
+}
+
+priv fn collect_type(typ: Type, mut out: Vec<DefinitionRef>) {
+    match typ {
+        Type.TypeVar(_) => ()
+        Type.AbilityVar(_) => ()
+        Type.Builtin(_) => ()
+        Type.Fn { params, result, reqs } => {
+            let i: u64 = 0
+            while i < params.len() {
+                collect_type(params[i], mut out)
+                i += 1
+            }
+            collect_type(result, mut out)
+            collect_requirement(reqs, mut out)
+        }
+        Type.App { name, args } => {
+            out.push(name.clone())
+            let i: u64 = 0
+            while i < args.len() {
+                collect_type(args[i], mut out)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn collect_requirement(requirement: Requirement, mut out: Vec<DefinitionRef>) {
+    let i: u64 = 0
+    while i < requirement.abilities.len() {
+        match requirement.abilities[i] {
+            ReqElement.Concrete(ability) => out.push(ability.decl.clone()),
+            ReqElement.ReqVar(_) => ()
+        }
+        i += 1
+    }
+}
+
+priv fn collect_type_ref(type_ref: TypeRef, mut out: Vec<DefinitionRef>) {
+    match type_ref {
+        TypeRef.TypeRefVar(_) => ()
+        TypeRef.TypeRefBuiltin(_) => ()
+        TypeRef.TypeCon(ref) => out.push(ref.clone()),
+    }
+}
+
+priv fn collect_constructors(constructors: Vec<Constructor>, mut out: Vec<DefinitionRef>) {
+    let i: u64 = 0
+    while i < constructors.len() {
+        let args = constructors[i].args
+        let j: u64 = 0
+        while j < args.len() {
+            collect_type_ref(args[j], mut out)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn collect_operations(operations: Vec<Operation>, mut out: Vec<DefinitionRef>) {
+    let i: u64 = 0
+    while i < operations.len() {
+        let inputs = operations[i].inputs
+        let j: u64 = 0
+        while j < inputs.len() {
+            collect_type_ref(inputs[j], mut out)
+            j += 1
+        }
+        collect_type_ref(operations[i].output, mut out)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "definition_refs: term definition collects term then type refs" {
+    let f = name_ref("inc")
+    let a = name_ref("arg")
+    let ty = name_ref("Nat")
+    let term = Term.Apply { function: Term.RefTo(f), arg: Term.RefTo(a) }
+    let typ = Type.App { name: ty, args: Vec.new<Type>() }
+    let refs = refs_of_definition(Definition.TermDef { term: term, typ: typ })
+    assert refs.len() == 3
+    assert refs[0] == f
+    assert refs[1] == a
+    assert refs[2] == ty
+}
+
+test "definition_refs: primitive terms mention nothing" {
+    assert refs_of_term(Term.Int(1)).len() == 0
+    assert refs_of_term(Term.Hole).len() == 0
+    assert refs_of_term(Term.LocalVarRef(LocalVar { index: 3 })).len() == 0
+}
+
+test "definition_refs: Located unwraps to the inner term's refs" {
+    let f = name_ref("f")
+    let located = Term.Located { inner: Term.RefTo(f), span: Span { line: 1, col: 1 } }
+    let refs = refs_of_term(located)
+    assert refs.len() == 1
+    assert refs[0] == f
+}
+
+test "definition_refs: match collects scrutinee, pattern ctor, guard, body" {
+    let scrutinee = name_ref("scrut")
+    let ctor = name_ref("Some")
+    let guard_fn = name_ref("ok")
+    let body_ref = name_ref("answer")
+    let pargs = Vec.new<Pattern>()
+    pargs.push(Pattern.PatVar(LocalVar { index: 0 }))
+    let cases = Vec.new<Case>()
+    cases.push(Case {
+        pattern: Pattern.PatConstructor { ctor_ref: ctor, args: pargs }
+        guard: .Some(Term.RefTo(guard_fn))
+        body: Term.RefTo(body_ref)
+    })
+    let refs = refs_of_term(Term.Match { scrutinee: Term.RefTo(scrutinee), cases: cases })
+    assert refs.len() == 4
+    assert refs[0] == scrutinee
+    assert refs[1] == ctor
+    assert refs[2] == guard_fn
+    assert refs[3] == body_ref
+}
+
+test "definition_refs: nested patterns recurse and PatAs passes through" {
+    let inner_ctor = name_ref("Pair")
+    let outer_ctor = name_ref("Wrap")
+    let inner_pat = Pattern.PatConstructor { ctor_ref: inner_ctor, args: Vec.new<Pattern>() }
+    let outer_args = Vec.new<Pattern>()
+    outer_args.push(Pattern.PatAs { bound: LocalVar { index: 0 }, inner: inner_pat })
+    let pattern = Pattern.PatConstructor { ctor_ref: outer_ctor, args: outer_args }
+    let out = Vec.new<DefinitionRef>()
+    collect_pattern(pattern, mut out)
+    assert out.len() == 2
+    assert out[0] == outer_ctor
+    assert out[1] == inner_ctor
+}
+
+test "definition_refs: Do and Handle lead with the ability ref" {
+    let ability = name_ref("Console")
+    let msg = name_ref("msg")
+    let args = Vec.new<Term>()
+    args.push(Term.RefTo(msg))
+    let do_refs = refs_of_term(Term.Do {
+        ability: ability
+        operation: LocalVar { index: 1 }
+        args: args
+    })
+    assert do_refs.len() == 2
+    assert do_refs[0] == ability
+    assert do_refs[1] == msg
+
+    let handled_ability = name_ref("State")
+    let handled = refs_of_term(Term.Handle {
+        computation: Term.RefTo(name_ref("comp"))
+        handler: Term.RefTo(name_ref("handler"))
+        ability: handled_ability
+    })
+    assert handled.len() == 3
+    assert handled[0] == handled_ability
+    assert handled[1] == name_ref("comp")
+    assert handled[2] == name_ref("handler")
+}
+
+test "definition_refs: Let and Use see value/call before body" {
+    let a = name_ref("a")
+    let b = name_ref("b")
+    let let_refs = refs_of_term(Term.Let {
+        binder: LocalVar { index: 0 }
+        value: Term.RefTo(a)
+        body: Term.RefTo(b)
+    })
+    assert let_refs.len() == 2
+    assert let_refs[0] == a
+    assert let_refs[1] == b
+    let use_refs = refs_of_term(Term.Use {
+        binder: LocalVar { index: 0 }
+        call: Term.RefTo(a)
+        body: Term.RefTo(b)
+    })
+    assert use_refs.len() == 2
+    assert use_refs[0] == a
+    assert use_refs[1] == b
+}
+
+test "definition_refs: Construct leads with the constructor ref" {
+    let ctor = name_ref("Cons")
+    let head = name_ref("head")
+    let args = Vec.new<Term>()
+    args.push(Term.RefTo(head))
+    let refs = refs_of_term(Term.Construct { ctor_ref: ctor, args: args })
+    assert refs.len() == 2
+    assert refs[0] == ctor
+    assert refs[1] == head
+}
+
+test "definition_refs: Fn type walks params, result, then requirement abilities" {
+    let p = name_ref("P")
+    let r = name_ref("R")
+    let ability = name_ref("IO")
+    let params = Vec.new<Type>()
+    params.push(Type.App { name: p, args: Vec.new<Type>() })
+    let els = Vec.new<ReqElement>()
+    els.push(ReqElement.ReqVar(0))
+    els.push(ReqElement.Concrete(AbilityRef { decl: ability }))
+    let typ = Type.Fn {
+        params: params
+        result: Type.App { name: r, args: Vec.new<Type>() }
+        reqs: Requirement { abilities: els }
+    }
+    let refs = refs_of_type(typ)
+    assert refs.len() == 3
+    assert refs[0] == p
+    assert refs[1] == r
+    assert refs[2] == ability
+}
+
+test "definition_refs: structural type definition walks constructor arg type refs" {
+    let arg_ty = name_ref("Widget")
+    let ctor_args = Vec.new<TypeRef>()
+    ctor_args.push(TypeRef.TypeRefVar(LocalVar { index: 0 }))
+    ctor_args.push(TypeRef.TypeRefBuiltin(BuiltinType.ListType))
+    ctor_args.push(TypeRef.TypeCon(arg_ty))
+    let ctors = Vec.new<Constructor>()
+    ctors.push(Constructor { name: LocalVar { index: 1 }, args: ctor_args })
+    let decl = TypeDeclaration.Structural {
+        name: LocalVar { index: 1 }
+        parameters: Vec.new<LocalVar>()
+        constructors: ctors
+    }
+    let refs = refs_of_definition(Definition.TypeDef(decl))
+    assert refs.len() == 1
+    assert refs[0] == arg_ty
+}
+
+test "definition_refs: unique type definition walks constructor arg type refs too" {
+    let arg_ty = name_ref("Gadget")
+    let ctor_args = Vec.new<TypeRef>()
+    ctor_args.push(TypeRef.TypeCon(arg_ty))
+    let ctors = Vec.new<Constructor>()
+    ctors.push(Constructor { name: LocalVar { index: 0 }, args: ctor_args })
+    let decl = TypeDeclaration.Unique {
+        name: LocalVar { index: 0 }
+        guid: "2f1c0d9e-0000-0000-0000-000000000000"
+        parameters: Vec.new<LocalVar>()
+        constructors: ctors
+    }
+    let refs = refs_of_definition(Definition.TypeDef(decl))
+    assert refs.len() == 1
+    assert refs[0] == arg_ty
+}
+
+test "definition_refs: ability declaration walks operation inputs then output" {
+    let a = name_ref("A")
+    let b = name_ref("B")
+    let inputs = Vec.new<TypeRef>()
+    inputs.push(TypeRef.TypeCon(a))
+    let ops = Vec.new<Operation>()
+    ops.push(Operation { name: LocalVar { index: 0 }, inputs: inputs, output: TypeRef.TypeCon(b) })
+    // Second op repeats both refs; dedupe at the definition seam drops them.
+    let rep = Vec.new<TypeRef>()
+    rep.push(TypeRef.TypeCon(a))
+    ops.push(Operation { name: LocalVar { index: 1 }, inputs: rep, output: TypeRef.TypeCon(b) })
+    let decl = AbilityDeclaration { name: LocalVar { index: 0 }, operations: ops }
+    let refs = refs_of_definition(Definition.AbilityDecl(decl))
+    assert refs.len() == 2
+    assert refs[0] == a
+    assert refs[1] == b
+}
+
+test "definition_refs: duplicate refs collapse to first-seen order" {
+    let x = name_ref("x")
+    let y = name_ref("y")
+    let items = Vec.new<Term>()
+    items.push(Term.RefTo(y))
+    items.push(Term.RefTo(x))
+    items.push(Term.RefTo(y))
+    let term = Term.List(items)
+    // refs_of_term does not dedupe — dedupe lives at the definition seam.
+    let refs = refs_of_term(term)
+    assert refs.len() == 3
+    assert refs[0] == y
+    assert refs[1] == x
+    assert refs[2] == y
+
+    let unique = refs_of_definition(Definition.TermDef {
+        term: term
+        typ: Type.Builtin(BuiltinType.IntType)
+    })
+    assert unique.len() == 2
+    assert unique[0] == y
+    assert unique[1] == x
+}
+
+test "definition_refs: empty requirements contribute no refs" {
+    let typ = Type.Fn {
+        params: Vec.new<Type>()
+        result: Type.Builtin(BuiltinType.IntType)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    assert refs_of_type(typ).len() == 0
+}

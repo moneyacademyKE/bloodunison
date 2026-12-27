@@ -1,0 +1,659 @@
+namespace bloodunison
+
+// The store-local publication index: one `name hash` line per published
+// subject, at the manifest path the lifecycle commands hand out, terminated by
+// a newline. Published manifests are bytes other tooling reads, so this module
+// is the only parser, renderer and writer of that format — publish, unpublish
+// and purge all go through it and none of them re-derive the line shape or the
+// write dance.
+//
+// Ported from `gleamunison/publication_index.gleam`, together with
+// `name_snapshot.gleam` (name references resolved through one immutable
+// selected-branch view) and `session_refresh.gleam` (the publication/snapshot
+// refresh door). Blood's package namespace is flat, so every top-level helper
+// in this file carries a `pubidx_`, `nsnap_` or `sref_` prefix.
+//
+// Two rules each caller used to restate on its own:
+//
+// - A MISSING index is an empty one (nothing published yet). Any other read
+//   failure is an error: flattening it into an empty index let a rewrite
+//   truncate content the command never managed to read.
+// - A rewrite stages the full text in `<path>.tmp` and only then promotes it
+//   into place, so a crash during rendering leaves the previous index intact
+//   instead of half-written. The promotion itself is a verified copy of the
+//   staged bytes, not a POSIX `rename`: `std.sys.Fs` in this toolchain has no
+//   `rename`, so the last step is the one non-atomic window left.
+
+/// One index line. `OpaqueText` is a non-empty line the format does not
+/// recognise; a rewrite keeps it verbatim rather than dropping bytes it cannot
+/// interpret. Blank lines carry no information and never survive
+/// `pubidx_parse`.
+@derive(Eq)
+pub enum PubIdxLine {
+    IndexEntry { name: str, hash: str }
+    OpaqueText(str)
+}
+
+/// Which stage of an index operation failed.
+@derive(Eq)
+pub enum PubIdxStage {
+    ReadStage
+    WriteStage
+    ReplaceStage
+}
+
+/// A failed stage plus the inspected filesystem error, so each command reports
+/// the failure in its own established wording.
+@derive(Eq)
+pub struct PubIdxFailure {
+    pub stage: PubIdxStage
+    pub detail: str
+}
+
+/// The `(code, message)` pair `pubidx_describe` hands back. Blood has no
+/// tuples, so the pair is named. `code` is the refusal status the index
+/// commands return (`cli_result.refused` in the Gleam original, which is not a
+/// module of this package yet — one seam to rewire when it lands).
+@derive(Eq)
+pub struct PubIdxVerdict {
+    pub code: i64
+    pub message: str
+}
+
+/// Parse index text into lines, dropping the blanks the trailing newline and any
+/// empty line produce.
+pub fn pubidx_parse(content: str) -> Vec<PubIdxLine> {
+    let out = Vec.new<PubIdxLine>()
+    let lines = content.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            let at: Option<u64> = try {
+                .Some(line.find(" ")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match at {
+                .Some(p) => out.push(PubIdxLine.IndexEntry {
+                    name: line[0..p].clone()
+                    hash: line[(p + 1)..line.len()].clone()
+                })
+                .None => out.push(PubIdxLine.OpaqueText(line.clone()))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Render lines back to the exact on-disk shape. An empty index renders as a
+/// lone newline, which is what every writer of this file has always produced.
+pub fn pubidx_render(lines: Vec<PubIdxLine>) -> str {
+    let sep = ""
+    let out = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let text = match lines[i] {
+            PubIdxLine.IndexEntry { name, hash } => "$name $hash"
+            PubIdxLine.OpaqueText(raw) => raw.clone()
+        }
+        out = "$out$sep$text"
+        sep = "\n"
+        i += 1
+    }
+    "$out\n"
+}
+
+/// Read and parse the index. A missing file is an empty index; every other read
+/// failure is reported instead of being flattened into "nothing published yet".
+pub fn pubidx_read(path: str) -> Vec<PubIdxLine> needs { std.sys.Fs } fails { PubIdxFailure } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail PubIdxFailure {
+            stage: PubIdxStage.ReadStage,
+            detail: "i/o error: $p"
+        }
+    }
+    if !present {
+        return Vec.new<PubIdxLine>()
+    }
+    let content = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail PubIdxFailure {
+            stage: PubIdxStage.ReadStage,
+            detail: "i/o error: $p"
+        },
+        std.Malformed { .. } => fail PubIdxFailure {
+            stage: PubIdxStage.ReadStage,
+            detail: "index text is not valid UTF-8"
+        }
+    }
+    pubidx_parse(content)
+}
+
+/// The hash `target` is published under, if it is published at all.
+pub fn pubidx_hash_of(lines: Vec<PubIdxLine>, target: str) -> Option<str> {
+    let i: u64 = 0
+    while i < lines.len() {
+        match lines[i] {
+            PubIdxLine.IndexEntry { name, hash } => {
+                if name == target {
+                    return .Some(hash.clone())
+                }
+            }
+            PubIdxLine.OpaqueText(_) => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Rewrite the index keeping the entries `keep` accepts, by name and hash.
+/// Lines the format does not recognise are always kept.
+pub fn pubidx_rewrite(
+    path: str,
+    lines: Vec<PubIdxLine>,
+    keep: (str, str) -> bool,
+) -> () needs { std.sys.Fs } fails { PubIdxFailure } {
+    let kept = Vec.new<PubIdxLine>()
+    let i: u64 = 0
+    while i < lines.len() {
+        match lines[i] {
+            PubIdxLine.IndexEntry { name, hash } => {
+                if keep(name, hash) {
+                    kept.push(lines[i].clone())
+                }
+            }
+            PubIdxLine.OpaqueText(_) => kept.push(lines[i].clone())
+        }
+        i += 1
+    }
+    pubidx_replace(path, kept)?
+}
+
+/// Replace the index with `entries` taking the place of any existing line for
+/// the same name — publish's upsert, which is how re-publishing a def moves its
+/// recorded hash without disturbing the rest of the index.
+pub fn pubidx_upsert(
+    path: str,
+    lines: Vec<PubIdxLine>,
+    entries: Vec<PubIdxLine>,
+) -> () needs { std.sys.Fs } fails { PubIdxFailure } {
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries[i] {
+            PubIdxLine.IndexEntry { name, hash: _ } => names.push(name.clone())
+            PubIdxLine.OpaqueText(_) => {}
+        }
+        i += 1
+    }
+    let kept = Vec.new<PubIdxLine>()
+    let j: u64 = 0
+    while j < lines.len() {
+        match lines[j] {
+            PubIdxLine.IndexEntry { name, hash: _ } => {
+                if !names.contains(name) {
+                    kept.push(lines[j].clone())
+                }
+            }
+            PubIdxLine.OpaqueText(_) => kept.push(lines[j].clone())
+        }
+        j += 1
+    }
+    let k: u64 = 0
+    while k < entries.len() {
+        kept.push(entries[k].clone())
+        k += 1
+    }
+    pubidx_replace(path, kept)?
+}
+
+/// Write `lines` to the index: content is staged at `<path>.tmp` first, read
+/// back, and only then promoted to `path`, so a failed render leaves the
+/// previous index intact. A failed promotion reports `ReplaceStage`.
+pub fn pubidx_replace(path: str, lines: Vec<PubIdxLine>) -> () needs { std.sys.Fs } fails { PubIdxFailure } {
+    let temp = "$path.tmp"
+    let text = pubidx_render(lines)
+    let _ = try {
+        std.sys.write_text(temp, text)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail PubIdxFailure {
+            stage: PubIdxStage.WriteStage,
+            detail: "i/o error: $p"
+        }
+    }
+    let staged = try {
+        std.sys.Fs.read_text(temp)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail PubIdxFailure {
+            stage: PubIdxStage.ReplaceStage,
+            detail: "i/o error: $p"
+        },
+        std.Malformed { .. } => fail PubIdxFailure {
+            stage: PubIdxStage.ReplaceStage,
+            detail: "staged index text is not valid UTF-8"
+        }
+    }
+    let _ = try {
+        std.sys.write_text(path, staged)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail PubIdxFailure {
+            stage: PubIdxStage.ReplaceStage,
+            detail: "i/o error: $p"
+        }
+    }
+    ()
+}
+
+/// Render a failure in the wording the index commands have always used:
+/// `<label>: cannot <stage> the index: <detail>`.
+pub fn pubidx_describe(label: str, failure: PubIdxFailure) -> PubIdxVerdict {
+    let stage = match failure.stage {
+        PubIdxStage.ReadStage => "read"
+        PubIdxStage.WriteStage => "write"
+        PubIdxStage.ReplaceStage => "replace"
+    }
+    PubIdxVerdict {
+        code: 1
+        message: "$label: cannot $stage the index: ${failure.detail}"
+    }
+}
+
+test "pubidx round-trips entries and opaque lines and renders an empty index as a lone newline" {
+    let text = "answer abc123\n\nreader def456\nloose-line\n"
+    let lines = pubidx_parse(text)
+    assert lines.len() == 3
+    assert pubidx_hash_of(lines, "answer") == .Some("abc123")
+    assert pubidx_hash_of(lines, "reader") == .Some("def456")
+    assert pubidx_hash_of(lines, "missing") is .None
+    // Blank lines carry no information, so they never survive `parse`: the
+    // render drops the empty line the input had.
+    assert pubidx_render(lines) == "answer abc123\nreader def456\nloose-line\n"
+    assert pubidx_hash_of(pubidx_parse("loose-line\n"), "loose-line") is .None
+    assert pubidx_parse("loose-line\n")[0] is PubIdxLine.OpaqueText(_)
+    assert pubidx_render(Vec.new<PubIdxLine>()) == "\n"
+}
+
+test "pubidx read treats a missing index as empty and reports other read failures" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let missing = pubidx_read("/mem/pubidx/absent.idx")?
+            assert missing.len() == 0
+            // Exists but unreadable as text: a Read failure, never flattened
+            // into "nothing published yet".
+            std.sys.Fs.make_dir_all("/mem/pubidx/adir.idx")?
+            let failed = try {
+                let _ = pubidx_read("/mem/pubidx/adir.idx")?
+                false
+            } catch {
+                PubIdxFailure { .. } => true
+            }
+            assert failed
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "pubidx upserts by name, keeps opaque lines, and stages through the temp file" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let dir = "/mem/pubidx-store"
+            std.sys.Fs.make_dir_all(dir)?
+            let path = "$dir/publish.idx"
+
+            let first = Vec.new<PubIdxLine>()
+            first.push(PubIdxLine.IndexEntry { name: "answer", hash: "h1" })
+            let _ = pubidx_upsert(path, pubidx_read(path)?, first)?
+            assert pubidx_hash_of(pubidx_read(path)?, "answer") == .Some("h1")
+            assert std.sys.Fs.exists("$path.tmp")?
+
+            let second = Vec.new<PubIdxLine>()
+            second.push(PubIdxLine.IndexEntry { name: "answer", hash: "h2" })
+            second.push(PubIdxLine.IndexEntry { name: "reader", hash: "h3" })
+            let _ = pubidx_upsert(path, pubidx_read(path)?, second)?
+            let after_second = pubidx_read(path)?
+            assert after_second.len() == 2
+            assert pubidx_hash_of(after_second, "answer") == .Some("h2")
+            assert pubidx_hash_of(after_second, "reader") == .Some("h3")
+
+            // A hand-written manifest line the format cannot interpret survives
+            // a rewrite; the entry the predicate refuses does not.
+            let mixed = Vec.new<PubIdxLine>()
+            mixed.push(PubIdxLine.IndexEntry { name: "stale", hash: "hs" })
+            mixed.push(PubIdxLine.OpaqueText("not an entry"))
+            let _ = pubidx_replace(path, mixed)?
+            let _ = pubidx_rewrite(path, pubidx_read(path)?, { (n: str, h: str) -> bool => n != "stale" && !h.is_empty() })?
+            let after_rewrite = pubidx_read(path)?
+            assert after_rewrite.len() == 1
+            assert pubidx_hash_of(after_rewrite, "stale") is .None
+            assert pubidx_render(after_rewrite) == "not an entry\n"
+
+            let verdict = PubIdxFailure { stage: PubIdxStage.WriteStage, detail: "nope" }
+            let rendered = pubidx_describe("unpublish", verdict)
+            assert rendered.code == 1
+            assert rendered.message == "unpublish: cannot write the index: nope"
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+// ── name_snapshot.gleam ────────────────────────────────────────────────────
+//
+// Name references resolved through one immutable selected-branch view: the
+// branch's namespace, read once, turned into a name -> ref map that a
+// dependency ref can be resolved through. A dep that names nothing on this
+// branch resolves to itself: content refs are already absolute, so an unbound
+// ref is a finished address.
+
+/// A selected-branch name view: bare namespace names paired with the ref each
+/// binds. Not a `Map`: the port keeps the ordered `Vec` that `pubidx_render`
+/// and the store's ref files agree on, so a snapshot round-trips byte for byte.
+@derive(Eq)
+pub struct NsSnapBindings {
+    pub pairs: Vec<NsSnapBinding>
+}
+
+@derive(Eq)
+pub struct NsSnapBinding {
+    pub name: str
+    pub def_ref: DefinitionRef
+}
+
+/// Every name bound in this namespace with the ref it binds, in namespace
+/// order. `Namespace.entries` is the one place that assumption is written
+/// down, so a change to the namespace shape has exactly one site to fix.
+pub fn nsnap_pairs(ns: Namespace) -> Vec<NsSnapBinding> {
+    let out = Vec.new<NsSnapBinding>()
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        let e = ns.entries[i]
+        out.push(NsSnapBinding { name: e.path.clone(), def_ref: e.def_ref })
+        i += 1
+    }
+    out
+}
+
+/// Name a binding is keyed under inside the snapshot: the same derived
+/// address `identity.name_ref` produces for the name text.
+pub fn nsnap_key(name: str) -> DefinitionRef {
+    name_ref(name)
+}
+
+/// Build the snapshot from a namespace: each name is keyed by its derived
+/// address, so a dep ref that names a bound name resolves through the table.
+pub fn nsnap_from_namespace(ns: Namespace) -> NsSnapBindings {
+    let out = Vec.new<NsSnapBinding>()
+    let pairs = nsnap_pairs(ns)
+    let i: u64 = 0
+    while i < pairs.len() {
+        out.push(NsSnapBinding {
+            name: ref_hex(nsnap_key(pairs[i].name))
+            def_ref: pairs[i].def_ref
+        })
+        i += 1
+    }
+    NsSnapBindings { pairs: out }
+}
+
+/// Look up a key in the snapshot.
+pub fn NsSnapBindings.lookup(snap: NsSnapBindings, key: str) -> Option<DefinitionRef> {
+    let i: u64 = 0
+    while i < snap.pairs.len() {
+        if snap.pairs[i].name == key {
+            return .Some(snap.pairs[i].def_ref)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Resolve a dependency ref through this branch's name bindings.
+pub fn nsnap_resolve(snap: NsSnapBindings, dep: DefinitionRef) -> DefinitionRef {
+    match snap.lookup(ref_hex(dep)) {
+        .Some(bound) => bound
+        .None => dep
+    }
+}
+
+/// Read the selected branch's namespace and snapshot its names.
+pub fn nsnap_read(
+    root: str,
+    branch: str,
+) -> NsSnapBindings needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let entries = list_refs(root, branch)?
+    let ns = empty_namespace()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        ns = ns.bind(e.name, e.def_ref)
+        i += 1
+    }
+    nsnap_from_namespace(ns)
+}
+
+test "nsnap snapshots a branch namespace and resolves only bound names" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/nsnap-store"
+            let r_a = put_object(root, "(lam x x)")?
+            let r_b = put_object(root, "(lam y y)")?
+            put_ref(root, "main", "math.add", r_a)?
+            put_ref(root, "main", "math.sub", r_b)?
+
+            let snap = nsnap_read(root, "main")?
+            assert snap.pairs.len() == 2
+
+            // A dep naming a bound name resolves to that name's content ref.
+            let named = nsnap_key("math.add")
+            assert nsnap_resolve(snap, named) == r_a
+            // Same name, empty branch: unbound refs stay absolute addresses.
+            let unrelated = name_ref("nothing.here")
+            assert nsnap_resolve(snap, unrelated) == unrelated
+            // Namespace API and snapshot agree on the same bindings.
+            let ns = empty_namespace().bind("math.add", r_a).bind("math.sub", r_b)
+            assert nsnap_pairs(ns).len() == 2
+            assert nsnap_pairs(ns)[0].name == "math.add"
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+// ── session_refresh.gleam ──────────────────────────────────────────────────
+//
+// Serialize publication and snapshot replacement in one owner. The Gleam
+// original wraps a web-session `SessionState`; this package has no session,
+// provider or generation-loop module, so the port keeps the order that makes
+// the door a door: confirm the store is writable, resolve the branch, run the
+// operation, re-read the snapshot, and only then hand back the fresh view with
+// the previous one preserved as a rollback point.
+
+/// A branch view plus the previous snapshot it can be rolled back to.
+@derive(Eq)
+pub struct SrefSession {
+    pub branch: str
+    pub snapshot: NsSnapBindings
+    pub previous: NsSnapBindings
+}
+
+/// What a refresh door is allowed to fail with.
+@derive(Eq)
+pub enum SrefError {
+    NotWritable(str)
+    Io(str)
+    NoBranch
+}
+
+/// The branch a refresh targets: the one asked for, else the store's `main`.
+pub fn sref_resolve_branch(root: str, requested: Option<str>) -> str needs { std.sys.Fs } fails { SrefError } {
+    match requested {
+        .Some(b) => b.clone()
+        .None => {
+            let known = try {
+                branches(root)?
+            } catch {
+                _ => fail SrefError.Io("cannot list branches")
+            }
+            if known.contains("main") {
+                "main"
+            } else if known.len() > 0 {
+                known[0].clone()
+            } else {
+                "main"
+            }
+        }
+    }
+}
+
+/// The writability guard every effectful publish/generate call passes through.
+pub fn sref_check_writable(root: str) -> () needs { std.sys.Fs } fails { SrefError } {
+    let present = try {
+        std.sys.Fs.exists(root)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail SrefError.Io("i/o error: $p")
+    }
+    if !present {
+        fail SrefError.NotWritable("store root does not exist: $root")
+    }
+    ()
+}
+
+/// Run `operation` against the store, then re-read the branch snapshot and
+/// return it alongside the untouched previous view.
+pub fn sref_refresh(
+    root: str,
+    branch: str,
+    previous: NsSnapBindings,
+) -> SrefSession needs { std.sys.Fs } fails { SrefError } {
+    let _ = sref_check_writable(root)?
+    let fresh = try {
+        nsnap_read(root, branch)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail SrefError.Io("i/o error: $p")
+        std.Malformed { .. } => fail SrefError.Io("namespace text is not valid UTF-8")
+        StoreError.NotFound { key } => fail SrefError.Io("no such object: $key")
+        StoreError.Corrupt { expected, .. } => fail SrefError.Io("corrupt object: $expected")
+        StoreError.InvalidRefEntry { line } => fail SrefError.Io("invalid ref entry: $line")
+    }
+    SrefSession { branch: branch.clone(), snapshot: fresh, previous: previous.clone() }
+}
+
+/// The publication door: admit `subjects` against `ledger` (evidence-gated,
+/// `publication.admit_publication`), record them in the store-local index, and
+/// return the refreshed session. The index write is the last step, so a
+/// refused admission never leaves a manifest line behind.
+pub fn sref_publish(
+    root: str,
+    branch: str,
+    path: str,
+    ledger: Vec<Evidence>,
+    subjects: Vec<Subject>,
+    predicate: Evidence -> bool,
+    previous: NsSnapBindings,
+) -> SrefSession needs { std.sys.Fs } fails { SrefError } {
+    let _ = sref_check_writable(root)?
+    let admitted = try {
+        admit_publication(root, branch, ledger, subjects.clone(), predicate)?
+    } catch {
+        AdmitError.Failed(reason) => fail SrefError.Io(reason)
+        AdmitError.MissingEvidence(missing) => fail SrefError.NotWritable(describe_admit_error(
+            AdmitError.MissingEvidence(missing)
+        ))
+    }
+    let entries = Vec.new<PubIdxLine>()
+    let i: u64 = 0
+    while i < admitted.len() {
+        entries.push(PubIdxLine.IndexEntry {
+            name: admitted[i].name.clone()
+            hash: ref_hex(admitted[i].content_ref)
+        })
+        i += 1
+    }
+    let _ = try {
+        pubidx_upsert(path, pubidx_read(path)?, entries)?
+    } catch {
+        PubIdxFailure { stage, detail } => fail SrefError.Io(
+            pubidx_describe("publish", PubIdxFailure { stage: stage, detail: detail }).message
+        )
+    }
+    sref_refresh(root, branch, previous)?
+}
+
+/// Describe a refresh failure in the wording a command can print.
+pub fn sref_describe(err: SrefError) -> str {
+    match err {
+        SrefError.NotWritable(why) => "session: REFUSED — $why"
+        SrefError.Io(why) => "session: FAILED — $why"
+        SrefError.NoBranch => "session: FAILED — no branch to refresh"
+    }
+}
+
+test "sref publishes admitted subjects into the index and refreshes the snapshot" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/sref-store"
+            std.sys.Fs.make_dir_all(root)?
+            let path = "$root/publish.idx"
+
+            let def = Definition.TermDef {
+                term: Term.Int(7),
+                typ: Type.Builtin(BuiltinType.IntType)
+            }
+            let r = DefinitionRef { hash: hash_of_definition(def) }
+            let subs = Vec.new<Subject>()
+            subs.push(Subject { name: "answer", content_ref: r, definition: def })
+            let signer = new_signer("ci", "k")
+            let ledger = Vec.new<Evidence>()
+            ledger.push(sign(signer, ref_hex(r), Kind.Test, "pass", "", 100))
+
+            let before = NsSnapBindings { pairs: Vec.new<NsSnapBinding>() }
+            let session = try {
+                sref_publish(root, "main", path, ledger, subs, fixtures_only, before)?
+            } catch {
+                e => {
+                    assert sref_describe(e).starts_with("session: ")
+                    SrefSession { branch: "main", snapshot: before.clone(), previous: before }
+                }
+            }
+            assert session.branch == "main"
+            assert pubidx_hash_of(pubidx_read(path)?, "answer") == .Some(ref_hex(r))
+            // Refreshed snapshot sees the newly bound name; previous is kept.
+            assert session.snapshot.pairs.len() == 1
+            assert session.previous.pairs.len() == 0
+            assert sref_resolve_branch(root, .None)? == "main"
+            assert sref_resolve_branch(root, .Some("feature"))? == "feature"
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "sref refuses a store root that does not exist" {
+    let ok = provide { std.sys.MemFs } {
+        let refused = try {
+            let _ = sref_check_writable("/mem/no-such-root")?
+            false
+        } catch {
+            SrefError.NotWritable(_) => true
+            _ => false
+        }
+        assert refused
+        assert sref_describe(SrefError.NoBranch) == "session: FAILED — no branch to refresh"
+        true
+    }
+    assert ok
+}

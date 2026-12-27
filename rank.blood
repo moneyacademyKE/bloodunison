@@ -1,0 +1,67 @@
+namespace bloodunison
+
+/// Codebase graph relevance ranking ported from gleamunison/rank.gleam,
+/// scoring definitions by caller in-degree over Datom graphs from codebase_graph.blood.
+@derive(Eq)
+pub struct RankedDef {
+    pub name: str
+    pub score: u64
+}
+
+pub fn rank_by_callers(datoms: Vec<Datom>, candidates: Vec<str>) -> Vec<RankedDef> {
+    let scored = Vec.new<RankedDef>()
+    let i: u64 = 0
+    while i < candidates.len() {
+        let nm = candidates[i]
+        let callers = callers_of(datoms, nm)
+        scored.push(RankedDef { name: nm.clone(), score: callers.len() })
+        i += 1
+    }
+    // Stable descending selection sort by score
+    let used = Vec.filled<bool>(scored.len(), false)
+    let out = Vec.new<RankedDef>()
+    let step: u64 = 0
+    while step < scored.len() {
+        let best_idx: u64 = 0
+        let found = false
+        let j: u64 = 0
+        while j < scored.len() {
+            if !used[j] {
+                if !found || scored[j].score > scored[best_idx].score {
+                    best_idx = j
+                    found = true
+                }
+            }
+            j += 1
+        }
+        if found {
+            used[best_idx] = true
+            out.push(scored[best_idx].clone())
+        }
+        step += 1
+    }
+    out
+}
+
+test "rank_by_callers orders definitions by caller in-degree descending" {
+    let ds = Vec.new<Datom>()
+    ds.push(datom(1, "def/name", "core"))
+    ds.push(datom(2, "def/name", "mid"))
+    ds.push(datom(2, "def/dep", "core"))
+    ds.push(datom(3, "def/name", "app"))
+    ds.push(datom(3, "def/dep", "core"))
+    ds.push(datom(3, "def/dep", "mid"))
+
+    let cands = Vec.new<str>()
+    cands.push("app")
+    cands.push("mid")
+    cands.push("core")
+    let ranked = rank_by_callers(ds, cands)
+    assert ranked.len() == 3
+    assert ranked[0].name == "core"
+    assert ranked[0].score == 2
+    assert ranked[1].name == "mid"
+    assert ranked[1].score == 1
+    assert ranked[2].name == "app"
+    assert ranked[2].score == 0
+}

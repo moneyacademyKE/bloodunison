@@ -1,0 +1,339 @@
+// Unit-level type checking — every term definition must infer to the type it
+// was declared with. Ported from
+// /Users/moe/gleamunison/src/gleamunison/typecheck.gleam.
+//
+// Deliberate divergences from the Gleam original:
+//   * `Result(#(Unit, TypeCache), ElaborateError)` becomes a `TypecheckedUnit`
+//     struct plus `fails { ElaborateError }`: a named struct beats a tuple at
+//     2am, the same call ast.blood makes with DefinitionEntry.
+//   * The fold over defs is a `while` loop because there is no `gleam/list`
+//     here — the cache still threads left to right, so a later definition sees
+//     the types of every earlier one.
+//   * `normalize_type` (which lived in gleamunison/infer_helper.gleam) lives
+//     here: nothing else in bloodunison renumbers type variables, and a helper
+//     with one caller belongs beside it.
+namespace bloodunison
+
+/// The unit that checked clean, beside the cache it grew into.
+@derive(Eq)
+pub struct TypecheckedUnit {
+    pub unit: Unit
+    pub cache: TypeCache
+}
+
+/// One old type variable index and the position it now holds.
+@derive(Eq)
+priv struct TcVarMap {
+    pub from: i64
+    pub to: i64
+}
+
+/// The renumbered type plus the renumbering state that produced it.
+@derive(Eq)
+priv struct TcNormOut {
+    pub typ: Type
+    pub seen: Vec<TcVarMap>
+    pub next: i64
+}
+
+/// The renumbered members of a parameter or argument list.
+@derive(Eq)
+priv struct TcFoldOut {
+    pub types: Vec<Type>
+    pub seen: Vec<TcVarMap>
+    pub next: i64
+}
+
+/// Rename every type variable to the position of its first appearance, so two
+/// types that differ only in variable naming compare equal.
+pub fn normalize_type(typ: Type) -> Type {
+    tc_normalize_state(typ, Vec.new<TcVarMap>(), 0).typ
+}
+
+priv fn tc_normalize_state(typ: Type, seen: Vec<TcVarMap>, next: i64) -> TcNormOut {
+    match typ {
+        Type.TypeVar(index) => {
+            let i: u64 = 0
+            while i < seen.len() {
+                if seen[i].from == index {
+                    return TcNormOut {
+                        typ: Type.TypeVar(seen[i].to)
+                        seen: seen.clone()
+                        next: next
+                    }
+                }
+                i += 1
+            }
+            let grown = seen.clone()
+            grown.push(TcVarMap { from: index, to: next })
+            TcNormOut { typ: Type.TypeVar(next), seen: grown, next: next + 1 }
+        }
+        Type.AbilityVar(index) => TcNormOut {
+            typ: Type.AbilityVar(index)
+            seen: seen.clone()
+            next: next
+        }
+        Type.Builtin(bt) => TcNormOut { typ: Type.Builtin(bt), seen: seen.clone(), next: next }
+        Type.Fn { params, result, reqs } => {
+            let folded = tc_fold_types(params, seen, next)
+            let tail = tc_normalize_state(result, folded.seen, folded.next)
+            TcNormOut {
+                typ: Type.Fn { params: folded.types, result: tail.typ, reqs: reqs.clone() }
+                seen: tail.seen
+                next: tail.next
+            }
+        }
+        Type.App { name, args } => {
+            let folded = tc_fold_types(args, seen, next)
+            TcNormOut {
+                typ: Type.App { name: name, args: folded.types }
+                seen: folded.seen
+                next: folded.next
+            }
+        }
+    }
+}
+
+priv fn tc_fold_types(types: Vec<Type>, seen: Vec<TcVarMap>, next: i64) -> TcFoldOut {
+    let out = Vec.new<Type>()
+    let map = seen.clone()
+    let counter = next
+    let i: u64 = 0
+    while i < types.len() {
+        let step = tc_normalize_state(types[i], map, counter)
+        out.push(step.typ)
+        map = step.seen
+        counter = step.next
+        i += 1
+    }
+    TcFoldOut { types: out, seen: map, next: counter }
+}
+
+/// Infer every term definition and require it to match its declared type,
+/// threading the type cache so later definitions see earlier ones.
+pub fn typecheck_unit(unit: Unit, cache: TypeCache) -> TypecheckedUnit fails { ElaborateError } {
+    let current = cache.clone()
+    let i: u64 = 0
+    while i < unit.defs.len() {
+        current = tc_typecheck_entry(unit.defs[i], current)?
+        i += 1
+    }
+    TypecheckedUnit { unit: unit.clone(), cache: current }
+}
+
+priv fn tc_typecheck_entry(entry: DefinitionEntry, cache: TypeCache) -> TypeCache fails { ElaborateError } {
+    match entry.def {
+        Definition.TermDef { term, typ } => {
+            let inferred = try {
+                infer_term(term, cache.clone())?
+            } catch {
+                err => fail ElaborateError.InferFailed {
+                    message: describe_inference_error(err)
+                }
+            }
+            if normalize_type(inferred) != normalize_type(typ) {
+                fail ElaborateError.InferFailed {
+                    message: "Type mismatch for ${ref_hex(entry.def_ref)}"
+                }
+            }
+            let next = TypeCache { entries: cache.entries.clone() }
+            next.put_term(entry.def_ref, typ)
+            next
+        }
+        _ => cache.clone()
+    }
+}
+
+// --- tests ----------------------------------------------------------------
+
+priv fn tc_int_type() -> Type {
+    Type.Builtin(BuiltinType.IntType)
+}
+
+priv fn tc_bool_type() -> Type {
+    Type.Builtin(BuiltinType.BoolType)
+}
+
+priv fn tc_no_reqs() -> Requirement {
+    Requirement { abilities: Vec.new<ReqElement>() }
+}
+
+priv fn tc_empty_unit(defs: Vec<DefinitionEntry>) -> Unit {
+    Unit { root: name_ref("main"), defs: defs.clone() }
+}
+
+priv fn tc_entry(def_ref: DefinitionRef, term: Term, typ: Type) -> DefinitionEntry {
+    DefinitionEntry { def_ref: def_ref, def: Definition.TermDef { term: term.clone(), typ: typ.clone() } }
+}
+
+test "normalize_type renumbers variables by first appearance" {
+    assert normalize_type(Type.TypeVar(9)) == Type.TypeVar(0)
+    assert normalize_type(tc_int_type()) == tc_int_type()
+    assert normalize_type(Type.AbilityVar(7)) == Type.AbilityVar(7)
+
+    // The same variable twice keeps one number; a second variable takes 1.
+    let params = Vec.new<Type>()
+    params.push(Type.TypeVar(4))
+    params.push(Type.TypeVar(2))
+    let f = Type.Fn { params: params, result: Type.TypeVar(4), reqs: tc_no_reqs() }
+    let want_params = Vec.new<Type>()
+    want_params.push(Type.TypeVar(0))
+    want_params.push(Type.TypeVar(1))
+    let want = Type.Fn { params: want_params, result: Type.TypeVar(0), reqs: tc_no_reqs() }
+    assert normalize_type(f) == want
+
+    // Renaming keeps distinct variables distinct: swap which one comes first
+    // and the normalized shape changes.
+    let swapped_params = Vec.new<Type>()
+    swapped_params.push(Type.TypeVar(2))
+    swapped_params.push(Type.TypeVar(4))
+    let g = Type.Fn { params: swapped_params, result: Type.TypeVar(4), reqs: tc_no_reqs() }
+    let want_g_params = Vec.new<Type>()
+    want_g_params.push(Type.TypeVar(0))
+    want_g_params.push(Type.TypeVar(1))
+    let want_g = Type.Fn { params: want_g_params, result: Type.TypeVar(1), reqs: tc_no_reqs() }
+    assert normalize_type(g) == want_g
+    assert normalize_type(g) != want
+
+    // Applied-type arguments are renumbered in the same left-to-right sweep.
+    let args = Vec.new<Type>()
+    args.push(Type.TypeVar(8))
+    let app = Type.App { name: name_ref("Box"), args: args }
+    let want_args = Vec.new<Type>()
+    want_args.push(Type.TypeVar(0))
+    assert normalize_type(app) == Type.App { name: name_ref("Box"), args: want_args }
+}
+
+test "typecheck_unit accepts a term definition that infers to its declared type" {
+    let inc = name_ref("inc")
+    let cache = empty_type_cache()
+    let params = Vec.new<Type>()
+    params.push(tc_int_type())
+    let inc_t = Type.Fn { params: params, result: tc_int_type(), reqs: tc_no_reqs() }
+    cache.put_term(inc, inc_t.clone())
+
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(tc_entry(
+        name_ref("main"),
+        Term.Apply { function: Term.RefTo(inc), arg: Term.Int(41) },
+        tc_int_type(),
+    ))
+    let unit = tc_empty_unit(defs)
+    let checked = typecheck_unit(unit, cache)?
+    assert checked.unit.root == name_ref("main")
+    assert checked.unit.defs.len() == 1
+    match checked.cache.lookup(name_ref("main")) {
+        .Some(ComputedType.CTTerm(t)) => assert t == tc_int_type()
+        _ => assert false
+    }
+}
+
+test "typecheck_unit keeps a declared type whose variables are renamed" {
+    // `fn(x) { x }` infers Fn<TypeVar(0) -> TypeVar(0)>; declaring it with a
+    // differently numbered variable still checks, because both sides normalize.
+    let binder = LocalVar { index: 0 }
+    let term = Term.Lambda { binder: binder, body: Term.LocalVarRef(binder) }
+    let params = Vec.new<Type>()
+    params.push(Type.TypeVar(11))
+    let declared = Type.Fn { params: params, result: Type.TypeVar(11), reqs: tc_no_reqs() }
+
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(tc_entry(name_ref("id"), term, declared.clone()))
+    let checked = typecheck_unit(tc_empty_unit(defs), empty_type_cache())?
+    match checked.cache.lookup(name_ref("id")) {
+        .Some(ComputedType.CTTerm(t)) => assert t == declared
+        _ => assert false
+    }
+}
+
+test "typecheck_unit threads the cache from earlier definitions to later ones" {
+    let binder = LocalVar { index: 0 }
+    let lo = name_ref("lo")
+    let hi = name_ref("hi")
+    let id_params = Vec.new<Type>()
+    id_params.push(Type.TypeVar(0))
+    let id_t = Type.Fn {
+        params: id_params
+        result: Type.TypeVar(0)
+        reqs: tc_no_reqs()
+    }
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(tc_entry(
+        lo,
+        Term.Lambda { binder: binder, body: Term.LocalVarRef(binder) },
+        id_t,
+    ))
+    defs.push(tc_entry(
+        hi,
+        Term.Apply { function: Term.RefTo(lo), arg: Term.Int(1) },
+        tc_int_type(),
+    ))
+    let checked = typecheck_unit(tc_empty_unit(defs), empty_type_cache())?
+    assert checked.cache.lookup(lo) is .Some(ComputedType.CTTerm(_))
+    match checked.cache.lookup(hi) {
+        .Some(ComputedType.CTTerm(t)) => assert t == tc_int_type()
+        _ => assert false
+    }
+}
+
+test "typecheck_unit refuses a term whose inferred type differs from its declaration" {
+    let main = name_ref("main")
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(tc_entry(main, Term.Int(1), tc_bool_type()))
+    let message = try {
+        let _ = typecheck_unit(tc_empty_unit(defs), empty_type_cache())?
+        ""
+    } catch {
+        ElaborateError.InferFailed { message } => message
+        _ => "wrong error"
+    }
+    assert message == "Type mismatch for ${ref_hex(main)}"
+}
+
+test "typecheck_unit reports an inference failure in the user sentence" {
+    let store = name_ref("Store")
+    let cache = empty_type_cache()
+    let ops = Vec.new<OperationType>()
+    let inputs = Vec.new<Type>()
+    inputs.push(tc_int_type())
+    ops.push(OperationType { inputs: inputs, output: tc_int_type() })
+    cache.put_ability(store, ops)
+
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(tc_entry(
+        name_ref("main"),
+        Term.Do { ability: store, operation: LocalVar { index: 0 }, args: Vec.new<Term>() },
+        tc_int_type(),
+    ))
+    let message = try {
+        let _ = typecheck_unit(tc_empty_unit(defs), cache)?
+        ""
+    } catch {
+        ElaborateError.InferFailed { message } => message
+        _ => "wrong error"
+    }
+    assert message == "ability argument arity mismatch: expected 1, got 0"
+}
+
+test "typecheck_unit leaves type and ability definitions alone" {
+    let keep = name_ref("keep")
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(DefinitionEntry {
+        def_ref: keep
+        def: Definition.AbilityDecl(AbilityDeclaration {
+            name: LocalVar { index: 0 }
+            operations: Vec.new<Operation>()
+        })
+    })
+    defs.push(DefinitionEntry {
+        def_ref: name_ref("Shape")
+        def: Definition.TypeDef(TypeDeclaration.Structural {
+            name: LocalVar { index: 1 }
+            parameters: Vec.new<LocalVar>()
+            constructors: Vec.new<Constructor>()
+        })
+    })
+    let checked = typecheck_unit(tc_empty_unit(defs), empty_type_cache())?
+    assert checked.cache.entries.len() == 0
+    assert checked.unit.defs.len() == 2
+}

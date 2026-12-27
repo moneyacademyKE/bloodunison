@@ -1,0 +1,705 @@
+// Ability-call argument checking, Erlang-source emission, and the staged
+// pipeline — ported from
+// /Users/moe/gleamunison/src/gleamunison/{ability_inference,compile,pipeline}.gleam.
+//
+// Top-level helpers are prefixed ability_/compile_/pipe_ so this flat
+// namespace never collides with its neighbours.
+//
+// Deliberate divergences from the Gleam originals:
+//   * compile.gleam's `@external` FFI pair (`gleamunison_ffi.compile_source`,
+//     `binary_to_erl_literal`) has no counterpart: Blood has no BEAM
+//     compiler, so emission stops at the Erlang module *source text*. The Gleam
+//     `CompileError InternalError` existed only because that FFI call could
+//     fail; the type is kept for parity plus its one renderer, but no site in
+//     this namespace can construct it — there is no failing step left to name.
+//     The BitArray -> Erlang binary-literal helper becomes
+//     `compile_erl_text_literal`, which emits the same `<<"...">>` form from a
+//     `str` with the escapes `\\`, `\"`, `\n`, `\r`.
+//   * pipeline.gleam's `loader_ffi` seam (`load_binary`/`unload_binary`/
+//     `eval_module`) does not exist here — `eval.blood` evaluates in process
+//     over a content-addressed `Codebase`. So `pipe_compile_only` returns the
+//     emitted source (there is no module cache to invalidate first) and
+//     `pipe_load_and_eval` is `eval_term` over the caller's codebase.
+//   * Gleam's `elaborate_unit` elaborated and *typed* a whole unit, returning a
+//     grown `TypeCache`. `elaborate.blood` has no unit entry point, so
+//     `pipe_elaborate_only` builds the surface name/ability context from
+//     `prev_defs`, elaborates each term definition, and infers it through
+//     `infer_term` — the returned cache is the one handed in, unchanged,
+//     because cache growth belongs to typecheck.blood.
+//   * `Result(Nil, InferenceError)` from ability_inference.check_args becomes
+//     a `fails { InferenceError }` function returning unit, matching the
+//     failure style of inference.blood. Note inference.blood's own
+//     `check_ability_args` is a *sibling* port (it reports
+//     `AbilityArityMismatch`); `ability_check_args` keeps the Gleam
+//     ability_inference shape, where arity and typing both surface as
+//     `TypeMismatch`.
+namespace bloodunison
+
+/// The error type `compile.gleam` carried for an FFI codegen failure. Nothing
+/// in bloodunison constructs it (see the file note); it stays so parity
+/// decisions about the compile stage stay visible instead of disappearing.
+@derive(Eq)
+pub enum CompileError {
+    InternalError(str)
+}
+
+pub fn compile_error_sentence(err: CompileError) -> str {
+    match err {
+        CompileError.InternalError(reason) => "Compile Error: $reason"
+    }
+}
+
+/// The literal `$` of an Erlang variable, built from its scalar value so no
+/// string literal in this file has to smuggle an interpolation sigil.
+priv fn compile_dollar() -> str {
+    std.text.from_scalar(36u32)
+}
+
+/// Runtime module identity for a definition ref — identity owns the bytes.
+pub fn compile_module_name_for(ref: DefinitionRef) -> str {
+    runtime_module_name(ref)
+}
+
+/// An Erlang binary literal for a piece of text (Gleam's
+/// `binary_to_erl_literal`): `<<"...">>` with backslash, quote, newline and
+/// carriage return escaped. Iteration is by scalar value; any other byte is
+/// copied verbatim.
+pub fn compile_erl_text_literal(s: str) -> str {
+    let acc = "<<\""
+    for c in s.chars() {
+        if c == 92u32 {
+            acc.push("\\\\")
+        } else if c == 34u32 {
+            acc.push("\\\"")
+        } else if c == 10u32 {
+            acc.push("\\n")
+        } else if c == 13u32 {
+            acc.push("\\r")
+        } else {
+            acc.push(std.text.from_scalar(c))
+        }
+    }
+    acc.push("\">>")
+    acc
+}
+
+/// Comma-join an emitted term list, the Gleam `string.join(list.map(...,
+/// emit_term), ", ")` of every argument position.
+priv fn compile_emit_term_list(ts: Vec<Term>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < ts.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(compile_emit_term(ts[i]))
+        i += 1
+    }
+    out
+}
+
+/// Comma-join an emitted pattern list.
+priv fn compile_emit_pattern_list(ps: Vec<Pattern>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < ps.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(compile_emit_pattern(ps[i]))
+        i += 1
+    }
+    out
+}
+
+/// Emit one resolved term as Erlang source. `Located` is metadata and is
+/// unwrapped; every other variant names the runtime call it becomes.
+pub fn compile_emit_term(t: Term) -> str {
+    match t {
+        Term.Located { inner, .. } => compile_emit_term(inner)
+        Term.Int(n) => "$n"
+        Term.Float(f) => f.clone()
+        Term.Text(s) => compile_erl_text_literal(s)
+        Term.RefTo(r) => "'${compile_module_name_for(r)}':'${compile_dollar()}eval'()"
+        Term.LocalVarRef(lv) => "V${lv.index}"
+        Term.Apply { function, arg } => {
+            "erlang:apply(${compile_emit_term(function)}, [${compile_emit_term(arg)}])"
+        }
+        Term.Lambda { binder, body } => {
+            "fun(V${binder.index}) -> ${compile_emit_term(body)} end"
+        }
+        Term.Let { binder, value, body } => {
+            "begin V${binder.index} = ${compile_emit_term(value)}, ${compile_emit_term(body)} end"
+        }
+        Term.Match { scrutinee, cases } => {
+            let cls = ""
+            let i: u64 = 0
+            while i < cases.len() {
+                let c = cases[i]
+                let body_str = compile_emit_term(c.body)
+                let pat_str = compile_emit_pattern_body_aware(c.pattern, body_str)
+                let guard_clause = if c.guard is .Some(g) {
+                    " when ${compile_emit_term(g)}"
+                } else {
+                    ""
+                }
+                if i > 0 {
+                    cls.push("; ")
+                }
+                cls.push("$pat_str$guard_clause -> $body_str")
+                i += 1
+            }
+            "case (${compile_emit_term(scrutinee)}) of $cls end"
+        }
+        Term.List(ts) => "[${compile_emit_term_list(ts)}]"
+        Term.Do { ability, operation, args } => {
+            "gleamunison_effects:do_op('${compile_module_name_for(ability)}', ${operation.index}, [${compile_emit_term_list(args)}], fun(R) -> R end)"
+        }
+        Term.Handle { computation, handler, ability } => {
+            "gleamunison_effects:handle_comp({'${compile_module_name_for(ability)}', fun(Val, Cont) -> erlang:apply(erlang:apply(${compile_emit_term(handler)}, [Val]), [Cont]) end}, fun() -> ${compile_emit_term(computation)} end)"
+        }
+        Term.Construct { ctor_ref, args } => {
+            "{${compile_module_name_for(ctor_ref)}, ${compile_emit_term_list(args)}}"
+        }
+        Term.Hole => "erlang:error({hole, incomplete_expression})"
+        Term.Use { binder, call, body } => {
+            "begin (${compile_emit_term(call)})(fun(V${binder.index}) -> ${compile_emit_term(body)} end) end"
+        }
+    }
+}
+
+/// Emit one resolved pattern as Erlang source.
+pub fn compile_emit_pattern(p: Pattern) -> str {
+    match p {
+        Pattern.PatVar(lv) => "V${lv.index}"
+        Pattern.PatInt(n) => "$n"
+        Pattern.PatText(s) => compile_erl_text_literal(s)
+        Pattern.PatCons { head, tail } => "[V${head.index}|V${tail.index}]"
+        Pattern.PatEmptyList => "[]"
+        Pattern.PatAs { bound, inner } => "V${bound.index} = ${compile_emit_pattern(inner)}"
+        Pattern.PatConstructor { ctor_ref, args } => {
+            "{${compile_module_name_for(ctor_ref)}, ${compile_emit_pattern_list(args)}}"
+        }
+    }
+}
+
+/// Emit a pattern, but spell a plain binder `_` when the clause body never
+/// mentions it — an unused binder is still a valid Erlang variable, just one
+/// the compiler would warn about.
+pub fn compile_emit_pattern_body_aware(p: Pattern, body: str) -> str {
+    match p {
+        Pattern.PatVar(lv) => {
+            let needle = "V${lv.index}"
+            if body.contains(needle) {
+                needle
+            } else {
+                "_"
+            }
+        }
+        other => compile_emit_pattern(other)
+    }
+}
+
+/// Emit a definition as a whole Erlang module: `-module/1`, `-export/1` with
+/// `'$eval'/0` plus one `'op_N'/2` per declared operation, the `'$eval'/0`
+/// clause, and the `ok` stubs for those operations.
+pub fn compile_definition(def: Definition, ref: DefinitionRef) -> str {
+    let m = compile_module_name_for(ref)
+    let body = match def {
+        Definition.TermDef { term, .. } => compile_emit_term(term)
+        _ => "ok"
+    }
+    let exports = ""
+    let stubs = ""
+    match def {
+        Definition.AbilityDecl(decl) => {
+            let i: u64 = 0
+            while i < decl.operations.len() {
+                exports.push(", 'op_$i'/2")
+                stubs.push("'op_$i'(_Args, _Cont) -> ok.\n")
+                i += 1
+            }
+        }
+        _ => ()
+    }
+    let d = compile_dollar()
+    "-module('$m').\n-export(['${d}eval'/0$exports]).\n'${d}eval'() -> $body.\n$stubs"
+}
+
+/// Ability-call argument checking: arity first, then each argument against its
+/// declared input type. Shared by every ability operation, and kept apart from
+/// general inference because an operation's output is not evidence that its
+/// arguments were admitted.
+pub fn ability_check_args(args: Vec<Term>, inputs: Vec<Type>, cache: TypeCache) fails { InferenceError } {
+    if args.len() != inputs.len() {
+        fail InferenceError.TypeMismatch {
+            expected: Type.Builtin(BuiltinType.ListType)
+            actual: Type.Builtin(BuiltinType.ListType)
+            message: "ability argument arity mismatch"
+            term: .None
+        }
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let actual = infer_term(args[i], cache)?
+        let ok = try {
+            let _ = unify(inputs[i], actual)?
+            true
+        } catch {
+            UnifyMismatch { .. } => false
+        }
+        if !ok {
+            fail InferenceError.TypeMismatch {
+                expected: inputs[i].clone()
+                actual: actual
+                message: "ability argument type mismatch"
+                term: .Some(args[i].clone())
+            }
+        }
+        i += 1
+    }
+}
+
+/// Identity owns the name-to-ref bytes; still public because callers have been
+/// able to reach the derivation through the pipeline.
+pub fn pipe_ref_for_name(name: str) -> DefinitionRef {
+    name_ref(name)
+}
+
+/// Stage one: surface syntax only, no names resolved.
+pub fn pipe_parse_only(source: str) -> SurfaceTerm fails { ParseError } {
+    parse_string(source)?
+}
+
+/// What the elaboration stage hands on: the unit, the cache it was inferred
+/// against, and the context the elaboration ended in.
+@derive(Eq)
+pub struct PipelineElaboration {
+    pub unit: Unit
+    pub cache: TypeCache
+    pub ctx: ElabCtx
+}
+
+/// Extend an elaboration context with one earlier definition: its name always,
+/// and — for an ability declaration — its ability ref plus `ability.op` indices.
+priv fn pipe_ctx_with_def(ctx: ElabCtx, entry: NamedSurfaceDef) -> ElabCtx {
+    let named = ctx.with_name(entry.name, name_ref(entry.name))
+    match entry.def {
+        SurfaceDef.SurfaceAbilityDef { name, ops } => {
+            let op_names = Vec.new<str>()
+            let i: u64 = 0
+            while i < ops.len() {
+                op_names.push(ops[i].name.clone())
+                i += 1
+            }
+            named.with_ability(name, name_ref(name), op_names)
+        }
+        _ => named
+    }
+}
+
+/// Stage two: elaborate `term` (as the definition named `name`) against the
+/// definitions in `prev_defs`, and infer every term definition it produces.
+pub fn pipe_elaborate_only(
+    term: SurfaceTerm,
+    name: str,
+    cache: TypeCache,
+    prev_defs: Vec<NamedSurfaceDef>
+) -> PipelineElaboration fails { ElaborateError, InferenceError } {
+    let ctx = empty_elab_ctx()
+    let i: u64 = 0
+    while i < prev_defs.len() {
+        ctx = pipe_ctx_with_def(ctx, prev_defs[i])
+        i += 1
+    }
+    let expr_ref = pipe_ref_for_name(name)
+    let out = elaborate_term(term, ctx)?
+    let root_typ = infer_term(out.term, cache)?
+    let defs = Vec.new<DefinitionEntry>()
+    defs.push(DefinitionEntry {
+        def_ref: expr_ref
+        def: Definition.TermDef { term: out.term.clone(), typ: root_typ }
+    })
+    let j: u64 = 0
+    while j < prev_defs.len() {
+        let entry = prev_defs[j]
+        match entry.def {
+            SurfaceDef.SurfaceTermDef(prev_term) => {
+                let prev_out = elaborate_term(prev_term, ctx)?
+                let prev_typ = infer_term(prev_out.term, cache)?
+                defs.push(DefinitionEntry {
+                    def_ref: pipe_ref_for_name(entry.name)
+                    def: Definition.TermDef { term: prev_out.term.clone(), typ: prev_typ }
+                })
+            }
+            _ => ()
+        }
+        j += 1
+    }
+    PipelineElaboration {
+        unit: Unit { root: expr_ref, defs: defs }
+        cache: cache.clone()
+        ctx: out.ctx
+    }
+}
+
+/// Stage three: emit the module source for a definition. There is no BEAM
+/// loader in bloodunison, so there is nothing to unload before re-emitting.
+pub fn pipe_compile_only(def: Definition, ref: DefinitionRef) -> str {
+    compile_definition(def, ref)
+}
+
+/// Stage four: evaluate an elaborated term in process against the codebase.
+/// Gleam's loader round-trip (load a beam binary, then `eval_module`) has no
+/// counterpart here: evaluation reads the term directly.
+pub fn pipe_load_and_eval(term: Term, cb: Codebase) -> Value fails { EvalError } {
+    eval_term(term, empty_env(), cb)?
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "compile_erl_text_literal emits an erlang binary literal and escapes" {
+    assert compile_erl_text_literal("hi") == "<<\"hi\">>"
+    assert compile_erl_text_literal("") == "<<\"\">>"
+    assert compile_erl_text_literal("a\"b\nc") == "<<\"a\\\"b\\nc\">>"
+    assert compile_erl_text_literal("back\\slash") == "<<\"back\\\\slash\">>"
+    assert compile_erl_text_literal("cr\r") == "<<\"cr\\r\">>"
+}
+
+test "compile_emit_term mirrors the gleam erlang emission shapes" {
+    let r = name_ref("double")
+    let mod = compile_module_name_for(r)
+    let d = compile_dollar()
+
+    assert compile_emit_term(Term.Int(42)) == "42"
+    assert compile_emit_term(Term.Float("1.5")) == "1.5"
+    assert compile_emit_term(Term.Text("hi")) == "<<\"hi\">>"
+    assert compile_emit_term(Term.LocalVarRef(LocalVar { index: 3 })) == "V3"
+    assert compile_emit_term(Term.RefTo(r)) == "'${mod}':'${d}eval'()"
+    assert compile_emit_term(Term.Hole) == "erlang:error({hole, incomplete_expression})"
+
+    let applied = Term.Apply { function: Term.RefTo(r), arg: Term.Int(21) }
+    assert compile_emit_term(applied) == "erlang:apply('${mod}':'${d}eval'(), [21])"
+
+    // Located is metadata: the emitted Erlang is the inner term's, unchanged.
+    let wrapped = Term.Located {
+        inner: applied.clone()
+        span: Span { line: 4, col: 2 }
+    }
+    assert compile_emit_term(wrapped) == compile_emit_term(applied)
+
+    let lv = LocalVar { index: 0 }
+    let lam = Term.Lambda { binder: lv, body: Term.LocalVarRef(lv) }
+    assert compile_emit_term(lam) == "fun(V0) -> V0 end"
+
+    let let_term = Term.Let { binder: lv, value: Term.Int(1), body: Term.LocalVarRef(lv) }
+    assert compile_emit_term(let_term) == "begin V0 = 1, V0 end"
+
+    let ts = Vec.new<Term>()
+    ts.push(Term.Int(1))
+    ts.push(Term.Int(2))
+    assert compile_emit_term(Term.List(ts)) == "[1, 2]"
+    assert compile_emit_term(Term.List(Vec.new<Term>())) == "[]"
+}
+
+test "compile_emit_term names abilities operations handlers and constructors" {
+    let ab = name_ref("State")
+    let ab_mod = compile_module_name_for(ab)
+    let args = Vec.new<Term>()
+    args.push(Term.Int(7))
+    let do_term = Term.Do {
+        ability: ab
+        operation: LocalVar { index: 2 }
+        args: args.clone()
+    }
+    assert compile_emit_term(do_term) ==
+        "gleamunison_effects:do_op('${ab_mod}', 2, [7], fun(R) -> R end)"
+
+    let handled = Term.Handle {
+        computation: do_term.clone()
+        handler: Term.Int(0)
+        ability: ab
+    }
+    let emitted_handle = compile_emit_term(handled)
+    assert emitted_handle.contains("gleamunison_effects:handle_comp({'${ab_mod}', fun(Val, Cont) ->")
+    assert emitted_handle.ends_with("fun() -> gleamunison_effects:do_op('${ab_mod}', 2, [7], fun(R) -> R end) end)")
+
+    let ctor = Term.Construct { ctor_ref: name_ref("Cons"), args: args }
+    assert compile_emit_term(ctor) == "{${compile_module_name_for(name_ref("Cons"))}, 7}"
+
+    let lv = LocalVar { index: 4 }
+    let use_term = Term.Use {
+        binder: lv
+        call: Term.RefTo(ab)
+        body: Term.LocalVarRef(lv)
+    }
+    let emitted_use = compile_emit_term(use_term)
+    assert emitted_use.starts_with("begin ('${ab_mod}':'${compile_dollar()}eval'())(fun(V4) -> V4 end) end")
+}
+
+test "compile_emit_term renders match clauses with guards and dead binders" {
+    let cases = Vec.new<Case>()
+    cases.push(Case {
+        pattern: Pattern.PatInt(1)
+        guard: .None
+        body: Term.Int(10)
+    })
+    let dead = LocalVar { index: 5 }
+    cases.push(Case {
+        pattern: Pattern.PatVar(dead)
+        guard: .Some(Term.Int(0))
+        body: Term.Int(20)
+    })
+    let live = LocalVar { index: 6 }
+    cases.push(Case {
+        pattern: Pattern.PatVar(live)
+        guard: .None
+        body: Term.LocalVarRef(live)
+    })
+    let m = Term.Match { scrutinee: Term.LocalVarRef(LocalVar { index: 1 }), cases: cases }
+    // V5 is never mentioned in its body -> the binder is emitted as `_`.
+    // V6 is -> it keeps its name.
+    assert compile_emit_term(m) ==
+        "case (V1) of 1 -> 10; _ when 0 -> 20; V6 -> V6 end"
+}
+
+test "compile_emit_pattern covers cons as constructor and empty list" {
+    let h = LocalVar { index: 0 }
+    let t = LocalVar { index: 1 }
+    assert compile_emit_pattern(Pattern.PatCons { head: h, tail: t }) == "[V0|V1]"
+    assert compile_emit_pattern(Pattern.PatEmptyList) == "[]"
+    assert compile_emit_pattern(Pattern.PatInt(9)) == "9"
+    assert compile_emit_pattern(Pattern.PatText("k")) == "<<\"k\">>"
+    let as_pat = Pattern.PatAs { bound: h, inner: Pattern.PatCons { head: h, tail: t } }
+    assert compile_emit_pattern(as_pat) == "V0 = [V0|V1]"
+
+    let inner = Vec.new<Pattern>()
+    inner.push(Pattern.PatVar(h))
+    let ctor = Pattern.PatConstructor { ctor_ref: name_ref("Cons"), args: inner }
+    assert compile_emit_pattern(ctor) ==
+        "{${compile_module_name_for(name_ref("Cons"))}, V0}"
+
+    assert compile_emit_pattern_body_aware(Pattern.PatVar(t), "V1") == "V1"
+    assert compile_emit_pattern_body_aware(Pattern.PatVar(t), "V0") == "_"
+    // Structural patterns never collapse to `_`.
+    assert compile_emit_pattern_body_aware(Pattern.PatEmptyList, "V0") == "[]"
+}
+
+test "compile_definition emits module header export list and ability stubs" {
+    let ref = name_ref("main")
+    let mod = compile_module_name_for(ref)
+    let d = compile_dollar()
+    let lv = LocalVar { index: 0 }
+    let term_def = Definition.TermDef {
+        term: Term.Lambda { binder: lv, body: Term.LocalVarRef(lv) }
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let src = compile_definition(term_def, ref)
+    assert src ==
+        "-module('${mod}').\n-export(['${d}eval'/0]).\n'${d}eval'() -> fun(V0) -> V0 end.\n"
+
+    let ops = Vec.new<Operation>()
+    let no_inputs = Vec.new<TypeRef>()
+    ops.push(Operation {
+        name: LocalVar { index: 0 }
+        inputs: no_inputs.clone()
+        output: TypeRef.TypeRefBuiltin(BuiltinType.IntType)
+    })
+    ops.push(Operation {
+        name: LocalVar { index: 1 }
+        inputs: no_inputs
+        output: TypeRef.TypeRefBuiltin(BuiltinType.TextType)
+    })
+    let ability_def = Definition.AbilityDecl(AbilityDeclaration { name: lv, operations: ops })
+    let ability_src = compile_definition(ability_def, name_ref("State"))
+    let ability_mod = compile_module_name_for(name_ref("State"))
+    assert ability_src ==
+        "-module('${ability_mod}').\n-export(['${d}eval'/0, 'op_0'/2, 'op_1'/2]).\n'${d}eval'() -> ok.\n'op_0'(_Args, _Cont) -> ok.\n'op_1'(_Args, _Cont) -> ok.\n"
+}
+
+test "ability_check_args refuses arity mismatch as a type mismatch" {
+    let cache = default_type_cache()
+    let inputs = Vec.new<Type>()
+    inputs.push(Type.Builtin(BuiltinType.IntType))
+    let mismatch = try {
+        let _ = ability_check_args(Vec.new<Term>(), inputs, cache)?
+        ""
+    } catch {
+        e => describe_inference_error(e)
+    }
+    assert mismatch == "ability argument arity mismatch: expected List, got List"
+}
+
+test "ability_check_args admits matching arguments and names the offending one" {
+    let cache = default_type_cache()
+    let inputs = Vec.new<Type>()
+    inputs.push(Type.Builtin(BuiltinType.IntType))
+
+    let good = Vec.new<Term>()
+    good.push(Term.Int(7))
+    let admitted = try {
+        let _ = ability_check_args(good, inputs, cache)?
+        true
+    } catch {
+        _ => false
+    }
+    assert admitted
+
+    let bad = Vec.new<Term>()
+    bad.push(Term.Text("wrong"))
+    let refused = try {
+        let _ = ability_check_args(bad, inputs, cache)?
+        ""
+    } catch {
+        e => describe_inference_error(e)
+    }
+    assert refused == "ability argument type mismatch: expected Int, got Text"
+}
+
+test "ability_check_args infers each argument rather than trusting its shape" {
+    let cache = default_type_cache()
+    let inputs = Vec.new<Type>()
+    inputs.push(Type.Builtin(BuiltinType.IntType))
+    let args = Vec.new<Term>()
+    // (+ 1 2) infers to Int even though the outer term is an Apply.
+    args.push(Term.Apply {
+        function: Term.Apply { function: Term.RefTo(name_ref("+")), arg: Term.Int(1) }
+        arg: Term.Int(2)
+    })
+    let admitted = try {
+        let _ = ability_check_args(args, inputs, cache)?
+        true
+    } catch {
+        _ => false
+    }
+    assert admitted
+}
+
+test "pipe_parse_only parses surface syntax and reports parse errors" {
+    let parsed = pipe_parse_only("(lam x x)") catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert parsed != SurfaceTerm.SHole
+    let broken = try {
+        let _ = pipe_parse_only("(lam x")?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+    }
+    assert broken == "Unclosed ("
+}
+
+test "pipe_elaborate_only elaborates the root against previous defs and infers it" {
+    let surf = pipe_parse_only("(lam x x)") catch { ParseError { .. } => SurfaceTerm.SHole }
+    let done = try {
+        let e = pipe_elaborate_only(
+            surf,
+            "main",
+            default_type_cache(),
+            Vec.new<NamedSurfaceDef>()
+        )?
+        e.unit.root == pipe_ref_for_name("main") && e.unit.defs.len() == 1
+    } catch {
+        _ => false
+    }
+    assert done
+}
+
+test "pipe_elaborate_only wires earlier names and abilities into the context" {
+    // A previous ability declaration plus an earlier term definition: the root
+    // may name both, and the unit carries both entries after the root.
+    let ops = Vec.new<SurfaceOp>()
+    ops.push(SurfaceOp {
+        name: "get"
+        inputs: Vec.new<Typ>()
+        output: Typ.TBuiltin(BuiltinName.TInt)
+    })
+    let prev = Vec.new<NamedSurfaceDef>()
+    prev.push(NamedSurfaceDef {
+        name: "State"
+        def: SurfaceDef.SurfaceAbilityDef { name: "State", ops: ops }
+    })
+    prev.push(NamedSurfaceDef {
+        name: "helper"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(1))
+    })
+
+    let surf = pipe_parse_only("(do State get)") catch { ParseError { .. } => SurfaceTerm.SHole }
+    let ok = try {
+        let e = pipe_elaborate_only(surf, "main", default_type_cache(), prev)?
+        e.unit.defs.len() == 2
+    } catch {
+        _ => false
+    }
+    assert ok
+
+    // An unknown name is still a refusal, not a hole.
+    let unknown = pipe_parse_only("missing_var") catch { ParseError { .. } => SurfaceTerm.SHole }
+    let refusal = try {
+        let _ = pipe_elaborate_only(
+            unknown,
+            "main",
+            default_type_cache(),
+            Vec.new<NamedSurfaceDef>()
+        )?
+        "no error"
+    } catch {
+        ElaborateError.NameNotFound(name) => describe(ElaborateError.NameNotFound(name))
+        ElaborateError.UnknownOperation { .. } => "unknown operation"
+        ElaborateError.MissingAbilityDecl(_) => "missing ability decl"
+        ElaborateError.InferFailed { .. } => "infer failed"
+        ElaborateError.UnsupportedTypeRef { .. } => "unsupported type ref"
+        ElaborateError.At { error, .. } => describe(error)
+        InferenceError.TypeMismatch { .. } => "type mismatch"
+        InferenceError.AbilityArityMismatch { .. } => "arity mismatch"
+        InferenceError.OpIndexOutOfBounds { .. } => "op index out of bounds"
+    }
+    assert refusal == "no definition found for missing_var"
+}
+
+test "pipe_compile_only emits the definition under its runtime module name" {
+    let ref = pipe_ref_for_name("answer")
+    let mod = runtime_module_name(ref)
+    let lv = LocalVar { index: 0 }
+    let def = Definition.TermDef {
+        term: Term.Apply {
+            function: Term.Lambda { binder: lv, body: Term.LocalVarRef(lv) }
+            arg: Term.Int(41)
+        }
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let src = pipe_compile_only(def, ref)
+    assert src.starts_with("-module('${mod}').")
+    assert src.contains("'${compile_dollar()}eval'() -> erlang:apply(fun(V0) -> V0 end, [41]).")
+}
+
+test "pipe_load_and_eval evaluates an elaborated term in process" {
+    let lv = LocalVar { index: 0 }
+    let term = Term.Apply {
+        function: Term.Lambda { binder: lv, body: Term.LocalVarRef(lv) }
+        arg: Term.Int(41)
+    }
+    let v = pipe_load_and_eval(term, empty_codebase()) catch { _ => Value.VInt(-99) }
+    assert v == Value.VInt(41)
+
+    // The same value the five-stage pipeline produces from source.
+    let stages = try {
+        let surf = pipe_parse_only("((lam x x) 41)")?
+        let e = pipe_elaborate_only(
+            surf,
+            "main",
+            default_type_cache(),
+            Vec.new<NamedSurfaceDef>()
+        )?
+        match e.unit.defs[0].def {
+            Definition.TermDef { term, .. } => pipe_load_and_eval(term, empty_codebase())?
+            _ => Value.VInt(-99)
+        }
+    } catch {
+        _ => Value.VInt(-99)
+    }
+    assert stages == Value.VInt(41)
+}
+
+test "compile_error_sentence renders the ffI codegen failure parity case" {
+    assert compile_error_sentence(CompileError.InternalError("bad term")) ==
+        "Compile Error: bad term"
+}

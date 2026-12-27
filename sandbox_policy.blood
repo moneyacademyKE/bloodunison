@@ -1,0 +1,466 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/sandbox_policy.gleam
+//
+// Deliberate divergences from the Gleam original:
+//   * `execute`/`run_bounded` (an Erlang `@external` that spawns the work in a
+//     budgeted eval scope) has no Blood counterpart, so the host-eval path
+//     refuses with `host_eval_unavailable` instead of silently returning the
+//     input. Same omission as effects.blood's run/ffi_handle_comp.
+//   * `ExternalExecutor.launcher` was a function value
+//     `fn(str, ResourceBudget) -> Result<str, str>`. Blood structs cannot store
+//     capturing closures, so a launcher is named by a content-addressed
+//     DefinitionRef and the refusal names its runtime key through
+//     effects.ability_key — a promise the port can actually check.
+//   * `profile_of` returned `Result(_, Nil)`; the unit error carried no
+//     information, so it is `Option<ExecutionProfile>` here. Callers that need
+//     text go through `admit_profile`, which owns the refusal vocabulary.
+//   * `default_budget/0` is `default_resource_budget/0`: Blood namespaces are
+//     flat per package and source_budget.blood already owns the short name for
+//     its tokenizer limits. Two different resources, and the names say so.
+namespace bloodunison
+
+/// One admission boundary for a run.
+@derive(Copy, Eq)
+pub enum ExecutionProfile {
+    Local
+    AuthenticatedRemote
+    UntrustedExecution
+}
+
+/// The profile's ADR 0067 name. These three strings are the observable
+/// release contract, so the spelling lives with the type that owns the
+/// vocabulary rather than in a test helper or at each comparison.
+pub fn profile_name(profile: ExecutionProfile) -> str {
+    match profile {
+        ExecutionProfile.Local => "local"
+        ExecutionProfile.AuthenticatedRemote => "authenticated-remote"
+        ExecutionProfile.UntrustedExecution => "untrusted-execution"
+    }
+}
+
+/// The whole profile vocabulary, in ADR order.
+pub fn all_profiles() -> Vec<ExecutionProfile> {
+    let out = Vec.new<ExecutionProfile>()
+    out.push(ExecutionProfile.Local)
+    out.push(ExecutionProfile.AuthenticatedRemote)
+    out.push(ExecutionProfile.UntrustedExecution)
+    out
+}
+
+/// The inverse of profile_name over the whole vocabulary. A name outside it
+/// is an error, never a default: admitting an unrecognised profile would
+/// silently grant the most privileged boundary, which ADR 0067 forbids.
+pub fn profile_of(name: str) -> Option<ExecutionProfile> {
+    let all = all_profiles()
+    let i: u64 = 0
+    while i < all.len() {
+        let candidate = all[i]
+        if profile_name(candidate) == name {
+            return .Some(candidate)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The enforced budget for one evaluation. Concurrency is bounded by
+/// max_processes: the eval scope kills any spawn past it, so there is no
+/// separate concurrency field a caller could set and believe in.
+@derive(Copy, Eq)
+pub struct ResourceBudget {
+    pub deadline_ms: i64
+    pub max_processes: i64
+    pub max_memory_bytes: i64
+    pub max_reductions: i64
+}
+
+/// The launcher a sandboxed run is handed to. `launcher` is the
+/// content-addressed definition registered as the external executor; the
+/// runtime dispatches on `ability_key(launcher)`. Holds text, so it is Eq and
+/// cloneable, never Copy.
+@derive(Eq)
+pub struct ExternalExecutor {
+    pub name: str
+    pub launcher: DefinitionRef
+}
+
+/// The admitted boundary for one execution profile.
+///
+/// Note what is NOT here: an ability allow-list. This record used to carry
+/// one, but nothing read it — every production constructor passed an empty
+/// policy, and `admit_profile` never consulted it — so the field was a
+/// promise the runtime did not keep. The profile itself is the enforced
+/// boundary: `admit` refuses by profile, and the eval scope bounds resources.
+/// A real per-profile ability allow-list would need an ability-name vocabulary
+/// and a config surface; until that exists, no field here should imply one.
+/// That is why `host_authority_refusal` is test/tooling-side only.
+@derive(Eq)
+pub struct SandboxPolicy {
+    pub profile: ExecutionProfile
+    pub budget: ResourceBudget
+    pub direct_host_ffi: bool
+    pub external_executor: Option<ExternalExecutor>
+}
+
+@derive(Copy, Eq)
+pub enum BoundaryRefusal {
+    MissingExternalExecutor
+    DirectHostFfiDenied
+    InvalidResourceBudget
+}
+
+pub fn default_resource_budget() -> ResourceBudget {
+    ResourceBudget {
+        deadline_ms: 30000
+        max_processes: 1024
+        max_memory_bytes: 268435456
+        max_reductions: 10000000
+    }
+}
+
+pub fn local() -> SandboxPolicy {
+    SandboxPolicy {
+        profile: ExecutionProfile.Local
+        budget: default_resource_budget()
+        direct_host_ffi: true
+        external_executor: .None
+    }
+}
+
+/// The AuthenticatedRemote constructor, public so the boundary tests build the
+/// policy production builds instead of hand-copying its four fields.
+pub fn authenticated_remote() -> SandboxPolicy {
+    SandboxPolicy {
+        profile: ExecutionProfile.AuthenticatedRemote
+        budget: default_resource_budget()
+        direct_host_ffi: true
+        external_executor: .None
+    }
+}
+
+pub fn untrusted(move executor: Option<ExternalExecutor>) -> SandboxPolicy {
+    SandboxPolicy {
+        profile: ExecutionProfile.UntrustedExecution
+        budget: default_resource_budget()
+        direct_host_ffi: false
+        external_executor: executor
+    }
+}
+
+/// The profile that must never reach the host interpreter (ADR 0067).
+/// Replaces test-side `policy_denies_host_authority`: profile is a public
+/// field, so callers write `denies_host_authority(policy.profile)`.
+pub fn denies_host_authority(profile: ExecutionProfile) -> bool {
+    profile == ExecutionProfile.UntrustedExecution
+}
+
+pub fn admit(move policy: SandboxPolicy) -> Result<SandboxPolicy, BoundaryRefusal> {
+    if valid_budget(policy.budget) == false {
+        return .Err(BoundaryRefusal.InvalidResourceBudget)
+    }
+    if policy.profile == ExecutionProfile.UntrustedExecution {
+        if policy.external_executor.is_none() {
+            return .Err(BoundaryRefusal.MissingExternalExecutor)
+        }
+        if policy.direct_host_ffi {
+            return .Err(BoundaryRefusal.DirectHostFfiDenied)
+        }
+    }
+    .Ok(policy)
+}
+
+/// Run `input` under `policy`. Refusals surface as the same public names the
+/// transport logs, so a boundary decision and a runtime failure are one
+/// vocabulary rather than two.
+pub fn execute(move policy: SandboxPolicy, move input: str) -> Result<str, str> {
+    match admit(policy) {
+        .Err(refusal) => .Err(refusal_name(refusal))
+        .Ok(accepted) => run_accepted(accepted, input)
+    }
+}
+
+priv fn run_accepted(move policy: SandboxPolicy, move input: str) -> Result<str, str> {
+    if denies_host_authority(policy.profile) == false {
+        // The budgeted eval scope lived in the BEAM only (see file note). The
+        // port refuses rather than pretending the run happened.
+        return .Err("host_eval_unavailable")
+    }
+    match policy.external_executor {
+        .Some(executor) => .Err(executor_unavailable(executor))
+        .None => .Err(refusal_name(BoundaryRefusal.MissingExternalExecutor))
+    }
+}
+
+/// The untrusted path is refused until the launcher's definition is actually
+/// registered; the refusal names the runtime key the dispatcher would use.
+priv fn executor_unavailable(move executor: ExternalExecutor) -> str {
+    let key = ability_key(executor.launcher)
+    let name = executor.name.clone()
+    "external_executor_unavailable:$name:$key"
+}
+
+pub fn refusal_name(refusal: BoundaryRefusal) -> str {
+    match refusal {
+        BoundaryRefusal.MissingExternalExecutor => "missing_external_executor"
+        BoundaryRefusal.DirectHostFfiDenied => "direct_host_ffi_denied"
+        BoundaryRefusal.InvalidResourceBudget => "invalid_resource_budget"
+    }
+}
+
+pub fn valid_budget(budget: ResourceBudget) -> bool {
+    budget.deadline_ms > 0
+    && budget.deadline_ms <= 300000
+    && budget.max_processes > 0
+    && budget.max_processes <= 1024
+    && budget.max_memory_bytes > 0
+    && budget.max_memory_bytes <= 4294967296
+    && budget.max_reductions > 0
+    && budget.max_reductions <= 1000000000
+}
+
+/// Transport-facing admission. A route knows the deployment profile name from
+/// the environment, not a record, so this builds the policy for that name and
+/// admits it. Ok carries the resolved profile: the caller may serve untrusted
+/// work under it. Error carries the refusal name.
+///
+/// This is the enforcement point the README claims: the untrusted-execution
+/// profile refuses until a real external executor exists, and it refuses
+/// direct host FFI by construction.
+pub fn admit_profile(profile: str) -> Result<ExecutionProfile, str> {
+    match profile_of(profile) {
+        .None => .Err("unknown_profile:$profile")
+        .Some(execution_profile) => {
+            let policy = policy_for(execution_profile)
+            match admit(policy) {
+                .Ok(_) => .Ok(execution_profile)
+                .Err(refusal) => .Err(refusal_name(refusal))
+            }
+        }
+    }
+}
+
+priv fn policy_for(profile: ExecutionProfile) -> SandboxPolicy {
+    match profile {
+        ExecutionProfile.UntrustedExecution => untrusted(.None)
+        ExecutionProfile.AuthenticatedRemote => authenticated_remote()
+        ExecutionProfile.Local => local()
+    }
+}
+
+pub fn denies_untrusted_execution(profile: str) -> bool {
+    profile == profile_name(ExecutionProfile.UntrustedExecution)
+}
+
+/// Tooling-side host-authority gate (ported from test/sandbox_support.gleam):
+/// the first ability name that grants direct host FFI, if any. Deliberately
+/// NOT wired into `SandboxPolicy` — see the field note there; an allow-list
+/// needs an ability-name vocabulary this module refuses to invent.
+pub fn host_authority_refusal(names: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < names.len() {
+        let key = names[i]
+        if key.contains("ffi") {
+            return .Some(key.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+test "profile names are the ADR 0067 release contract" {
+    assert profile_name(ExecutionProfile.Local) == "local"
+    assert profile_name(ExecutionProfile.AuthenticatedRemote) == "authenticated-remote"
+    assert profile_name(ExecutionProfile.UntrustedExecution) == "untrusted-execution"
+}
+
+test "profile_of inverts profile_name over the whole vocabulary" {
+    let all = all_profiles()
+    assert all.len() == 3
+    let i: u64 = 0
+    while i < all.len() {
+        let profile = all[i]
+        assert profile_of(profile_name(profile)) == .Some(profile)
+        i += 1
+    }
+}
+
+test "profile_of refuses names outside the vocabulary" {
+    assert profile_of("untrusted_execution") == .None
+    assert profile_of("local ") == .None
+    assert profile_of("Local") == .None
+    assert profile_of("") == .None
+}
+
+/// ADR 0067: a name outside the profile vocabulary is a configuration error,
+/// never a silent downgrade to the most privileged boundary. The underscore
+/// spelling is the realistic typo this used to admit as `local`.
+test "admit_profile refuses unknown profile names" {
+    assert admit_profile("untrusted_execution") == .Err("unknown_profile:untrusted_execution")
+    assert admit_profile("Local") == .Err("unknown_profile:Local")
+    assert admit_profile("") == .Err("unknown_profile:")
+}
+
+/// The refusal above must not over-refuse: all three ADR names still resolve,
+/// and untrusted still refuses for its own reason, not as an unknown name.
+test "admit_profile resolves the three ADR names" {
+    assert admit_profile("local") == .Ok(ExecutionProfile.Local)
+    assert admit_profile("authenticated-remote") == .Ok(ExecutionProfile.AuthenticatedRemote)
+    assert admit_profile("untrusted-execution") == .Err("missing_external_executor")
+}
+
+test "local profile preserves trusted execution" {
+    assert admit(local()) == .Ok(local())
+    assert refusal_of(local()) == ""
+    assert profile_name(local().profile) == "local"
+    assert denies_host_authority(local().profile) == false
+    assert local().direct_host_ffi == true
+}
+
+test "authenticated remote is not an untrusted sandbox" {
+    assert admit(authenticated_remote()) == .Ok(authenticated_remote())
+    assert refusal_of(authenticated_remote()) == ""
+    assert profile_name(authenticated_remote().profile) == "authenticated-remote"
+    assert denies_host_authority(authenticated_remote().profile) == false
+}
+
+test "untrusted requires an external executor" {
+    assert admit(untrusted(.None)) == .Err(BoundaryRefusal.MissingExternalExecutor)
+    assert refusal_name(BoundaryRefusal.MissingExternalExecutor) == "missing_external_executor"
+    assert refusal_of(untrusted(.None)) == "missing_external_executor"
+    assert execute(untrusted(.None), "payload") == .Err("missing_external_executor")
+}
+
+test "untrusted denies direct host ffi even with an executor" {
+    let policy = SandboxPolicy {
+        profile: ExecutionProfile.UntrustedExecution
+        budget: default_resource_budget()
+        direct_host_ffi: true
+        external_executor: .Some(executor("test"))
+    }
+    assert refusal_of(policy) == "direct_host_ffi_denied"
+    assert execute(policy, "payload") == .Err("direct_host_ffi_denied")
+}
+
+test "invalid budget refuses before the executor check" {
+    let policy = SandboxPolicy {
+        profile: ExecutionProfile.UntrustedExecution
+        budget: ResourceBudget {
+            deadline_ms: 0
+            max_processes: 1
+            max_memory_bytes: 1
+            max_reductions: 1
+        }
+        direct_host_ffi: false
+        external_executor: .None
+    }
+    assert refusal_of(policy) == "invalid_resource_budget"
+    assert execute(policy, "payload") == .Err("invalid_resource_budget")
+}
+
+/// The class, not the instance: every bound has a zero floor and a finite
+/// ceiling, and each one is what `admit` trips on.
+test "every budget bound is enforced on both ends" {
+    let ok = default_resource_budget()
+    assert valid_budget(ok) == true
+
+    let over_deadline = budget_of(300001, 1024, 268435456, 10000000)
+    let over_processes = budget_of(30000, 1025, 268435456, 10000000)
+    let over_memory = budget_of(30000, 1024, 4294967297, 10000000)
+    let over_reductions = budget_of(30000, 1024, 268435456, 1000000001)
+    assert valid_budget(over_deadline) == false
+    assert valid_budget(over_processes) == false
+    assert valid_budget(over_memory) == false
+    assert valid_budget(over_reductions) == false
+
+    let zero_deadline = budget_of(0, 1024, 268435456, 10000000)
+    let neg_processes = budget_of(30000, -1, 268435456, 10000000)
+    let zero_memory = budget_of(30000, 1024, 0, 10000000)
+    let neg_reductions = budget_of(30000, 1024, 268435456, -5)
+    assert valid_budget(zero_deadline) == false
+    assert valid_budget(neg_processes) == false
+    assert valid_budget(zero_memory) == false
+    assert valid_budget(neg_reductions) == false
+
+    // The ceilings are inclusive, so a full-authority budget still admits.
+    let at_ceiling = ResourceBudget {
+        deadline_ms: 300000
+        max_processes: 1024
+        max_memory_bytes: 4294967296
+        max_reductions: 1000000000
+    }
+    assert valid_budget(at_ceiling) == true
+    let budgeted = SandboxPolicy {
+        profile: ExecutionProfile.UntrustedExecution
+        budget: at_ceiling
+        direct_host_ffi: false
+        external_executor: .Some(executor("ceiling"))
+    }
+    assert admits(budgeted) == true
+    assert refusal_of(budgeted) == ""
+}
+
+test "valid untrusted profile with an executor is admitted" {
+    let policy = untrusted(.Some(executor("test-executor")))
+    assert admits(policy) == true
+    assert denies_host_authority(untrusted(.None).profile) == true
+    assert untrusted(.None).direct_host_ffi == false
+}
+
+/// The launcher travels as a DefinitionRef, so the refusal the runtime returns
+/// names the same key the dispatcher looks up (effects.ability_key).
+test "untrusted execution names the launcher key it cannot invoke" {
+    let key = ability_key(name_ref("test-executor"))
+    assert execute(untrusted(.Some(executor("test-executor"))), "payload") ==
+        .Err("external_executor_unavailable:test-executor:$key")
+}
+
+test "host path execution refuses instead of faking a run" {
+    assert execute(local(), "payload") == .Err("host_eval_unavailable")
+    assert execute(authenticated_remote(), "payload") == .Err("host_eval_unavailable")
+}
+
+test "denies_untrusted_execution matches the ADR name only" {
+    assert denies_untrusted_execution("untrusted-execution") == true
+    assert denies_untrusted_execution("untrusted_execution") == false
+    assert denies_untrusted_execution("local") == false
+    assert denies_untrusted_execution("") == false
+}
+
+test "host authority capability names are rejected" {
+    let clean = Vec.new<str>()
+    clean.push("m_safe")
+    clean.push(ability_key(name_ref("State")))
+    assert host_authority_refusal(clean) == .None
+
+    let bad = Vec.new<str>()
+    bad.push("m_safe")
+    bad.push("m_native_ffi")
+    assert host_authority_refusal(bad) == .Some("m_native_ffi")
+    assert host_authority_refusal(Vec.new<str>()) == .None
+}
+
+priv fn budget_of(deadline_ms: i64, max_processes: i64, max_memory_bytes: i64, max_reductions: i64) -> ResourceBudget {
+    ResourceBudget {
+        deadline_ms: deadline_ms
+        max_processes: max_processes
+        max_memory_bytes: max_memory_bytes
+        max_reductions: max_reductions
+    }
+}
+
+priv fn admits(policy: SandboxPolicy) -> bool {
+    match admit(policy.clone()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn refusal_of(policy: SandboxPolicy) -> str {
+    match admit(policy.clone()) {
+        .Err(refusal) => refusal_name(refusal)
+        .Ok(_) => ""
+    }
+}
+
+priv fn executor(name: str) -> ExternalExecutor {
+    ExternalExecutor { name: name.clone(), launcher: name_ref(name) }
+}

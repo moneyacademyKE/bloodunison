@@ -1,0 +1,1055 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/{config,env,auth,version}.gleam
+//
+// Blood package namespaces are FLAT, so every top-level helper here carries its
+// lane prefix: cfg_ (live configuration), env_ (the one environment read
+// boundary), auth_ (request scopes and bind policy), ver_ (the exposed package
+// version). That is not decoration: without it `flag`, `get` and `current`
+// collide with sibling modules in the same package.
+//
+// Deliberate divergences from the Gleam originals, each one because the Blood
+// side lacks the dependency or the shape cannot exist here:
+//   * No `tom` package. The TOML reader is `cfg_parse` below: comments, blank
+//     lines, top-level and `[section]` keys, basic/literal strings with escape
+//     handling, integers, floats, booleans, and arrays/inline tables kept
+//     verbatim as an untyped leaf so an unrelated key never breaks the whole
+//     load. Values that are not the requested type still fail with a wrong-type
+//     message instead of being ignored. Two documented gaps:
+//       - `[section]` keys are flattened to dotted names ("server.port"), so a
+//         single-key lookup behaves as `tom.get_*([key])` does; but
+//         `[[array of tables]]` is treated as a plain section header, where
+//         Gleam would report the name as an array-typed leaf. A caller asking
+//         for such a key falls through to the environment instead of getting
+//         `must be a string, got: array`.
+//       - multi-line arrays/inline tables are joined by bracket depth, which is
+//         computed without a full grammar; a bracket inside an unterminated
+//         string would join too many lines.
+//   * Environment reads are INJECTED as a lookup function. `envoy` is an Erlang
+//     external and Blood tests must be hermetic: `env_process_lookup` is the
+//     production seam (`std.sys.Env.var`), everything else takes
+//     `(str) -> Option<str>`. `Option` replaces `Result(String, Nil)`: the unit
+//     error carried no information, and absent-vs-empty is exactly what the
+//     optional says.
+//   * No `simplifile`: the file lane is `std.sys.Fs` behind
+//     `needs { std.sys.Fs }`, and I/O failures flatten to the same `str` the
+//     Gleam module returned (the shape `pkg.blood` already uses).
+//   * `version.gleam` read the BEAM application manifest through an Erlang
+//     `@external`. There is no manifest on this side, so `ver_current` returns
+//     the package version literal, which must be bumped with `package.blood`.
+//   * `bind_decision` compares against `profile_name(AuthenticatedRemote)` from
+//     `sandbox_policy.blood` rather than importing the variant, which is what
+//     the Gleam `{AuthenticatedRemote}` import did at the comparison site.
+namespace bloodunison
+
+// --------------------------------------------------------------------- env
+//
+// Every process setting goes through one boundary instead of declaring its own
+// external. Absent and empty both select a default; boolean settings accept 1,
+// true, or yes case-insensitively.
+
+/// Raw lookup: `.None` is absent, `.Some("")` is present-but-empty.
+pub fn env_get(lookup: (str) -> Option<str>, key: str) -> Option<str> {
+    lookup(key)
+}
+
+/// First non-empty value, else the default. An empty value counts as unset.
+pub fn env_string_or(lookup: (str) -> Option<str>, key: str, default: str) -> str {
+    match lookup(key) {
+        .Some(v) => if v.is_empty() { default.clone() } else { v },
+        .None => default.clone()
+    }
+}
+
+/// The established boolean setting: absent is false, present is `env_truthy`.
+pub fn env_flag(lookup: (str) -> Option<str>, key: str) -> bool {
+    match lookup(key) {
+        .Some(v) => env_truthy(v),
+        .None => false
+    }
+}
+
+/// The same boolean rule applied to an already-read value.
+pub fn env_truthy(value: str) -> bool {
+    let v = std.text.lower(value.clone())
+    v == "1" || v == "true" || v == "yes"
+}
+
+/// The production lookup: the real process environment (Gleam's `envoy.get`).
+pub fn env_process_lookup(key: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(key)
+}
+
+// ------------------------------------------------------------------ config
+
+/// The config file selected by `GLEAMUNISON_CONFIG`, else the project default.
+pub const cfg_default_path: str = "gleamunison.toml"
+
+pub const cfg_path_key: str = "GLEAMUNISON_CONFIG"
+
+pub const cfg_profile_key: str = "GLEAMUNISON_PROFILE"
+
+/// A parsed TOML leaf. `Other` carries array/table/datetime text so the file
+/// still loads and a typed lookup can name the actual type it found.
+/// `Decimal` deliberately keeps no payload: no setting in this lane is a float,
+/// the leaf only has to answer "which type is this?", and an f64 field would drag
+/// float equality into every `CfgConfig` comparison.
+@derive(Eq)
+pub enum CfgTomlValue {
+    Text(str)
+    Integer(i64)
+    Flag(bool)
+    Decimal
+    Other(str, str)
+}
+
+// The bytes the scanners compare against, named: `str.byte(u64)` hands back u8
+// and a bare 34/35/39 inside a quote-tracking loop is unreadable at 2am.
+priv const cfg_dquote: u8 = 34
+priv const cfg_squote: u8 = 39
+priv const cfg_hash: u8 = 35
+priv const cfg_equals: u8 = 61
+priv const cfg_backslash: u8 = 92
+priv const cfg_open_bracket: u8 = 91
+priv const cfg_close_bracket: u8 = 93
+priv const cfg_open_brace: u8 = 123
+priv const cfg_close_brace: u8 = 125
+priv const cfg_digit_zero: u8 = 48
+priv const cfg_digit_nine: u8 = 57
+
+/// One top-level or section-qualified setting, in file order. A vector rather
+/// than a map so the parsed shape stays comparable (str keys need no hashing
+/// here and duplicate detection reads as what it is).
+@derive(Eq)
+pub struct CfgEntry {
+    pub key: str
+    pub value: CfgTomlValue
+}
+
+/// Live configuration: TOML beats the environment, and a malformed file is an
+/// operator error surfaced rather than silently ignored.
+@derive(Eq)
+pub struct CfgConfig {
+    pub entries: Vec<CfgEntry>
+}
+
+pub fn cfg_empty() -> CfgConfig {
+    CfgConfig { entries: Vec.new<CfgEntry>() }
+}
+
+/// A loaded config with no entries is what a missing file means.
+pub fn cfg_is_empty(cfg: CfgConfig) -> bool {
+    cfg.entries.len() == 0
+}
+
+/// The file `cfg_load` will read for this environment.
+pub fn cfg_path(lookup: (str) -> Option<str>) -> str {
+    env_string_or(lookup, cfg_path_key, cfg_default_path)
+}
+
+/// Parse TOML text into top-level entries. The error is the message only; the
+/// caller prefixes the file path, as in Gleam's `load_from`.
+pub fn cfg_parse(text: str) -> Result<Vec<CfgEntry>, str> {
+    let out = Vec.new<CfgEntry>()
+    let lines = cfg_clean_lines(text)
+    let n = lines.len()
+    let section = ""
+    let i: u64 = 0
+    while i < n {
+        let body = lines[i].clone().trim()
+        i += 1
+        if body.starts_with("[") && body.ends_with("]") && body.len() >= 2 {
+            // A section header, so dotted keys in the file's own vocabulary
+            // ("[server]" + "port") address the leaf as "server.port".
+            let opened = body[1..body.len()].clone()
+            let last = opened.len() - 1
+            let head = opened[0..last].clone()
+            let name = head.trim()
+            if name.is_empty() {
+                return .Err("unexpected '[', expected a table name")
+            }
+            section = name
+        } else if body.is_empty() == false {
+            let eq = cfg_find_assign(body.clone())
+            if eq < 0 {
+                return .Err("unexpected text, expected key = value")
+            }
+            let at = eq.to_u64()
+            let key = body[0..at].clone().trim()
+            let tail = body[at..body.len()].clone()
+            let value_at = 1
+            let value_text = tail[value_at..tail.len()].clone().trim()
+            if key.is_empty() {
+                return .Err("unexpected '=', expected a key")
+            }
+            let full = if section.is_empty() { key.clone() } else { "$section.$key" }
+            match cfg_parse_value(value_text) {
+                .Err(msg) => {
+                    return .Err(msg)
+                },
+                .Ok(value) => {
+                    if cfg_index_of_key(out.view_of(), full.clone()) >= 0 {
+                        return .Err("duplicate key: $full")
+                    }
+                    out.push(CfgEntry { key: full.clone(), value: value })
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Strip whole-line and trailing comments, then join values whose brackets are
+/// still open at end of line.
+priv fn cfg_clean_lines(text: str) -> Vec<str> {
+    let raw = text.lines()
+    let n = raw.len()
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < n {
+        let acc = cfg_strip_comment(raw[i].clone())
+        i += 1
+        let depth = cfg_bracket_delta(acc.clone())
+        if depth > 0 {
+            let joined = acc.clone()
+            let open = depth
+            while i < n && open > 0 {
+                let next = cfg_strip_comment(raw[i].clone())
+                joined = "$joined $next"
+                open += cfg_bracket_delta(next)
+                i += 1
+            }
+            out.push(joined)
+        } else {
+            out.push(acc)
+        }
+    }
+    out
+}
+
+/// Drop a trailing `#` comment, ignoring `#` inside a quoted value.
+priv fn cfg_strip_comment(line: str) -> str {
+    let n = line.len()
+    let cut = n
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == cfg_backslash && quote == cfg_dquote {
+                i += 1
+            } else if c == quote {
+                quote = 0
+            }
+        } else if c == cfg_dquote || c == cfg_squote {
+            quote = c
+        } else if c == cfg_hash && cut == n {
+            cut = i
+        }
+        i += 1
+    }
+    if cut >= n { line.clone() } else { line[0..cut].clone() }
+}
+
+/// Open brackets minus close brackets, ignoring anything inside a string.
+priv fn cfg_bracket_delta(line: str) -> i64 {
+    let n = line.len()
+    let delta: i64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == cfg_backslash && quote == cfg_dquote {
+                i += 1
+            } else if c == quote {
+                quote = 0
+            }
+        } else if c == cfg_dquote || c == cfg_squote {
+            quote = c
+        } else if c == cfg_open_bracket || c == cfg_open_brace {
+            delta += 1
+        } else if c == cfg_close_bracket || c == cfg_close_brace {
+            delta -= 1
+        }
+        i += 1
+    }
+    delta
+}
+
+/// The first `=` outside a quoted string, as an index, or -1.
+priv fn cfg_find_assign(line: str) -> i64 {
+    let n = line.len()
+    let quote: u8 = 0
+    let found: i64 = -1
+    let i: u64 = 0
+    while i < n && found < 0 {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == 92 && quote == 34 {
+                i += 1
+            } else if c == quote {
+                quote = 0
+            }
+        } else if c == 34 || c == 39 {
+            quote = c
+        } else if c == cfg_equals {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn cfg_parse_value(raw: str) -> Result<CfgTomlValue, str> {
+    if raw.is_empty() {
+        return .Err("unexpected end of line, expected a value")
+    }
+    let first = raw.byte(0)
+    if first == cfg_dquote || first == cfg_squote {
+        return cfg_parse_quoted(raw, first)
+    }
+    if first == cfg_open_bracket {
+        return .Ok(CfgTomlValue.Other("array", raw.clone()))
+    }
+    if first == cfg_open_brace {
+        return .Ok(CfgTomlValue.Other("table", raw.clone()))
+    }
+    if raw == "true" {
+        return .Ok(CfgTomlValue.Flag(true))
+    }
+    if raw == "false" {
+        return .Ok(CfgTomlValue.Flag(false))
+    }
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(raw.clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None<i64>,
+        std.Overflow { .. } => Option.None<i64>
+    }
+    match parsed {
+        .Some(v) => .Ok(CfgTomlValue.Integer(v)),
+        .None => cfg_parse_bare(raw)
+    }
+}
+
+/// A quoted leaf. `first` is the quoting byte: a literal string keeps its
+/// backslashes, a basic string does not.
+priv fn cfg_parse_quoted(raw: str, first: u8) -> Result<CfgTomlValue, str> {
+    if raw.len() < 2 || raw.byte(raw.len() - 1) != first {
+        return .Err("unexpected end of line, expected a closing quote")
+    }
+    let opened = raw[1..raw.len()].clone()
+    let last = opened.len() - 1
+    let inner = opened[0..last].clone()
+    if first == cfg_squote {
+        return .Ok(CfgTomlValue.Text(inner))
+    }
+    .Ok(CfgTomlValue.Text(cfg_unescape(inner)))
+}
+
+/// What is left once bool, int and string are out of the way: float, then
+/// datetime, then a genuine syntax error naming the text it choked on.
+priv fn cfg_parse_bare(raw: str) -> Result<CfgTomlValue, str> {
+    if cfg_is_float(raw.clone()) {
+        return .Ok(CfgTomlValue.Decimal)
+    }
+    if cfg_looks_like_date(raw.clone()) {
+        return .Ok(CfgTomlValue.Other("datetime", raw.clone()))
+    }
+    .Err("unexpected '$raw', expected a string, int, float, or bool")
+}
+
+priv fn cfg_is_float(raw: str) -> bool {
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(raw)?)
+    } catch {
+        std.Malformed { .. } => Option.None<f64>
+    }
+    parsed.is_some()
+}
+
+/// A bare value carrying a date separator is a datetime, not a syntax error.
+priv fn cfg_looks_like_date(raw: str) -> bool {
+    if raw.len() < 10 { return false }
+    if raw.contains("-") == false { return false }
+    let first = raw.byte(0)
+    first >= cfg_digit_zero && first <= cfg_digit_nine
+}
+
+/// TOML basic-string escapes. An unknown escape keeps its backslash and the
+/// next character is re-read, so nothing is silently dropped.
+priv fn cfg_unescape(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == cfg_backslash && i + 1 < n {
+            let from = i + 1
+            let upto = from + 1
+            let e = text[from..upto]
+            if e == "n" {
+                out = "$out\n"
+                i = upto
+            } else if e == "t" {
+                out = "$out\t"
+                i = upto
+            } else if e == "r" {
+                out = "$out\r"
+                i = upto
+            } else if e == "\\" {
+                out = "$out\\"
+                i = upto
+            } else if e == "\"" {
+                out = "$out\""
+                i = upto
+            } else if e == "/" {
+                out = "$out/"
+                i = upto
+            } else {
+                // Unknown escape: keep the backslash and re-read the next char.
+                out = "$out\\"
+                i += 1
+            }
+        } else {
+            let j = cfg_next_escape(text, i)
+            let piece = text[i..j].clone()
+            out = "$out$piece"
+            i = j
+        }
+    }
+    out
+}
+
+priv fn cfg_next_escape(text: str, from: u64) -> u64 {
+    let n = text.len()
+    let i: u64 = from
+    while i < n {
+        if text.byte(i) == cfg_backslash {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// The position of the first entry with this key, or -1.
+priv fn cfg_index_of_key(entries: [CfgEntry], key: str) -> i64 {
+    let n = entries.len()
+    let found: i64 = -1
+    let i: u64 = 0
+    while i < n && found < 0 {
+        if entries[i].key == key {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// The TOML type name a leaf reports, in the vocabulary the error messages use.
+priv fn cfg_kind(v: CfgTomlValue) -> str {
+    match v {
+        CfgTomlValue.Text(_) => "string",
+        CfgTomlValue.Integer(_) => "int",
+        CfgTomlValue.Flag(_) => "bool",
+        CfgTomlValue.Decimal => "float",
+        CfgTomlValue.Other(kind, _) => kind.clone()
+    }
+}
+
+// -------------------------------------------------------- config precedence
+//
+// One precedence rule for every process setting: TOML, then the environment.
+// A missing file is normal; a malformed file or a wrong value type is an
+// operator error and surfaces as `Err(msg)` the gate must refuse on. There is
+// no CLI override tier: no production caller ever supplied one.
+
+priv fn cfg_wrong_type(key: str, expected: str, got: str) -> str {
+    let want = std.text.lower(expected.clone())
+    let have = std.text.lower(got.clone())
+    "$key must be a $want, got: $have"
+}
+
+/// The leaf stored for a key, if the file has one.
+pub fn cfg_lookup(cfg: CfgConfig, key: str) -> Option<CfgTomlValue> {
+    let i = cfg_index_of_key(cfg.entries.view_of(), key)
+    if i < 0 {
+        .None
+    } else {
+        .Some(cfg.entries[i.to_u64()].value.clone())
+    }
+}
+
+pub fn cfg_optional_string(cfg: CfgConfig, lookup: str -> Option<str>, key: str) -> Result<Option<str>, str> {
+    match cfg_lookup(cfg, key.clone()) {
+        .Some(value) => match value {
+            CfgTomlValue.Text(v) => .Ok(.Some(v)),
+            other => .Err(cfg_wrong_type(key, "string", cfg_kind(other)))
+        },
+        .None => .Ok(lookup(key))
+    }
+}
+
+pub fn cfg_string_or(cfg: CfgConfig, lookup: (str) -> Option<str>, key: str, default: str) -> Result<str, str> {
+    match cfg_optional_string(cfg, lookup, key) {
+        .Err(msg) => .Err(msg.clone()),
+        .Ok(.Some(v)) => if v.is_empty() { .Ok(default.clone()) } else { .Ok(v) },
+        .Ok(.None) => .Ok(default.clone())
+    }
+}
+
+/// An environment integer: absent or empty is unset, unparseable is a type
+/// error naming the key (Gleam's `optional_int` env arm).
+priv fn cfg_env_int(lookup: (str) -> Option<str>, key: str) -> Result<Option<i64>, str> {
+    match lookup(key.clone()) {
+        .None => .Ok(.None),
+        .Some(v) => if v.is_empty() {
+            .Ok(.None)
+        } else {
+            try {
+                .Ok(.Some(std.num.parse_i64(v)?))
+            } catch {
+                std.Malformed { .. } => .Err(cfg_wrong_type(key, "int", v))
+                std.Overflow { .. } => .Err(cfg_wrong_type(key, "int", v))
+            }
+        }
+    }
+}
+
+pub fn cfg_optional_int(cfg: CfgConfig, lookup: str -> Option<str>, key: str) -> Result<Option<i64>, str> {
+    match cfg_lookup(cfg, key.clone()) {
+        .Some(value) => match value {
+            CfgTomlValue.Integer(v) => .Ok(.Some(v)),
+            other => .Err(cfg_wrong_type(key, "int", cfg_kind(other)))
+        },
+        .None => cfg_env_int(lookup, key)
+    }
+}
+
+pub fn cfg_int_or(cfg: CfgConfig, lookup: (str) -> Option<str>, key: str, default: i64) -> Result<i64, str> {
+    match cfg_optional_int(cfg, lookup, key) {
+        .Err(msg) => .Err(msg.clone()),
+        .Ok(.Some(v)) => .Ok(v),
+        .Ok(.None) => .Ok(default)
+    }
+}
+
+pub fn cfg_optional_bool(cfg: CfgConfig, lookup: str -> Option<str>, key: str) -> Result<Option<bool>, str> {
+    match cfg_lookup(cfg, key.clone()) {
+        .Some(value) => match value {
+            CfgTomlValue.Flag(v) => .Ok(.Some(v)),
+            other => .Err(cfg_wrong_type(key, "bool", cfg_kind(other)))
+        },
+        // A present value of any spelling is true/false by the env rule, never
+        // an error: the boolean setting is the one that tolerates junk.
+        .None => match lookup(key) {
+            .Some(v) => .Ok(.Some(env_truthy(v))),
+            .None => .Ok(.None)
+        }
+    }
+}
+
+pub fn cfg_flag(cfg: CfgConfig, lookup: (str) -> Option<str>, key: str) -> Result<bool, str> {
+    match cfg_optional_bool(cfg, lookup, key) {
+        .Err(msg) => .Err(msg.clone()),
+        .Ok(.Some(v)) => .Ok(v),
+        .Ok(.None) => .Ok(false)
+    }
+}
+
+// ------------------------------------------------------------- file lane
+
+/// Absent file is `.Ok(.None)`; an unreadable or non-UTF-8 file is the operator
+/// error Gleam reported with the path prefixed.
+priv fn cfg_read_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if present == false {
+        return .Ok(.None)
+    }
+    try {
+        .Ok(.Some(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { .. } => .Err("$path: cannot read file")
+        std.Malformed { .. } => .Err("$path: file is not valid UTF-8")
+    }
+}
+
+/// KEEP: tests load arbitrary temp paths; cfg_load picks the path itself.
+pub fn cfg_load_from(path: str) -> Result<CfgConfig, str> needs { std.sys.Fs } {
+    match cfg_read_optional(path) {
+        .Err(msg) => .Err(msg),
+        .Ok(.None) => .Ok(cfg_empty()),
+        .Ok(.Some(text)) => match cfg_parse(text) {
+            .Ok(entries) => .Ok(CfgConfig { entries: entries }),
+            .Err(msg) => .Err("$path: $msg")
+        }
+    }
+}
+
+pub fn cfg_load(lookup: (str) -> Option<str>) -> Result<CfgConfig, str> needs { std.sys.Fs } {
+    cfg_load_from(cfg_path(lookup))
+}
+
+pub fn cfg_resolve_profile(lookup: str -> Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    cfg_resolve_profile_from(cfg_path(lookup), lookup)
+}
+
+/// KEEP: the resolver above derives its path from the environment and this one
+/// takes it as an argument, so the file lane is testable against an arbitrary
+/// path instead of whatever the ambient environment happens to name.
+pub fn cfg_resolve_profile_from(path: str, lookup: str -> Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    match cfg_load_from(path) {
+        .Err(msg) => .Err(msg),
+        .Ok(cfg) => cfg_string_or(cfg, lookup, cfg_profile_key, "local")
+    }
+}
+
+// -------------------------------------------------------------------- auth
+//
+// Data over dispatch: routes map to scopes and authorization is a pure decision
+// on scope lists. Transport adapters resolve a credential to its scopes and ask
+// this; they never re-implement policy.
+
+/// The whole authorization decision, over scopes rather than an identity.
+/// `.Ok(true)` is "serve it"; the error names the scope that was missing.
+@derive(Copy, Eq)
+pub enum AuthScope {
+    Public
+    DataWrite
+    Admin
+}
+
+/// Loopback always binds; anything else is a refusal with a reason an operator
+/// can act on.
+@derive(Eq)
+pub enum AuthBindDecision {
+    Allow
+    Refuse(str)
+}
+
+@derive(Eq)
+pub struct AuthBindInput {
+    pub address: str
+    pub profile: str
+    pub http_token_present: bool
+}
+
+pub fn auth_scope_name(scope: AuthScope) -> str {
+    match scope {
+        AuthScope.Public => "public"
+        AuthScope.DataWrite => "data-write"
+        AuthScope.Admin => "admin"
+    }
+}
+
+/// There is no rank 1: the ordering is the release contract, not a ladder a
+/// caller may fill in.
+pub fn auth_scope_rank(scope: AuthScope) -> i64 {
+    match scope {
+        AuthScope.Public => 0
+        AuthScope.DataWrite => 2
+        AuthScope.Admin => 3
+    }
+}
+
+pub fn auth_scope_at_least(have: AuthScope, need: AuthScope) -> bool {
+    auth_scope_rank(have) >= auth_scope_rank(need)
+}
+
+/// One guard per clause, in the Gleam case's order: first match wins, so the
+/// public `/api/live` never falls into the `/api/` admin arm below it.
+pub fn auth_required_scope(path: str) -> AuthScope {
+    if path == "/" { return AuthScope.Public }
+    if path == "/index.html" { return AuthScope.Public }
+    if path == "/api/live" { return AuthScope.Public }
+    if path == "/api/ready" { return AuthScope.Public }
+    if path == "/api/health" { return AuthScope.Public }
+    if path.starts_with("/static/") { return AuthScope.Public }
+    if path == "/eval" { return AuthScope.DataWrite }
+    if path == "/define" { return AuthScope.DataWrite }
+    if path == "/mcp" { return AuthScope.DataWrite }
+    if path.starts_with("/api/") { return AuthScope.Admin }
+    AuthScope.DataWrite
+}
+
+/// Divergence: Gleam returned `Ok(Nil)` and Blood has no `Nil`. `true` carries
+/// the same (zero) information, which keeps the refusal the interesting half and
+/// saves every caller inventing a unit value to compare against.
+pub fn auth_authorize_scopes(scopes: [AuthScope], path: str) -> Result<bool, str> {
+    let need = auth_required_scope(path)
+    if need == AuthScope.Public {
+        return .Ok(true)
+    }
+    let n = scopes.len()
+    let i: u64 = 0
+    while i < n {
+        if auth_scope_at_least(scopes[i], need) {
+            return .Ok(true)
+        }
+        i += 1
+    }
+    let label = auth_scope_name(need)
+    .Err("insufficient_scope:$label")
+}
+
+/// Non-loopback binding is a refusal boundary, not a configuration option.
+/// Remote binds require the authenticated-remote profile and an authentication
+/// contract (an HTTP token for the reverse proxy; direct TLS termination is
+/// intentionally not implemented in this runtime).
+pub fn auth_bind_decision(input: AuthBindInput) -> AuthBindDecision {
+    if auth_is_loopback(input.address) {
+        return AuthBindDecision.Allow
+    }
+    if input.profile != profile_name(ExecutionProfile.AuthenticatedRemote) {
+        return AuthBindDecision.Refuse("non_loopback_requires_authenticated_remote_profile")
+    }
+    if input.http_token_present {
+        AuthBindDecision.Allow
+    } else {
+        AuthBindDecision.Refuse("non_loopback_requires_auth_contract")
+    }
+}
+
+pub fn auth_is_loopback(address: str) -> bool {
+    if address == "127.0.0.1" { return true }
+    if address == "::1" { return true }
+    if address == "localhost" { return true }
+    address.starts_with("127.")
+}
+
+// ------------------------------------------------------------------- tests
+
+priv fn cfg_env_none(key: str) -> Option<str> {
+    let _ = key
+    .None
+}
+
+priv fn cfg_env_profile(key: str) -> Option<str> {
+    if key == cfg_profile_key { .Some("trusted-local") } else { .None }
+}
+
+priv fn cfg_env_blank_profile(key: str) -> Option<str> {
+    if key == cfg_profile_key { .Some("") } else { .None }
+}
+
+priv fn cfg_env_port(key: str) -> Option<str> {
+    if key == "UNISON_PORT" { .Some("9000") } else { .None }
+}
+
+priv fn cfg_env_junk_port(key: str) -> Option<str> {
+    if key == "UNISON_PORT" { .Some("not-a-port") } else { .None }
+}
+
+priv fn cfg_env_yes(key: str) -> Option<str> {
+    if key == "UNISON_TRACE" { .Some("YES") } else { .None }
+}
+
+/// Read one string leaf out of TOML text, `.None` for "absent or ill-formed":
+/// the parse tests assert values, the error tests assert messages.
+priv fn cfg_test_string(text: str, key: str) -> Option<str> {
+    match cfg_parse(text) {
+        .Ok(entries) => {
+            let cfg = CfgConfig { entries: entries }
+            match cfg_optional_string(cfg, cfg_env_none, key) {
+                .Ok(v) => v
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn cfg_test_int(text: str, key: str) -> Option<i64> {
+    match cfg_parse(text) {
+        .Ok(entries) => {
+            let cfg = CfgConfig { entries: entries }
+            match cfg_optional_int(cfg, cfg_env_none, key) {
+                .Ok(v) => v
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn cfg_test_parse_error(text: str) -> str {
+    match cfg_parse(text) {
+        .Ok(_) => ""
+        .Err(msg) => msg
+    }
+}
+
+priv fn cfg_test_bind_reason(address: str, profile: str, token: bool) -> str {
+    let input = AuthBindInput {
+        address: address.clone(),
+        profile: profile.clone(),
+        http_token_present: token
+    }
+    auth_refuse_reason(auth_bind_decision(input))
+}
+
+test "env lane: absent, empty and set all select the right thing" {
+    assert env_get(cfg_env_none, "ANY") == .None
+    assert env_string_or(cfg_env_none, cfg_profile_key, "fallback") == "fallback"
+    assert env_string_or(cfg_env_profile, cfg_profile_key, "fallback") == "trusted-local"
+    // Empty is unset: that is the whole reason this helper exists.
+    assert env_string_or(cfg_env_blank_profile, cfg_profile_key, "fallback") == "fallback"
+    assert env_string_or(cfg_env_port, "UNISON_PORT", "8080") == "9000"
+}
+
+test "env lane: boolean settings are case-insensitive 1/true/yes" {
+    assert env_truthy("1")
+    assert env_truthy("TRUE")
+    assert env_truthy("Yes")
+    assert env_truthy("yes")
+    assert env_flag(cfg_env_yes, "UNISON_TRACE")
+    assert env_flag(cfg_env_port, "UNISON_TRACE") == false
+    assert env_flag(cfg_env_none, "UNISON_TRACE") == false
+    assert env_truthy("") == false
+    assert env_truthy("0") == false
+    assert env_truthy("no") == false
+    assert env_truthy("yessir") == false
+}
+
+test "cfg_parse: comments, sections, and dotted flattening" {
+    let text = "# leading comment\nname = \"unison\"   # trailing\n\n[server]\nport = 9100\ntrace = true\n"
+    assert cfg_test_string(text, "name") == .Some("unison")
+    assert cfg_test_int(text, "server.port") == .Some(9100)
+    let entries = match cfg_parse(text) {
+        .Ok(v) => v
+        .Err(_) => Vec.new<CfgEntry>()
+    }
+    assert entries.len() == 3
+    assert entries[0].key == "name"
+    assert entries[1].key == "server.port"
+}
+
+test "cfg_parse: strings keep and fold escapes exactly as TOML says" {
+    // A literal string keeps its backslashes; a basic string does not.
+    assert cfg_test_string("a = 'C:\\tmp'\n", "a") == .Some("C:\\tmp")
+    assert cfg_test_string("a = \"tab\\there\"\n", "a") == .Some("tab\there")
+    assert cfg_test_string("a = \"q\\\"q\"\n", "a") == .Some("q\"q")
+    assert cfg_test_string("a = \"back\\\\slash\"\n", "a") == .Some("back\\slash")
+    // A `#` inside a quoted value is content, not a comment.
+    assert cfg_test_string("a = \"hue #1\" # note\n", "a") == .Some("hue #1")
+}
+
+test "cfg_parse: leaves keep the type a wrong lookup can name" {
+    let text = "count = 7\npi = 3.14\non = false\nlist = [1, 2]\ntab = { a = 1 }\nstamp = 2026-12-27T15:00:00Z\n"
+    assert cfg_test_int(text, "count") == .Some(7)
+    assert cfg_test_string(text, "count") == .None
+    let cfg = match cfg_parse(text) {
+        .Ok(entries) => CfgConfig { entries: entries }
+        .Err(_) => cfg_empty()
+    }
+    assert cfg_lookup(cfg, "pi") == .Some(CfgTomlValue.Decimal)
+    assert cfg_lookup(cfg, "on") == .Some(CfgTomlValue.Flag(false))
+    assert cfg_lookup(cfg, "list") == .Some(CfgTomlValue.Other("array", "[1, 2]"))
+    assert cfg_lookup(cfg, "tab") == .Some(CfgTomlValue.Other("table", "{ a = 1 }"))
+    assert cfg_lookup(cfg, "stamp") == .Some(CfgTomlValue.Other("datetime", "2026-12-27T15:00:00Z"))
+    // A multi-line array is joined, so the leaf still parses as one array.
+    assert cfg_test_string("big = [\n  1,\n  2,\n]\n", "big") == .None
+}
+
+test "cfg_parse: every refusal names what it expected" {
+    // The unterminated-quote refusal. The input is a single-quoted (literal)
+    // TOML value, so this source line carries no escaped delimiter of its own.
+    assert cfg_test_parse_error("a = 'x") == "unexpected end of line, expected a closing quote"
+    assert cfg_test_parse_error("a =\n") == "unexpected end of line, expected a value"
+    assert cfg_test_parse_error("[]\n") == "unexpected '[', expected a table name"
+    assert cfg_test_parse_error("junk\n") == "unexpected text, expected key = value"
+    assert cfg_test_parse_error(" = 1\n") == "unexpected '=', expected a key"
+    assert cfg_test_parse_error("a = bare\n") == "unexpected 'bare', expected a string, int, float, or bool"
+    assert cfg_test_parse_error("a = 1\na = 2\n") == "duplicate key: a"
+}
+
+test "cfg precedence: TOML wins, the environment fills the gaps" {
+    let text = "name = \"from-file\"\nport = 1\n"
+    let cfg = match cfg_parse(text) {
+        .Ok(entries) => CfgConfig { entries: entries }
+        .Err(_) => cfg_empty()
+    }
+    assert cfg_string_or(cfg, cfg_env_port, "name", "default") == .Ok("from-file")
+    assert cfg_int_or(cfg, cfg_env_port, "port", 8080) == .Ok(1)
+    // Absent from the file, present in the environment: the env wins over default.
+    assert cfg_int_or(cfg, cfg_env_port, "UNISON_PORT", 8080) == .Ok(9000)
+    assert cfg_string_or(cfg, cfg_env_none, "missing", "default") == .Ok("default")
+    assert cfg_int_or(cfg, cfg_env_none, "missing", 8080) == .Ok(8080)
+}
+
+test "cfg precedence: a wrong type is an operator error, never ignored" {
+    let cfg = match cfg_parse("UNISON_PORT = \"9000\"\nflag = true\n") {
+        .Ok(entries) => CfgConfig { entries: entries }
+        .Err(_) => cfg_empty()
+    }
+    assert cfg_optional_int(cfg, cfg_env_port, "UNISON_PORT")
+        == .Err("UNISON_PORT must be a int, got: string")
+    assert cfg_optional_string(cfg, cfg_env_port, "flag")
+        == .Err("flag must be a string, got: bool")
+    // The same sentence comes back when the environment holds the junk.
+    assert cfg_optional_int(cfg_empty(), cfg_env_junk_port, "UNISON_PORT")
+        == .Err("UNISON_PORT must be a int, got: not-a-port")
+}
+
+test "cfg_flag: file bool, then the env truthiness rule, then false" {
+    let cfg = match cfg_parse("on = true\noff = false\nname = \"x\"\n") {
+        .Ok(entries) => CfgConfig { entries: entries }
+        .Err(_) => cfg_empty()
+    }
+    assert cfg_flag(cfg, cfg_env_none, "on") == .Ok(true)
+    assert cfg_flag(cfg, cfg_env_none, "off") == .Ok(false)
+    assert cfg_flag(cfg, cfg_env_none, "missing") == .Ok(false)
+    // A non-bool leaf is a refusal, but junk in the environment is just false.
+    assert cfg_flag(cfg, cfg_env_none, "name") == .Err("name must be a bool, got: string")
+    assert cfg_flag(cfg_empty(), cfg_env_yes, "UNISON_TRACE") == .Ok(true)
+    assert cfg_flag(cfg_empty(), cfg_env_none, "UNISON_TRACE") == .Ok(false)
+}
+
+test "cfg path is the environment with a project default behind it" {
+    assert cfg_default_path == "gleamunison.toml"
+    assert cfg_path(cfg_env_none) == "gleamunison.toml"
+    assert cfg_path_key == "GLEAMUNISON_CONFIG"
+}
+
+test "cfg file lane: absent file, present file, malformed file" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let missing = "/mem/w8-config/absent.toml"
+            let empty = match cfg_load_from(missing) {
+                .Ok(cfg) => cfg,
+                .Err(_) => cfg_empty()
+            }
+            assert cfg_is_empty(empty)
+            let absent_local = match cfg_resolve_profile_from(missing, cfg_env_none) {
+                .Ok(profile) => profile,
+                .Err(_) => ""
+            }
+            assert absent_local == "local"
+            let absent_env = match cfg_resolve_profile_from(missing, cfg_env_profile) {
+                .Ok(profile) => profile,
+                .Err(_) => ""
+            }
+            assert absent_env == "trusted-local"
+            let path = "/mem/w8-config/live.toml"
+            std.sys.Fs.make_dir_all("/mem/w8-config")?
+            std.sys.write_text(path, "GLEAMUNISON_PROFILE = \"from-file\"\n[server]\nport = 9100\n")?
+            let live = match cfg_load_from(path) {
+                .Ok(cfg) => cfg,
+                .Err(_) => cfg_empty()
+            }
+            assert !cfg_is_empty(live)
+            let port = match cfg_int_or(live, cfg_env_none, "server.port", 8080) {
+                .Ok(value) => value,
+                .Err(_) => 0
+            }
+            assert port == 9100
+            // TOML beats the environment even for the profile gate reads.
+            let from_file = match cfg_resolve_profile_from(path, cfg_env_profile) {
+                .Ok(profile) => profile,
+                .Err(_) => ""
+            }
+            assert from_file == "from-file"
+            let bad = "/mem/w8-config/bad.toml"
+            std.sys.write_text(bad, "port = \"8080\n")?
+            match cfg_load_from(bad) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg == "/mem/w8-config/bad.toml: unexpected end of line, expected a closing quote"
+            }
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "auth routes: the scope table is the release contract" {
+    assert auth_required_scope("/") == AuthScope.Public
+    assert auth_required_scope("/index.html") == AuthScope.Public
+    assert auth_required_scope("/api/live") == AuthScope.Public
+    assert auth_required_scope("/api/ready") == AuthScope.Public
+    assert auth_required_scope("/api/health") == AuthScope.Public
+    assert auth_required_scope("/static/app.js") == AuthScope.Public
+    assert auth_required_scope("/eval") == AuthScope.DataWrite
+    assert auth_required_scope("/define") == AuthScope.DataWrite
+    assert auth_required_scope("/mcp") == AuthScope.DataWrite
+    assert auth_required_scope("/api/admin") == AuthScope.Admin
+    assert auth_required_scope("/anything-else") == AuthScope.DataWrite
+    assert auth_scope_name(AuthScope.Admin) == "admin"
+    assert auth_scope_name(AuthScope.DataWrite) == "data-write"
+    assert auth_scope_name(AuthScope.Public) == "public"
+    // Rank 1 is deliberately unoccupied.
+    assert auth_scope_rank(AuthScope.Public) == 0
+    assert auth_scope_rank(AuthScope.DataWrite) == 2
+    assert auth_scope_rank(AuthScope.Admin) == 3
+    assert auth_scope_at_least(AuthScope.Admin, AuthScope.DataWrite)
+    assert auth_scope_at_least(AuthScope.DataWrite, AuthScope.Admin) == false
+}
+
+test "auth authorize: a scope at or above the need serves, otherwise refusal" {
+    let public_only = Vec.new<AuthScope>()
+    public_only.push(AuthScope.Public)
+    assert auth_authorize_scopes(public_only.view_of(), "/api/admin")
+        == .Err("insufficient_scope:admin")
+    let with_data = Vec.new<AuthScope>()
+    with_data.push(AuthScope.Public)
+    with_data.push(AuthScope.DataWrite)
+    assert auth_authorize_scopes(with_data.view_of(), "/api/admin")
+        == .Err("insufficient_scope:admin")
+    assert auth_authorize_scopes(public_only.view_of(), "/eval")
+        == .Err("insufficient_scope:data-write")
+    assert auth_authorize_scopes(with_data.view_of(), "/eval") == .Ok(true)
+    // Public routes need nothing at all, not even a credential.
+    assert auth_authorize_scopes(public_only.view_of(), "/api/live") == .Ok(true)
+    let empty = Vec.new<AuthScope>()
+    assert auth_authorize_scopes(empty.view_of(), "/api/live") == .Ok(true)
+    assert auth_authorize_scopes(empty.view_of(), "/define")
+        == .Err("insufficient_scope:data-write")
+}
+
+test "auth bind: non-loopback needs the profile and an auth contract" {
+    assert auth_is_loopback("127.0.0.1")
+    assert auth_is_loopback("::1")
+    assert auth_is_loopback("localhost")
+    assert auth_is_loopback("127.0.0.53")
+    assert auth_is_loopback("0.0.0.0") == false
+    assert auth_is_loopback("10.0.0.4") == false
+    assert cfg_test_bind_reason("127.0.0.1", "local", false) == ""
+    assert cfg_test_bind_reason("localhost", "untrusted-execution", false) == ""
+    assert cfg_test_bind_reason("0.0.0.0", "local", true)
+        == "non_loopback_requires_authenticated_remote_profile"
+    assert cfg_test_bind_reason("0.0.0.0", "authenticated-remote", false)
+        == "non_loopback_requires_auth_contract"
+    assert cfg_test_bind_reason("0.0.0.0", "authenticated-remote", true) == ""
+    // The accepted profile name comes from sandbox_policy, not a second literal.
+    let canonical = profile_name(ExecutionProfile.AuthenticatedRemote)
+    assert cfg_test_bind_reason("0.0.0.0", canonical, true) == ""
+    assert cfg_test_bind_reason("0.0.0.0", canonical, false)
+        == "non_loopback_requires_auth_contract"
+}
+
+test "ver lane: the exposed version is the package version literal" {
+    assert ver_current() == ver_package_version
+    assert ver_current().starts_with("0.")
+}
+
+/// The reason a bind was refused, or "" when it was allowed: one accessor so no
+/// caller matches on the enum and invents its own empty case.
+pub fn auth_refuse_reason(decision: AuthBindDecision) -> str {
+    match decision {
+        AuthBindDecision.Allow => ""
+        AuthBindDecision.Refuse(reason) => reason.clone()
+    }
+}
+
+// ----------------------------------------------------------------- version
+
+/// The package version exposed by protocol surfaces. Gleam read the generated
+/// application manifest through Erlang FFI; this package has no manifest, so the
+/// version is a literal that MUST be bumped together with `package.blood`.
+pub const ver_package_version: str = "0.1.0"
+
+pub fn ver_current() -> str {
+    ver_package_version
+}

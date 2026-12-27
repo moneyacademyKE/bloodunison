@@ -1,0 +1,283 @@
+// Fixed graph queries over a selected session's definition datoms.
+//
+// Port of /Users/moe/gleamunison/src/gleamunison/codebase_graph.gleam. Nothing
+// here evaluates a query: general Datalog programs stay user-space code, and
+// these three readers are the only shape the tool surface is allowed to ask for.
+//
+// Deliberate divergences from the Gleam original:
+//   * The queries take the datom vector, not List(agent_read_model.Entry).
+//     bloodunison has no agent read model, so there is no entry sum to build
+//     datoms from here, and datoms are the graph's only real input anyway.
+//     Taking them keeps this a pure reader instead of importing a read model it
+//     would only unwrap. `Datom` was ported here first and now lives under the
+//     same namespace as the index module that writes it (codebase_index.blood) —
+//     both files declare `namespace bloodunison`, so this is one symbol, not a
+//     copy, and no move was needed.
+//   * entity is i64 — the same width ast.blood's LocalVar.index already uses —
+//     rather than a platform-sized Int.
+//   * Datom derives Eq only, never Copy: `str` fields do not copy, so a datom
+//     is read through a borrowed view and cloned only when it leaves.
+//   * kind stays a str. The index's vocabulary is four labels ("term", "type",
+//     "ability", "type-alias"); a DefinitionKind enum here would be an
+//     abstraction that gets stringified again on the way in.
+//   * The Gleam `entities_with |> list.flat_map(values_for_entity)` pipeline
+//     becomes one accumulator threaded through a bounded collect, so the result
+//     is a Vec the caller owns instead of a rebuild per hop.
+//   * It also answers the same three questions straight off the `Codebase`
+//     store (`kind_of_definition`, `refs_by_kind`), since this package has no
+//     agent read model to build datoms from yet. The datom shape is the query
+//     surface; the store shape is what is actually on hand.
+
+namespace bloodunison
+
+/// One index assertion: (entity, attribute, value). The value is always text
+/// (hashes, names, kinds) so q-val joins stay type-uniform.
+@derive(Eq)
+pub struct Datom {
+    pub entity: i64
+    pub attr: str
+    pub value: str
+}
+
+/// Build one assertion. The clones are where text leaves the caller's borrowed
+/// literals and becomes datom-owned.
+pub fn datom(entity: i64, attr: str, value: str) -> Datom {
+    Datom { entity: entity, attr: attr.clone(), value: value.clone() }
+}
+
+/// Names of definitions that reference `name`, in established index order.
+pub fn callers_of(datoms: Vec<Datom>, name: str) -> Vec<str> {
+    collect_via(datoms, "def/dep", name, "def/name")
+}
+
+/// In-corpus names referenced by `name`, preserving dependency order.
+pub fn deps_of(datoms: Vec<Datom>, name: str) -> Vec<str> {
+    collect_via(datoms, "def/name", name, "def/dep")
+}
+
+/// Names of definitions whose kind equals `kind`, in established index order.
+pub fn defs_by_kind(datoms: Vec<Datom>, kind: str) -> Vec<str> {
+    collect_via(datoms, "def/kind", kind, "def/name")
+}
+
+/// Does any indexed definition carry this name? Lets a caller tell an empty
+/// answer apart from an unknown one before it reports a dead end.
+pub fn has_name(datoms: Vec<Datom>, name: str) -> bool {
+    entities_with(datoms, "def/name", name).len() > 0
+}
+
+/// Does any indexed definition carry this kind?
+pub fn has_kind(datoms: Vec<Datom>, kind: str) -> bool {
+    entities_with(datoms, "def/kind", kind).len() > 0
+}
+
+/// The definition kind as an index reports it: one vocabulary, so a caller
+/// never hand-writes a label. `"type-alias"` belongs to the surface layer,
+/// which this package has not ported, so resolved definitions yield three.
+pub fn kind_of_definition(def: Definition) -> str {
+    match def {
+        Definition.TermDef { .. } => "term"
+        Definition.TypeDef(_) => "type"
+        Definition.AbilityDecl(_) => "ability"
+    }
+}
+
+/// Ref hexes of stored definitions whose kind equals `kind`, in store order.
+/// The store keys by content hash and holds no names, so this answers by ref;
+/// `defs_by_kind` is the name-shaped query over an index.
+pub fn refs_by_kind(cb: Codebase, kind: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let keys = cb.defs.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        if cb.defs.get_view(keys[i]) is .Some(def) {
+            if kind_of_definition(def) == kind {
+                out.push(keys[i].clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The entities whose `attr` equals `value`, in first-seen order, deduplicated.
+priv fn entities_with(datoms: Vec<Datom>, attr: str, value: str) -> Vec<i64> {
+    let found = Vec.new<i64>()
+    let i: u64 = 0
+    while i < datoms.len() {
+        if datoms[i].attr == attr && datoms[i].value == value {
+            if !found.contains(datoms[i].entity) {
+                found.push(datoms[i].entity)
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Every value `entity` holds for `attr`, in index order. The clone is the
+/// point where text leaves the borrowed graph and enters the caller's answer.
+priv fn values_for_entity(
+    datoms: Vec<Datom>,
+    entity: i64,
+    attr: str,
+    mut out: Vec<str>,
+) {
+    let i: u64 = 0
+    while i < datoms.len() {
+        if datoms[i].entity == entity && datoms[i].attr == attr {
+            out.push(datoms[i].value.clone())
+        }
+        i += 1
+    }
+}
+
+/// Reverse-lookup on `match_attr`/`match_value`, then forward-read `want_attr`
+/// across every hit in hit order.
+priv fn collect_via(
+    datoms: Vec<Datom>,
+    match_attr: str,
+    match_value: str,
+    want_attr: str,
+) -> Vec<str> {
+    let hits = entities_with(datoms, match_attr, match_value)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < hits.len() {
+        values_for_entity(datoms, hits[i], want_attr, mut out)
+        i += 1
+    }
+    out
+}
+
+test "callers_of returns definitions referencing the name" {
+    let graph = Vec.new<Datom>()
+    graph.push(datom(1, "def/name", "a"))
+    graph.push(datom(1, "def/dep", "shared"))
+    graph.push(datom(2, "def/name", "b"))
+    graph.push(datom(2, "def/dep", "shared"))
+    graph.push(datom(3, "def/name", "shared"))
+
+    let callers = callers_of(graph, "shared")
+    assert callers.len() == 2
+    assert callers[0] == "a"
+    assert callers[1] == "b"
+    assert has_name(graph, "b")
+}
+
+test "deps_of returns names referenced by a definition" {
+    let graph = Vec.new<Datom>()
+    graph.push(datom(1, "def/name", "a"))
+    graph.push(datom(1, "def/dep", "c"))
+    graph.push(datom(1, "def/dep", "b"))
+
+    let deps = deps_of(graph, "a")
+    assert deps.len() == 2
+    // Dependency order is index order, not sorted: the reader reports what the
+    // body actually referenced first.
+    assert deps[0] == "c"
+    assert deps[1] == "b"
+    assert deps_of(graph, "unindexed").is_empty()
+    assert !has_name(graph, "unindexed")
+}
+
+test "defs_by_kind returns definitions by kind" {
+    let graph = Vec.new<Datom>()
+    graph.push(datom(1, "def/name", "a"))
+    graph.push(datom(1, "def/kind", "term"))
+    graph.push(datom(2, "def/name", "B"))
+    graph.push(datom(2, "def/kind", "type"))
+    graph.push(datom(3, "def/name", "c"))
+    graph.push(datom(3, "def/kind", "term"))
+
+    let terms = defs_by_kind(graph, "term")
+    assert terms.len() == 2
+    assert terms[0] == "a"
+    assert terms[1] == "c"
+    assert defs_by_kind(graph, "type").len() == 1
+    assert defs_by_kind(graph, "type")[0] == "B"
+    assert defs_by_kind(graph, "ability").is_empty()
+    assert has_kind(graph, "type")
+    assert !has_kind(graph, "ability")
+}
+
+test "empty graph yields empty results" {
+    let graph = Vec.new<Datom>()
+    assert callers_of(graph, "anything").is_empty()
+    assert deps_of(graph, "anything").is_empty()
+    assert defs_by_kind(graph, "term").is_empty()
+    assert !has_name(graph, "anything")
+    assert !has_kind(graph, "term")
+}
+
+test "kind_of_definition and refs_by_kind read the store directly" {
+    let term_def = Definition.TermDef {
+        term: Term.Int(42)
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let type_def = Definition.TypeDef(TypeDeclaration.Structural {
+        name: LocalVar { index: 1 }
+        parameters: []
+        constructors: []
+    })
+    let ability_def = Definition.AbilityDecl(AbilityDeclaration {
+        name: LocalVar { index: 2 }
+        operations: []
+    })
+
+    assert kind_of_definition(term_def) == "term"
+    assert kind_of_definition(type_def) == "type"
+    assert kind_of_definition(ability_def) == "ability"
+
+    let cb = empty_codebase()
+    let rt = cb.insert(move term_def)
+    let ry = cb.insert(move type_def)
+    let ra = cb.insert(move ability_def)
+
+    // Store order, not sorted: insertion is the established index order.
+    let terms = refs_by_kind(cb, "term")
+    assert terms.len() == 1
+    assert terms[0] == ref_hex(rt)
+    let types = refs_by_kind(cb, "type")
+    assert types.len() == 1
+    assert types[0] == ref_hex(ry)
+    assert refs_by_kind(cb, "ability") == [ref_hex(ra)]
+    assert refs_by_kind(cb, "type-alias").is_empty()
+    assert refs_by_kind(empty_codebase(), "term").is_empty()
+}
+
+test "a repeated entity is visited once per graph query" {
+    // Two identical kind datoms for entity 1 must not duplicate its name: the
+    // entity set is deduplicated before the forward read.
+    let graph = Vec.new<Datom>()
+    graph.push(datom(1, "def/name", "a"))
+    graph.push(datom(1, "def/kind", "term"))
+    graph.push(datom(1, "def/kind", "term"))
+    let once = defs_by_kind(graph, "term")
+    assert once.len() == 1
+    assert once[0] == "a"
+}
+
+test "a reverse-lookup hit with no forward datom contributes nothing" {
+    // Entity 2 is referenced but never named: it must not leak into the answer.
+    let graph = Vec.new<Datom>()
+    graph.push(datom(1, "def/name", "a"))
+    graph.push(datom(1, "def/dep", "shared"))
+    graph.push(datom(2, "def/dep", "shared"))
+    let lone = callers_of(graph, "shared")
+    assert lone.len() == 1
+    assert lone[0] == "a"
+}
+
+test "attribute namespaces never cross-match" {
+    // A value that collides with a kind, or an attr that collides with a name,
+    // must not satisfy a different attribute's query.
+    let graph = Vec.new<Datom>()
+    graph.push(datom(1, "def/name", "term"))
+    graph.push(datom(2, "def/kind", "type"))
+    graph.push(datom(3, "def/dep", "shared"))
+    assert defs_by_kind(graph, "term").is_empty()
+    assert callers_of(graph, "shared").is_empty()
+    assert deps_of(graph, "shared").is_empty()
+    assert has_name(graph, "term")
+}

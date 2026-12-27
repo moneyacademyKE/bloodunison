@@ -1,0 +1,921 @@
+// Ported from /Users/moe/gleamunison/src/gleamunison/{llm,http_client}.gleam.
+//
+// The LLM ability host surface, plus the HTTP transport it speaks through.
+// The provider wire codec (request building, response parsing, the house
+// completion shape) lives in llm_wire.blood; the controls and the settlement
+// ledger live in llm_controls.blood; the usage counters live in
+// llm_budget.blood; the environment read boundary lives in config.blood.
+// This file owns the ability host surface and the transport seam.
+//
+// Every top-level name here is prefixed `llm_` (helpers) or `LlmClient` /
+// `LlmHttp` (types), because bloodunison is a flat namespace: `complete_env`,
+// `request`, `status` and `body` would collide with their neighbours.
+//
+// Deliberate divergences from the Gleam originals, each one because the
+// Blood side lacks the dependency or the failure mode is unrepresentable:
+//   * Gleam's `OpHandler` was a closure taking `List(Dynamic)` and a
+//     continuation. Blood structs cannot hold closures and there is no
+//     `Dynamic`, so the handler is data: a named `DefinitionRef` (see
+//     effects.blood). `llm_client_frame` still builds the handler frame the
+//     runtime dispatches on, and the live provider path is a plain function.
+//   * Gleam's `http_client` spoke to an Erlang external
+//     (`gleamunison_http_client:request_with_options`). There is no Erlang
+//     bridge here, so the transport is INJECTED: a function value of type
+//     `(LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError>`. A
+//     transport cannot live inside a struct (closures cannot be stored), so
+//     it travels as an argument on every call. That is the seam: a test
+//     drives the whole lane without a socket, and a real transport is one
+//     function away.
+//   * Gleam's `HttpResponse` carried a `BitArray` body; Blood has one string
+//     type, so the body is a `str`. Gleam's `unpack` turned undecodable
+//     bytes into an empty string; here an undecodable body is a transport
+//     error, not a silent empty answer.
+//   * Gleam's `ProviderConfig` is llm_controls.blood's `LlmCtrlConfig`, and
+//     the provider travels beside it in `LlmClient` — the resolved
+//     configuration does not carry the provider, exactly as llm_wire.blood
+//     takes it separately.
+//   * Gleam's `complete_env` read the environment through `envoy.get` and
+//     the budget through a stateful holder (`gleamunison_llm_budget.erl`).
+//     Blood reads the environment through config.blood's `env_process_lookup`
+//     (the real `std.sys.Env` seam) and the budget through llm_controls.blood's
+//     `LlmSettleBook`, a value the caller threads in and gets back. The
+//     ledger therefore travels with the call instead of living in a global.
+//   * Gleam's `llm_budget.cost_micro_usd` is here as `llm_cost_micro_usd`.
+//     Blood's settlement seam settles tokens, not cost, so the cost estimate
+//     rides along in the outcome instead of being computed and dropped.
+//   * The Gleam `LlmError` is llm_wire.blood's `LlmWireError`, so the wire,
+//     this client and the retry vocabulary (`llm_ctrl_retryable`) speak one
+//     error language.
+//   * The budget ceilings are not in the Gleam environment (the Erlang holder
+//     owned them). Here they are two variables, `LLM_BUDGET_MAX_TOKENS` and
+//     `LLM_BUDGET_MAX_CALLS`, with house defaults, because a Blood ledger is
+//     a value somebody has to build.
+//   * `llm_ability_ref` already exists in transcript.blood (the flat
+//     namespace has one definition per name), so the ability ref here is
+//     `llm_client_ability_ref` and derives the same hash.
+//
+// One honest consequence of a pure ledger: a refused spend cannot hand a
+// ledger back, because the seam that refused returns no value. The caller is
+// told which ledger it still owns — the admitted one, whose slot it must
+// release — so nothing is silently dropped.
+namespace bloodunison
+
+// ------------------------------------------------------------------- http
+
+/// One header of an HTTP request or response: the name and the value.
+pub struct LlmHttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// An HTTP request as this lane sends it: where to, carrying what, and the
+/// deadline the transport must honour.
+pub struct LlmHttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<LlmHttpHeader>
+    pub body: str
+    pub timeout_ms: u64
+}
+
+/// An HTTP response as this lane reads it.
+pub struct LlmHttpResponse {
+    pub status: i64
+    pub headers: Vec<LlmHttpHeader>
+    pub body: str
+}
+
+/// Why a transport call failed, in the transport's own words.
+pub struct LlmHttpError {
+    pub reason: str
+}
+
+/// The one call site into the network. The transport is a value the caller
+/// supplies; this function exists so there is exactly one place where a
+/// request leaves the house.
+pub fn llm_http_call(
+    transport: (LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError>,
+    request: LlmHttpRequest
+) -> Result<LlmHttpResponse, LlmHttpError> {
+    transport(request)
+}
+
+/// The house deadline bounds. A caller asking for more is clamped here rather
+/// than refused, so the transport never hides a second opinion. The ceiling
+/// itself belongs to llm_controls.blood, which owns the timeout constant.
+pub fn llm_http_clamp_timeout(timeout_ms: u64) -> u64 {
+    if timeout_ms < 1 {
+        1
+    } else if timeout_ms > llm_ctrl_max_timeout_ms {
+        llm_ctrl_max_timeout_ms
+    } else {
+        timeout_ms
+    }
+}
+
+/// The status line of a response.
+pub fn llm_http_status(response: LlmHttpResponse) -> i64 {
+    response.status
+}
+
+/// The body of a response.
+pub fn llm_http_body(response: LlmHttpResponse) -> str {
+    response.body.clone()
+}
+
+/// The headers of a response.
+pub fn llm_http_headers(response: LlmHttpResponse) -> Vec<LlmHttpHeader> {
+    response.headers.clone()
+}
+
+/// The value of a header, by name.
+pub fn llm_http_header_value(headers: Vec<LlmHttpHeader>, name: str) -> Option<str> {
+    let i: u64 = 0
+    let found: Option<str> = .None
+    while i < headers.len() {
+        match headers.get_view(i) {
+            .Some(h) => {
+                if h.name == name {
+                    found = .Some("${h.value}")
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    found
+}
+
+// ----------------------------------------------------------------- client
+
+/// The price list: micro-USD per 1M tokens, for the prompt and the
+/// completion. Zero means "metering on, cost accounting estimate-only".
+pub struct LlmClientRates {
+    pub prompt_per_mtok: u64
+    pub completion_per_mtok: u64
+}
+
+/// The LLM client: the provider it speaks to, the configuration it speaks
+/// with, and the prices it is charged at.
+pub struct LlmClient {
+    pub provider: LlmCtrlProvider
+    pub config: LlmCtrlConfig
+    pub rates: LlmClientRates
+}
+
+/// A completed call: the settled ledger, the completion, and the cost the
+/// rates produced.
+pub struct LlmClientOutcome {
+    pub book: LlmSettleBook
+    pub content: str
+    pub model: str
+    pub usage: LlmUsage
+    pub cost_micro_usd: u64
+}
+
+/// A refused call: the reason an operator reads, and the ledger the caller
+/// still owns.
+pub struct LlmClientFailure {
+    pub reason: str
+    pub book: LlmSettleBook
+}
+
+/// The client, assembled from its three parts.
+pub fn llm_client_new(
+    provider: LlmCtrlProvider,
+    move config: LlmCtrlConfig,
+    move rates: LlmClientRates
+) -> LlmClient {
+    LlmClient { provider: provider, config: config, rates: rates }
+}
+
+/// Resolve a client from the environment, through the controls seam. Every
+/// refusal is the controls' own sentence (Gleam's `resolve_config` returned
+/// `Result(ProviderConfig, String)`; this is the same contract).
+pub fn llm_client_resolve(
+    provider: LlmCtrlProvider,
+    env: str -> Option<str>
+) -> Result<LlmClient, str> {
+    try {
+        let config = llm_ctrl_resolve(provider, env)?
+        let rates = llm_client_rates(env)
+        .Ok(llm_client_new(provider, config, rates))
+    } catch {
+        LlmCtrlError.MissingEnv { var } => .Err(llm_ctrl_error_name(LlmCtrlError.MissingEnv { var: "${var}" }))
+        LlmCtrlError.InvalidTokens => .Err(llm_ctrl_error_name(LlmCtrlError.InvalidTokens))
+        LlmCtrlError.InvalidTimeout => .Err(llm_ctrl_error_name(LlmCtrlError.InvalidTimeout))
+        LlmCtrlError.Bounds => .Err(llm_ctrl_error_name(LlmCtrlError.Bounds))
+        LlmCtrlError.UnsupportedEffort => .Err(llm_ctrl_error_name(LlmCtrlError.UnsupportedEffort))
+        LlmCtrlError.AnthropicEffort => .Err(llm_ctrl_error_name(LlmCtrlError.AnthropicEffort))
+        LlmCtrlError.InvalidCredentialOrModel => .Err(llm_ctrl_error_name(LlmCtrlError.InvalidCredentialOrModel))
+        LlmCtrlError.InsecureUrl => .Err(llm_ctrl_error_name(LlmCtrlError.InsecureUrl))
+    }
+}
+
+/// Which provider the environment names: Anthropic when its key is set,
+/// OpenAI otherwise. The Gleam rule, verbatim.
+pub fn llm_detect_provider(env: str -> Option<str>) -> LlmCtrlProvider {
+    match env("ANTHROPIC_API_KEY") {
+        .Some(_) => LlmCtrlProvider.Anthropic
+        .None => LlmCtrlProvider.Openai
+    }
+}
+
+/// The price list, read from the environment. The variable names are the
+/// Gleam ones, so an operator's existing shell keeps working.
+pub fn llm_client_rates(env: str -> Option<str>) -> LlmClientRates {
+    LlmClientRates {
+        prompt_per_mtok: llm_client_env_u64(env, "GLEAMUNISON_LLM_PROMPT_RATE_MICRO_USD", 0)
+        completion_per_mtok: llm_client_env_u64(env, "GLEAMUNISON_LLM_COMPLETION_RATE_MICRO_USD", 0)
+    }
+}
+
+/// The budget ceilings the environment names. House defaults when the
+/// variables are absent: a million tokens and a hundred calls.
+pub fn llm_client_book_from_env(provider: LlmCtrlProvider, env: str -> Option<str>) -> LlmSettleBook {
+    let max_tokens = llm_client_env_u64(env, "LLM_BUDGET_MAX_TOKENS", 1000000)
+    let max_calls = llm_client_env_u64(env, "LLM_BUDGET_MAX_CALLS", 100)
+    llm_settle_new(provider, max_tokens, max_calls)
+}
+
+/// A ceiling from the environment: absent, empty or unparseable is the
+/// default. A negative number is not a ceiling either.
+priv fn llm_client_env_u64(env: str -> Option<str>, key: str, fallback: u64) -> u64 {
+    let text = llm_ctrl_env_or(env, key, "${fallback}")
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match parsed {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+/// The cost of a completion in micro-USD, from the rates. The arithmetic is
+/// the Gleam one: rates are per 1M tokens, the division truncates.
+pub fn llm_cost_micro_usd(
+    input_tokens: u64,
+    output_tokens: u64,
+    prompt_rate: u64,
+    completion_rate: u64
+) -> u64 {
+    (input_tokens * prompt_rate + output_tokens * completion_rate) / 1000000
+}
+
+// ------------------------------------------------------------ the request
+
+/// The request this lane would send: the provider's URL, its headers, its
+/// body, and the clamped deadline.
+pub fn llm_request_for(client: LlmClient, messages: Vec<LlmWireMessage>) -> LlmHttpRequest {
+    let wire = llmw_build_request(client.provider, client.config, messages)
+    let headers = Vec.new<LlmHttpHeader>()
+    let i: u64 = 0
+    while i < wire.headers.len() {
+        match wire.headers.get_view(i) {
+            .Some(h) => {
+                headers.push(LlmHttpHeader { name: "${h.name}", value: "${h.value}" })
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    LlmHttpRequest {
+        method: "POST"
+        url: "${wire.url}"
+        headers: headers
+        body: "${wire.body}"
+        timeout_ms: llm_http_clamp_timeout(client.config.timeout_ms)
+    }
+}
+
+/// The messages of a request, read out of the house JSON array. This is the
+/// `args[0]` contract the Gleam handler decoded: a JSON array of
+/// `{"role": ..., "content": ...}` objects.
+pub fn llm_messages_from_json(text: str) -> Result<Vec<LlmWireMessage>, LlmWireError> {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err(LlmWireError.DecodeError { reason: "messages json: undecodable" })
+    }
+    llm_messages_from_value(value)
+}
+
+/// The messages of a decoded JSON value: it must be an array, and every
+/// element must be a message this house can name.
+priv fn llm_messages_from_value(value: view std.json.Value) -> Result<Vec<LlmWireMessage>, LlmWireError> {
+    if value.is_array() == false {
+        return .Err(LlmWireError.DecodeError { reason: "messages shape mismatch" })
+    }
+    let messages = Vec.new<LlmWireMessage>()
+    let count = value.len()
+    let i: u64 = 0
+    while i < count {
+        match value.at_view(i) {
+            .Some(item) => {
+                match llmw_message_from_json(item) {
+                    .Ok(message) => {
+                        messages.push(message)
+                    }
+                    .Err(_) => {
+                        return .Err(LlmWireError.DecodeError { reason: "messages shape mismatch" })
+                    }
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    .Ok(messages)
+}
+
+// ----------------------------------------------------------- the dispatch
+
+/// Send one request and read the answer: the request/response dispatch. The
+/// transport is the only thing that touches the network, and a failed
+/// provider status is refused before the body is looked at.
+pub fn llm_dispatch(
+    client: LlmClient,
+    transport: (LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError>,
+    messages: Vec<LlmWireMessage>
+) -> Result<LlmWireCompletion, LlmWireError> {
+    let request = llm_request_for(client, messages)
+    match llm_http_call(transport, request) {
+        .Err(e) => .Err(LlmWireError.TransportError { reason: e.reason }),
+        .Ok(response) => {
+            let status = llm_http_status(response)
+            let body = llm_http_body(response)
+            llmw_parse_response(client.provider, status, body)
+        }
+    }
+}
+
+/// The whole completion: admission, the provider call, the settlement, and
+/// the cost estimate. The ledger travels in and comes back out — Blood has
+/// no ambient holder — so a caller can see exactly what the call spent.
+pub fn llm_complete(
+    book: LlmSettleBook,
+    client: LlmClient,
+    transport: (LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError>,
+    prompt: str
+) -> Result<LlmClientOutcome, LlmClientFailure> {
+    let prompt_rate = client.rates.prompt_per_mtok
+    let completion_rate = client.rates.completion_per_mtok
+    let admitted = llm_settle_admit(book)
+    let messages = Vec.new<LlmWireMessage>()
+    messages.push(LlmWireMessage { role: LlmWireRole.User, content: prompt.clone() })
+    match llm_dispatch(client, transport, messages) {
+        .Err(e) => {
+            // A failed call spent nothing: release the slot, record the
+            // failure, and report the reason.
+            let failed = try {
+                llm_settle_failure(admitted)?
+            } catch {
+                LlmSettleError.NotAdmitted => admitted
+                LlmSettleError.TokenBudgetExceeded { .. } => admitted
+                LlmSettleError.CallBudgetExceeded { .. } => admitted
+            }
+            .Err(LlmClientFailure { reason: llm_error_string(e), book: failed })
+        }
+        .Ok(completion) => {
+            match llm_client_settle(admitted, completion.usage) {
+                .Err(reason) => {
+                    // The spend was refused, so the ledger the caller owns is
+                    // still the admitted one: the slot is still in flight.
+                    .Err(LlmClientFailure { reason: reason, book: admitted })
+                }
+                .Ok(settled) => {
+                    let cost = llm_cost_micro_usd(
+                        completion.usage.input_tokens,
+                        completion.usage.output_tokens,
+                        prompt_rate,
+                        completion_rate
+                    )
+                    .Ok(LlmClientOutcome {
+                        book: settled
+                        content: "${completion.content}"
+                        model: "${completion.model}"
+                        usage: completion.usage
+                        cost_micro_usd: cost
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Settle a completed call, naming the refusal instead of crashing on it.
+/// A refusal hands back no ledger, because the seam that refused returns no
+/// value; the caller is told which ledger it still owns instead.
+priv fn llm_client_settle(
+    admitted: LlmSettleBook,
+    usage: LlmUsage
+) -> Result<LlmSettleBook, str> {
+    try {
+        .Ok(llm_settle_success(admitted, usage)?)
+    } catch {
+        LlmSettleError.NotAdmitted => .Err(llm_settle_error_name(LlmSettleError.NotAdmitted, admitted.provider))
+        LlmSettleError.TokenBudgetExceeded { .. } => .Err(llm_settle_error_name(LlmSettleError.TokenBudgetExceeded { limit: 0, attempted: 0 }, admitted.provider))
+        LlmSettleError.CallBudgetExceeded { .. } => .Err(llm_settle_error_name(LlmSettleError.CallBudgetExceeded { limit: 0, attempted: 0 }, admitted.provider))
+    }
+}
+
+/// The completion lane with the environment injected: the seam every test
+/// drives, and the seam a caller with its own lookup uses.
+pub fn llm_complete_with_env(
+    prompt: str,
+    provider: LlmCtrlProvider,
+    env: str -> Option<str>,
+    transport: (LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError>
+) -> Result<LlmClientOutcome, LlmClientFailure> {
+    let book = llm_client_book_from_env(provider, env)
+    let client = match llm_client_resolve(provider, env) {
+        .Err(reason) => {
+            return .Err(LlmClientFailure { reason: reason, book: book })
+        }
+        .Ok(resolved) => resolved
+    }
+    llm_complete(book, client, transport, prompt)
+}
+
+/// The ambient lane: the provider, the configuration, the prices and the
+/// budget ceilings come from the real process environment — config.blood's
+/// `env_process_lookup`, which is `std.sys.Env.var` — and the provider call
+/// goes through the injected transport.
+pub fn llm_complete_env(
+    prompt: str,
+    transport: (LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError>
+) -> Result<LlmClientOutcome, LlmClientFailure> needs { std.sys.Env } {
+    let provider = llm_detect_provider(env_process_lookup)
+    let book = llm_client_book_from_env(provider, env_process_lookup)
+    let client = match llm_client_resolve(provider, env_process_lookup) {
+        .Err(reason) => {
+            return .Err(LlmClientFailure { reason: reason, book: book })
+        }
+        .Ok(resolved) => resolved
+    }
+    llm_complete(book, client, transport, prompt)
+}
+
+/// The one renderer for provider errors. Kept public because it is the
+/// redaction boundary: callers render the error as-is and must never see a
+/// provider body echoed back. The Gleam sentences, verbatim.
+pub fn llm_error_string(e: LlmWireError) -> str {
+    match e {
+        LlmWireError.TransportError { reason } => "transport: $reason"
+        LlmWireError.HttpError { status, body } => "http $status: $body"
+        LlmWireError.DecodeError { reason } => "decode: $reason"
+    }
+}
+
+// ------------------------------------------------------------- the ability
+
+/// The ability the LLM call resolves under. Abilities resolve by name hash
+/// through identity's `name_ref`, so a frame keyed here actually dispatches.
+/// The hash is the same one transcript.blood's `llm_ability_ref` derives.
+pub fn llm_client_ability_ref() -> DefinitionRef {
+    name_ref("LLM")
+}
+
+/// The handler frame for the LLM ability: one operation, the provider call.
+pub fn llm_client_frame(handler: OpHandler) -> HandlerFrame {
+    let ops = Vec.new<OpEntry>()
+    ops.push(new_op_entry(0, handler))
+    new_handler_frame(llm_client_ability_ref(), ops)
+}
+
+/// The named handler the runtime dispatches for a live provider call.
+pub fn llm_provider_handler_ref() -> OpHandler {
+    OpHandler.HandlerRef(name_ref("llm.provider.complete"))
+}
+
+// -------------------------------------------------------------------- tests
+
+/// A transport that answers with a canned OpenAI completion.
+priv fn llm_test_transport_openai(request: LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError> {
+    let headers = Vec.new<LlmHttpHeader>()
+    headers.push(LlmHttpHeader { name: "content-type", value: "application/json" })
+    headers.push(LlmHttpHeader { name: "x-echo-url", value: "${request.url}" })
+    .Ok(LlmHttpResponse {
+        status: 200
+        headers: headers
+        body: "{\"model\":\"gpt-4o-mini\",\"choices\":[{\"message\":{\"content\":\"hi there\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}"
+    })
+}
+
+/// A transport that answers with a canned Anthropic completion.
+priv fn llm_test_transport_anthropic(request: LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError> {
+    let _ = request
+    .Ok(LlmHttpResponse {
+        status: 200
+        headers: Vec.new<LlmHttpHeader>()
+        body: "{\"model\":\"claude-haiku-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"hi there\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}"
+    })
+}
+
+/// A transport that fails the way a dropped connection fails.
+priv fn llm_test_transport_error(request: LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError> {
+    let _ = request
+    .Err(LlmHttpError { reason: "connection reset by peer" })
+}
+
+/// A transport that answers with a provider failure, body included.
+priv fn llm_test_transport_server_error(request: LlmHttpRequest) -> Result<LlmHttpResponse, LlmHttpError> {
+    let _ = request
+    .Ok(LlmHttpResponse {
+        status: 500
+        headers: Vec.new<LlmHttpHeader>()
+        body: "{\"secret\":\"leak\"}"
+    })
+}
+
+priv fn llm_test_client(provider: LlmCtrlProvider, url: str) -> LlmClient {
+    llm_client_new(
+        provider,
+        LlmCtrlConfig {
+            url: url.clone()
+            key: "sk-test"
+            model: "gpt-4o-mini"
+            tokens: 4096
+            timeout_ms: 1000
+            effort: ""
+        },
+        LlmClientRates { prompt_per_mtok: 0, completion_per_mtok: 0 }
+    )
+}
+
+priv fn llm_test_client_priced() -> LlmClient {
+    llm_client_new(
+        LlmCtrlProvider.Openai,
+        LlmCtrlConfig {
+            url: "https://api.openai.com/v1"
+            key: "sk-test"
+            model: "gpt-4o-mini"
+            tokens: 4096
+            timeout_ms: 1000
+            effort: ""
+        },
+        LlmClientRates { prompt_per_mtok: 1000000, completion_per_mtok: 2000000 }
+    )
+}
+
+priv fn llm_test_messages() -> Vec<LlmWireMessage> {
+    let messages = Vec.new<LlmWireMessage>()
+    messages.push(LlmWireMessage { role: LlmWireRole.User, content: "hi" })
+    messages
+}
+
+priv fn llm_test_env_none(key: str) -> Option<str> {
+    let _ = key
+    .None
+}
+
+priv fn llm_test_env_openai(key: str) -> Option<str> {
+    if key == "OPENAI_API_KEY" {
+        .Some("sk-test")
+    } else {
+        .None
+    }
+}
+
+priv fn llm_test_env_anthropic(key: str) -> Option<str> {
+    if key == "ANTHROPIC_API_KEY" {
+        .Some("sk-ant-test")
+    } else {
+        .None
+    }
+}
+
+priv fn llm_test_env_rates(key: str) -> Option<str> {
+    if key == "GLEAMUNISON_LLM_PROMPT_RATE_MICRO_USD" {
+        .Some("1000000")
+    } else if key == "GLEAMUNISON_LLM_COMPLETION_RATE_MICRO_USD" {
+        .Some("2000000")
+    } else {
+        .None
+    }
+}
+
+priv fn llm_test_env_budget(key: str) -> Option<str> {
+    if key == "LLM_BUDGET_MAX_TOKENS" {
+        .Some("5000")
+    } else if key == "LLM_BUDGET_MAX_CALLS" {
+        .Some("7")
+    } else {
+        .None
+    }
+}
+
+test "llm_http clamps the deadline into the house bounds" {
+    assert llm_http_clamp_timeout(0) == 1
+    assert llm_http_clamp_timeout(5000) == 5000
+    assert llm_http_clamp_timeout(llm_ctrl_max_timeout_ms) == llm_ctrl_max_timeout_ms
+    assert llm_http_clamp_timeout(llm_ctrl_max_timeout_ms + 1) == llm_ctrl_max_timeout_ms
+}
+
+test "llm_request_for builds the provider request and clamps the deadline" {
+    let request = llm_request_for(
+        llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1"),
+        llm_test_messages()
+    )
+    assert request.method == "POST"
+    assert request.url == "https://api.openai.com/v1/chat/completions"
+    assert request.timeout_ms == 1000
+    assert llm_http_header_value(request.headers, "authorization") == .Some("Bearer sk-test")
+    assert llm_http_header_value(request.headers, "content-type") == .Some("application/json")
+    assert request.body.contains("\"model\":\"gpt-4o-mini\"")
+    assert request.body.contains("\"content\":\"hi\"")
+}
+
+test "llm_dispatch reads the completion out of the transport's answer" {
+    let got = llm_dispatch(
+        llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1"),
+        llm_test_transport_openai,
+        llm_test_messages()
+    )
+    match got {
+        .Ok(c) => {
+            assert c.content == "hi there"
+            assert c.model == "gpt-4o-mini"
+            assert c.usage.input_tokens == 11
+            assert c.usage.output_tokens == 7
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "llm_dispatch reads an anthropic completion the same way" {
+    let got = llm_dispatch(
+        llm_test_client(LlmCtrlProvider.Anthropic, "https://api.anthropic.com"),
+        llm_test_transport_anthropic,
+        llm_test_messages()
+    )
+    match got {
+        .Ok(c) => {
+            assert c.content == "hi there"
+            assert c.model == "claude-haiku-4-5"
+            assert c.usage.input_tokens == 11
+            assert c.usage.output_tokens == 7
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "llm_dispatch turns a transport failure into a transport error" {
+    let got = llm_dispatch(
+        llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1"),
+        llm_test_transport_error,
+        llm_test_messages()
+    )
+    match got {
+        .Err(LlmWireError.TransportError { reason }) => assert reason == "connection reset by peer",
+        .Err(_) => assert false,
+        .Ok(_) => assert false
+    }
+}
+
+test "llm_dispatch refuses a failed status without echoing the body" {
+    let got = llm_dispatch(
+        llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1"),
+        llm_test_transport_server_error,
+        llm_test_messages()
+    )
+    match got {
+        .Err(LlmWireError.HttpError { status, body }) => {
+            assert status == 500
+            assert body == "provider_error_body_omitted"
+        }
+        .Err(_) => assert false,
+        .Ok(_) => assert false
+    }
+}
+
+test "llm_complete settles the call into the ledger and prices it" {
+    let book = llm_settle_new(LlmCtrlProvider.Openai, 1000, 4)
+    let outcome = match llm_complete(
+        book,
+        llm_test_client_priced(),
+        llm_test_transport_openai,
+        "hi"
+    ) {
+        .Ok(o) => o
+        .Err(f) => {
+            assert false
+            LlmClientOutcome {
+                book: f.book
+                content: ""
+                model: ""
+                usage: LlmUsage { input_tokens: 0, output_tokens: 0 }
+                cost_micro_usd: 0
+            }
+        }
+    }
+    assert outcome.content == "hi there"
+    assert outcome.model == "gpt-4o-mini"
+    assert outcome.book.in_flight == 0
+    assert outcome.book.ok_calls == 1
+    assert outcome.book.failed_calls == 0
+    assert outcome.book.budget.used_tokens == 18
+    assert outcome.book.budget.used_calls == 1
+    // 11 prompt tokens at $1 per 1M tokens, 7 completion tokens at $2.
+    assert outcome.cost_micro_usd == 25
+}
+
+test "llm_complete records a failed call and releases the slot" {
+    let book = llm_settle_new(LlmCtrlProvider.Openai, 1000, 4)
+    let failed = match llm_complete(
+        book,
+        llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1"),
+        llm_test_transport_error,
+        "hi"
+    ) {
+        .Ok(_) => {
+            assert false
+            LlmClientFailure { reason: "", book: book }
+        }
+        .Err(f) => f
+    }
+    assert failed.reason == "transport: connection reset by peer"
+    assert failed.book.in_flight == 0
+    assert failed.book.failed_calls == 1
+    assert failed.book.ok_calls == 0
+    assert failed.book.budget.used_tokens == 0
+    assert failed.book.budget.used_calls == 0
+}
+
+test "llm_complete refuses a spend over the ceiling and hands the ledger back" {
+    let book = llm_settle_new(LlmCtrlProvider.Openai, 5, 4)
+    let refused = match llm_complete(
+        book,
+        llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1"),
+        llm_test_transport_openai,
+        "hi"
+    ) {
+        .Ok(_) => {
+            assert false
+            LlmClientFailure { reason: "", book: book }
+        }
+        .Err(f) => f
+    }
+    assert refused.reason == "llm budget: could not spend for openai"
+    // The refused spend changed nothing: the caller still owns the admitted
+    // ledger and must release the slot itself.
+    assert refused.book.in_flight == 1
+    assert refused.book.budget.used_tokens == 0
+    assert refused.book.budget.used_calls == 0
+}
+
+test "llm_complete_with_env resolves the client from the injected environment" {
+    let outcome = match llm_complete_with_env(
+        "hi",
+        LlmCtrlProvider.Openai,
+        llm_test_env_openai,
+        llm_test_transport_openai
+    ) {
+        .Ok(o) => o
+        .Err(f) => {
+            assert false
+            LlmClientOutcome {
+                book: f.book
+                content: ""
+                model: ""
+                usage: LlmUsage { input_tokens: 0, output_tokens: 0 }
+                cost_micro_usd: 0
+            }
+        }
+    }
+    assert outcome.content == "hi there"
+    assert outcome.book.budget.used_calls == 1
+}
+
+test "llm_complete_with_env names the missing variable instead of calling out" {
+    let refused = match llm_complete_with_env(
+        "hi",
+        LlmCtrlProvider.Openai,
+        llm_test_env_none,
+        llm_test_transport_openai
+    ) {
+        .Ok(_) => {
+            assert false
+            LlmClientFailure { reason: "", book: llm_settle_new(LlmCtrlProvider.Openai, 1000, 4) }
+        }
+        .Err(f) => f
+    }
+    assert refused.reason == "llm: missing OPENAI_API_KEY in environment"
+    // Nothing was admitted, so nothing is in flight.
+    assert refused.book.in_flight == 0
+    assert refused.book.budget.used_calls == 0
+}
+
+test "llm_detect_provider follows the anthropic key when it is set" {
+    assert llm_detect_provider(llm_test_env_openai) == LlmCtrlProvider.Openai
+    assert llm_detect_provider(llm_test_env_anthropic) == LlmCtrlProvider.Anthropic
+}
+
+test "llm_client_resolve reads the provider configuration from the environment" {
+    let client = match llm_client_resolve(LlmCtrlProvider.Openai, llm_test_env_openai) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            llm_test_client(LlmCtrlProvider.Openai, "https://api.openai.com/v1")
+        }
+    }
+    assert client.provider == LlmCtrlProvider.Openai
+    assert client.config.url == "https://api.openai.com/v1"
+    assert client.config.model == "gpt-4o-mini"
+    assert client.config.tokens == 4096
+    assert client.rates.prompt_per_mtok == 0
+}
+
+test "llm_client_rates reads the rate environment and defaults to zero" {
+    let zero = llm_client_rates(llm_test_env_none)
+    assert zero.prompt_per_mtok == 0
+    assert zero.completion_per_mtok == 0
+    let priced = llm_client_rates(llm_test_env_rates)
+    assert priced.prompt_per_mtok == 1000000
+    assert priced.completion_per_mtok == 2000000
+}
+
+test "llm_client_book_from_env reads the budget ceilings and defaults them" {
+    let defaults = llm_client_book_from_env(LlmCtrlProvider.Openai, llm_test_env_none)
+    assert defaults.budget.max_tokens == 1000000
+    assert defaults.budget.max_calls == 100
+    let priced = llm_client_book_from_env(LlmCtrlProvider.Openai, llm_test_env_budget)
+    assert priced.budget.max_tokens == 5000
+    assert priced.budget.max_calls == 7
+}
+
+test "llm_cost_micro_usd prices a completion in micro dollars" {
+    assert llm_cost_micro_usd(11, 7, 1000000, 2000000) == 25
+    assert llm_cost_micro_usd(0, 0, 1000000, 2000000) == 0
+    assert llm_cost_micro_usd(1000000, 0, 1000000, 2000000) == 1000000
+    // No rates, no cost: metering still ran.
+    assert llm_cost_micro_usd(11, 7, 0, 0) == 0
+}
+
+test "llm_messages_from_json reads the messages array and refuses a bad one" {
+    let messages = match llm_messages_from_json("[{\"role\":\"user\",\"content\":\"hi\"}]") {
+        .Ok(m) => m
+        .Err(_) => Vec.new<LlmWireMessage>()
+    }
+    assert messages.len() == 1
+    match messages.get_view(0) {
+        .Some(m) => {
+            assert m.role == LlmWireRole.User
+            assert m.content == "hi"
+        }
+        .None => assert false
+    }
+    match llm_messages_from_json("not json") {
+        .Err(LlmWireError.DecodeError { reason }) => assert reason == "messages json: undecodable",
+        .Err(_) => assert false,
+        .Ok(_) => assert false
+    }
+    match llm_messages_from_json("[{\"role\":\"tool\",\"content\":\"hi\"}]") {
+        .Err(LlmWireError.DecodeError { reason }) => assert reason == "messages shape mismatch",
+        .Err(_) => assert false,
+        .Ok(_) => assert false
+    }
+    match llm_messages_from_json("{\"role\":\"user\",\"content\":\"hi\"}") {
+        .Err(LlmWireError.DecodeError { reason }) => assert reason == "messages shape mismatch",
+        .Err(_) => assert false,
+        .Ok(_) => assert false
+    }
+}
+
+test "llm_error_string is the redaction boundary" {
+    assert llm_error_string(LlmWireError.TransportError { reason: "connection reset" }) == "transport: connection reset"
+    assert llm_error_string(LlmWireError.HttpError { status: 500, body: "provider_error_body_omitted" }) == "http 500: provider_error_body_omitted"
+    assert llm_error_string(LlmWireError.DecodeError { reason: "response shape mismatch" }) == "decode: response shape mismatch"
+    // The retry vocabulary reads these sentences the same way.
+    assert llm_ctrl_retryable(llm_error_string(LlmWireError.TransportError { reason: "connection reset" }))
+    assert llm_ctrl_retryable(llm_error_string(LlmWireError.HttpError { status: 500, body: "provider_error_body_omitted" }))
+    assert !llm_ctrl_retryable(llm_error_string(LlmWireError.DecodeError { reason: "response shape mismatch" }))
+}
+
+test "llm_client_frame keys the LLM ability" {
+    assert llm_client_ability_ref() == name_ref("LLM")
+    let frame = llm_client_frame(llm_provider_handler_ref())
+    assert frame.ability == llm_client_ability_ref()
+    assert frame.ops.len() == 1
+    assert frame.ops[0].index == 0
+    assert frame.ops[0].handler == llm_provider_handler_ref()
+}
+
+test "llm_complete_env reads the real process environment" {
+    let ok = provide { std.sys.Host } {
+        let provider = llm_detect_provider(env_process_lookup)
+        let outcome = if provider == LlmCtrlProvider.Openai {
+            llm_complete_env("hi", llm_test_transport_openai)
+        } else {
+            llm_complete_env("hi", llm_test_transport_anthropic)
+        }
+        match outcome {
+            .Ok(o) => o.content == "hi there",
+            // No credential in the ambient environment, or a settings
+            // refusal: both are the seam answering, not a crash.
+            .Err(f) => f.reason.starts_with("llm: missing") || f.reason.starts_with("settings:")
+        }
+    }
+    assert ok
+}

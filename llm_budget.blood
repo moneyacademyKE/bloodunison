@@ -1,0 +1,75 @@
+namespace bloodunison
+
+/// LLM token/cost budget & deterministic settlement ported from
+/// gleamunison/{llm_types,llm_budget,llm_settlement}.gleam.
+@derive(Copy, Eq)
+pub struct LlmUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+@derive(Copy, Eq)
+pub struct LlmBudget {
+    pub max_tokens: u64
+    pub max_calls: u64
+    pub used_tokens: u64
+    pub used_calls: u64
+}
+
+@derive(Eq)
+pub enum BudgetDenial {
+    TokenLimitExceeded { limit: u64, attempted: u64 }
+    CallLimitExceeded { limit: u64, attempted: u64 }
+}
+
+pub fn new_llm_budget(max_tokens: u64, max_calls: u64) -> LlmBudget {
+    LlmBudget { max_tokens: max_tokens, max_calls: max_calls, used_tokens: 0, used_calls: 0 }
+}
+
+pub fn LlmBudget.remaining_tokens(b: LlmBudget) -> u64 {
+    if b.used_tokens >= b.max_tokens { 0 } else { b.max_tokens - b.used_tokens }
+}
+
+/// Settle one completed LLM call against `b`, failing loudly if either ceiling is exceeded.
+pub fn settle_call(b: LlmBudget, usage: LlmUsage) -> LlmBudget fails { BudgetDenial } {
+    let next_calls = b.used_calls + 1
+    if next_calls > b.max_calls {
+        fail BudgetDenial.CallLimitExceeded { limit: b.max_calls, attempted: next_calls }
+    }
+    let next_tokens = b.used_tokens + usage.input_tokens + usage.output_tokens
+    if next_tokens > b.max_tokens {
+        fail BudgetDenial.TokenLimitExceeded { limit: b.max_tokens, attempted: next_tokens }
+    }
+    LlmBudget {
+        max_tokens: b.max_tokens
+        max_calls: b.max_calls
+        used_tokens: next_tokens
+        used_calls: next_calls
+    }
+}
+
+test "llm_budget settles usage and refuses token and call overruns" {
+    let b0 = new_llm_budget(1000, 2)
+    let b1 = try { settle_call(b0, LlmUsage { input_tokens: 300, output_tokens: 200 })? } catch { _ => b0 }
+    assert b1.remaining_tokens() == 500
+    assert b1.used_calls == 1
+
+    let over_tok = try {
+        let _ = settle_call(b1, LlmUsage { input_tokens: 400, output_tokens: 200 })?
+        false
+    } catch {
+        BudgetDenial.TokenLimitExceeded { .. } => true
+        _ => false
+    }
+    assert over_tok
+
+    let b2 = try { settle_call(b1, LlmUsage { input_tokens: 50, output_tokens: 50 })? } catch { _ => b1 }
+    let over_calls = try {
+        let _ = settle_call(b2, LlmUsage { input_tokens: 1, output_tokens: 1 })?
+        false
+    } catch {
+        BudgetDenial.CallLimitExceeded { .. } => true
+        _ => false
+    }
+    assert over_calls
+}

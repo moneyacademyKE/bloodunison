@@ -1,0 +1,1045 @@
+namespace bloodunison
+
+// Port of Gleamunison's genesis.gleam: the runtime builtins and the
+// content-addressed refs that name them.
+//
+// A genesis ref is not a hash. Gleam's `identity.hash_from_bytes` stores the
+// bytes verbatim, so a builtin ref is the raw 256-bit big-endian encoding of
+// its ordinal: thirty-one zero bytes and the ordinal in the last byte.
+// Blood's `hash_from_bytes` copies bytes into a zeroed 32-byte array the same
+// way, so feeding it those bytes reproduces the Gleam ref byte for byte.
+//
+// Ordinals 54 and 55 stay reserved for ability refs. Abilities resolve by
+// name hash (the one name-ref derivation in identity), not by ordinal, so no
+// accessor lives here.
+//
+// Every top-level helper carries a `gen0_`/`boot_` prefix: Blood shares one
+// flat namespace per package, and a bare `named` or `entries` would collide
+// with the rest of bloodunison.
+
+/// The genesis ref for an ordinal: the 256-bit big-endian encoding of the
+/// ordinal, stored raw (Gleam's `identity.hash_from_bytes(<<N:256>>)`).
+priv fn gen0_ordinal_ref(ordinal: u8) -> DefinitionRef {
+    let bytes = Vec.new<u8>()
+    let zero: u8 = 0
+    let i: u64 = 0
+    while i < 31 {
+        bytes.push(zero)
+        i += 1
+    }
+    bytes.push(ordinal)
+    DefinitionRef { hash: hash_from_bytes(move bytes) }
+}
+
+// Arithmetic (101-102)
+/// Ordinal 1: integer addition.
+pub fn gen0_builtin_int_add() -> DefinitionRef {
+    gen0_ordinal_ref(1)
+}
+
+/// Ordinal 2: read one line from the console.
+pub fn gen0_builtin_io_read_line() -> DefinitionRef {
+    gen0_ordinal_ref(2)
+}
+
+/// Ordinal 5: spawn a process.
+pub fn gen0_builtin_process_spawn() -> DefinitionRef {
+    gen0_ordinal_ref(5)
+}
+
+/// Ordinal 6: the current process.
+pub fn gen0_builtin_process_self() -> DefinitionRef {
+    gen0_ordinal_ref(6)
+}
+
+/// Ordinal 7: send a message to a process.
+pub fn gen0_builtin_process_send() -> DefinitionRef {
+    gen0_ordinal_ref(7)
+}
+
+/// Ordinal 8: receive a message from a process.
+pub fn gen0_builtin_process_recv() -> DefinitionRef {
+    gen0_ordinal_ref(8)
+}
+
+/// Ordinal 9: sleep for a while.
+pub fn gen0_builtin_timer_sleep() -> DefinitionRef {
+    gen0_ordinal_ref(9)
+}
+
+/// Ordinal 10: the current time.
+pub fn gen0_builtin_timer_now() -> DefinitionRef {
+    gen0_ordinal_ref(10)
+}
+
+/// Ordinal 11: subtraction.
+pub fn gen0_builtin_sub() -> DefinitionRef {
+    gen0_ordinal_ref(11)
+}
+
+/// Ordinal 12: multiplication.
+pub fn gen0_builtin_mul() -> DefinitionRef {
+    gen0_ordinal_ref(12)
+}
+
+/// Ordinal 13: division.
+pub fn gen0_builtin_div() -> DefinitionRef {
+    gen0_ordinal_ref(13)
+}
+
+/// Ordinal 14: remainder.
+pub fn gen0_builtin_mod() -> DefinitionRef {
+    gen0_ordinal_ref(14)
+}
+
+/// Ordinal 15: equality.
+pub fn gen0_builtin_eq() -> DefinitionRef {
+    gen0_ordinal_ref(15)
+}
+
+/// Ordinal 16: less-than.
+pub fn gen0_builtin_lt() -> DefinitionRef {
+    gen0_ordinal_ref(16)
+}
+
+/// Ordinal 17: greater-than.
+pub fn gen0_builtin_gt() -> DefinitionRef {
+    gen0_ordinal_ref(17)
+}
+
+/// Ordinal 18: boolean conjunction.
+pub fn gen0_builtin_and() -> DefinitionRef {
+    gen0_ordinal_ref(18)
+}
+
+/// Ordinal 19: boolean disjunction.
+pub fn gen0_builtin_or() -> DefinitionRef {
+    gen0_ordinal_ref(19)
+}
+
+/// Ordinal 20: boolean negation.
+pub fn gen0_builtin_not() -> DefinitionRef {
+    gen0_ordinal_ref(20)
+}
+
+/// Ordinal 21: string concatenation.
+pub fn gen0_builtin_string_concat() -> DefinitionRef {
+    gen0_ordinal_ref(21)
+}
+
+/// Ordinal 22: string length.
+pub fn gen0_builtin_string_length() -> DefinitionRef {
+    gen0_ordinal_ref(22)
+}
+
+/// Ordinal 23: string containment.
+pub fn gen0_builtin_string_contains() -> DefinitionRef {
+    gen0_ordinal_ref(23)
+}
+
+/// Ordinal 24: string slice.
+pub fn gen0_builtin_string_slice() -> DefinitionRef {
+    gen0_ordinal_ref(24)
+}
+
+/// Ordinal 25: string upcase.
+pub fn gen0_builtin_string_upcase() -> DefinitionRef {
+    gen0_ordinal_ref(25)
+}
+
+/// Ordinal 26: string downcase.
+pub fn gen0_builtin_string_downcase() -> DefinitionRef {
+    gen0_ordinal_ref(26)
+}
+
+/// Ordinal 27: string replace.
+pub fn gen0_builtin_string_replace() -> DefinitionRef {
+    gen0_ordinal_ref(27)
+}
+
+/// Ordinal 28: string split.
+pub fn gen0_builtin_string_split() -> DefinitionRef {
+    gen0_ordinal_ref(28)
+}
+
+/// Ordinal 29: string trim.
+pub fn gen0_builtin_string_trim() -> DefinitionRef {
+    gen0_ordinal_ref(29)
+}
+
+/// Ordinal 30: string to integer.
+pub fn gen0_builtin_string_to_int() -> DefinitionRef {
+    gen0_ordinal_ref(30)
+}
+
+/// Ordinal 31: list length.
+pub fn gen0_builtin_list_length() -> DefinitionRef {
+    gen0_ordinal_ref(31)
+}
+
+/// Ordinal 32: list reverse.
+pub fn gen0_builtin_list_reverse() -> DefinitionRef {
+    gen0_ordinal_ref(32)
+}
+
+/// Ordinal 33: list map.
+pub fn gen0_builtin_list_map() -> DefinitionRef {
+    gen0_ordinal_ref(33)
+}
+
+/// Ordinal 34: list filter.
+pub fn gen0_builtin_list_filter() -> DefinitionRef {
+    gen0_ordinal_ref(34)
+}
+
+/// Ordinal 35: list fold.
+pub fn gen0_builtin_list_fold() -> DefinitionRef {
+    gen0_ordinal_ref(35)
+}
+
+/// Ordinal 36: list append.
+pub fn gen0_builtin_list_append() -> DefinitionRef {
+    gen0_ordinal_ref(36)
+}
+
+/// Ordinal 37: list flatten.
+pub fn gen0_builtin_list_flatten() -> DefinitionRef {
+    gen0_ordinal_ref(37)
+}
+
+/// Ordinal 38: list membership.
+pub fn gen0_builtin_list_member() -> DefinitionRef {
+    gen0_ordinal_ref(38)
+}
+
+/// Ordinal 39: integer range.
+pub fn gen0_builtin_list_range() -> DefinitionRef {
+    gen0_ordinal_ref(39)
+}
+
+/// Ordinal 40: list sort.
+pub fn gen0_builtin_list_sort() -> DefinitionRef {
+    gen0_ordinal_ref(40)
+}
+
+/// Ordinal 41: pair construction.
+pub fn gen0_builtin_pair() -> DefinitionRef {
+    gen0_ordinal_ref(41)
+}
+
+/// Ordinal 42: first element of a pair.
+pub fn gen0_builtin_fst() -> DefinitionRef {
+    gen0_ordinal_ref(42)
+}
+
+/// Ordinal 43: second element of a pair.
+pub fn gen0_builtin_snd() -> DefinitionRef {
+    gen0_ordinal_ref(43)
+}
+
+/// Ordinal 44: the left side of an either.
+pub fn gen0_builtin_left() -> DefinitionRef {
+    gen0_ordinal_ref(44)
+}
+
+/// Ordinal 45: the right side of an either.
+pub fn gen0_builtin_right() -> DefinitionRef {
+    gen0_ordinal_ref(45)
+}
+
+/// Ordinal 46: empty dictionary.
+pub fn gen0_builtin_dict_new() -> DefinitionRef {
+    gen0_ordinal_ref(46)
+}
+
+/// Ordinal 47: dictionary lookup.
+pub fn gen0_builtin_dict_get() -> DefinitionRef {
+    gen0_ordinal_ref(47)
+}
+
+/// Ordinal 48: dictionary insert.
+pub fn gen0_builtin_dict_set() -> DefinitionRef {
+    gen0_ordinal_ref(48)
+}
+
+/// Ordinal 49: empty set.
+pub fn gen0_builtin_set_new() -> DefinitionRef {
+    gen0_ordinal_ref(49)
+}
+
+/// Ordinal 50: set insert.
+pub fn gen0_builtin_set_insert() -> DefinitionRef {
+    gen0_ordinal_ref(50)
+}
+
+/// Ordinal 51: JSON parse.
+pub fn gen0_builtin_json_parse() -> DefinitionRef {
+    gen0_ordinal_ref(51)
+}
+
+/// Ordinal 52: HTTP GET.
+pub fn gen0_builtin_http_get() -> DefinitionRef {
+    gen0_ordinal_ref(52)
+}
+
+/// Ordinal 53: file read.
+pub fn gen0_builtin_file_read() -> DefinitionRef {
+    gen0_ordinal_ref(53)
+}
+
+/// Ordinal 56: dictionary keys.
+pub fn gen0_builtin_dict_keys() -> DefinitionRef {
+    gen0_ordinal_ref(56)
+}
+
+// ---------------------------------------------------------------------------
+// bootstrap_types.gleam -> the type constructors the runtime supplies.
+// ---------------------------------------------------------------------------
+
+/// The ref a builtin type constructor resolves to. Delegates to the one
+/// name-ref derivation in identity: a second copy here could drift and
+/// orphan every stored type reference.
+pub fn boot_type_named(name: str) -> DefinitionRef {
+    name_ref(name)
+}
+
+/// Apply a builtin type constructor to its arguments.
+pub fn boot_type_apply(name: str, args: Vec<Type>) -> Type {
+    Type.App { name: boot_type_named(name), args: args.clone() }
+}
+
+/// One type argument.
+priv fn boot_type_args1(a: Type) -> Vec<Type> {
+    let v = Vec.new<Type>()
+    v.push(a.clone())
+    v
+}
+
+/// Two type arguments.
+priv fn boot_type_args2(a: Type, b: Type) -> Vec<Type> {
+    let v = Vec.new<Type>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+/// Three type arguments.
+priv fn boot_type_args3(a: Type, b: Type, c: Type) -> Vec<Type> {
+    let v = Vec.new<Type>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v
+}
+
+/// A type variable.
+pub fn boot_type_var(index: i64) -> Type {
+    Type.TypeVar(index)
+}
+
+/// The builtin integer type.
+pub fn boot_type_int() -> Type {
+    Type.Builtin(BuiltinType.IntType)
+}
+
+/// The builtin text type.
+pub fn boot_type_text() -> Type {
+    Type.Builtin(BuiltinType.TextType)
+}
+
+/// The type of a builtin function. Gleam's `f/2` folds the empty-input case
+/// to the output alone; that fold is kept so the stored signatures stay the
+/// same shapes the Gleamunison runtime stored.
+priv fn boot_type_fn(inputs: Vec<Type>, output: Type) -> Type {
+    if inputs.len() == 0 {
+        output.clone()
+    } else {
+        Type.Fn {
+            params: inputs.clone()
+            result: output.clone()
+            reqs: Requirement { abilities: Vec.new<ReqElement>() }
+        }
+    }
+}
+
+/// The type of a host operation: a function type that requires `ability`.
+/// Gleam's `host/3` folds the empty-input case the same way `f/2` does, which
+/// drops the requirement — parity kept, not endorsed.
+priv fn boot_type_host(inputs: Vec<Type>, output: Type, ability: str) -> Type {
+    if inputs.len() == 0 {
+        output.clone()
+    } else {
+        let els = Vec.new<ReqElement>()
+        els.push(ReqElement.Concrete(AbilityRef { decl: boot_type_named(ability) }))
+        Type.Fn {
+            params: inputs.clone()
+            result: output.clone()
+            reqs: Requirement { abilities: els }
+        }
+    }
+}
+
+/// `List` of `element`.
+pub fn boot_type_list_of(element: Type) -> Type {
+    boot_type_apply("List", boot_type_args1(element))
+}
+
+/// `Dict` from `key` to `value`.
+pub fn boot_type_dict_of(key: Type, value: Type) -> Type {
+    boot_type_apply("Dict", boot_type_args2(key, value))
+}
+
+/// `Set` of `element`.
+pub fn boot_type_set_of(element: Type) -> Type {
+    boot_type_apply("Set", boot_type_args1(element))
+}
+
+/// `Pair` of `first` and `second`.
+pub fn boot_type_pair_of(first: Type, second: Type) -> Type {
+    boot_type_apply("Pair", boot_type_args2(first, second))
+}
+
+/// `Either` of `left` and `right`.
+pub fn boot_type_either_of(left: Type, right: Type) -> Type {
+    boot_type_apply("Either", boot_type_args2(left, right))
+}
+
+/// The runtime process type.
+pub fn boot_type_process() -> Type {
+    boot_type_apply("Process", Vec.new<Type>())
+}
+
+/// A host value whose runtime representation carries no language type tag.
+/// This is explicit and local to the FFI boundary, unlike TypeVar(-1), which
+/// means inference failed and must never become a stored identity.
+pub fn boot_type_host_value() -> Type {
+    boot_type_apply("HostValue", Vec.new<Type>())
+}
+
+/// The single owner of the builtin type-name list: resolves a runtime
+/// type-constructor ref to its printed name, or None for user types.
+pub fn boot_type_name(def_ref: DefinitionRef) -> Option<str> {
+    let names = ["List", "Dict", "Set", "Pair", "Either", "Process", "HostValue"]
+    let i: u64 = 0
+    while i < names.len() {
+        if boot_type_named(names[i]) == def_ref {
+            return .Some(names[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Is this ref one of the runtime's builtin type constructors?
+pub fn boot_type_is_type_ref(def_ref: DefinitionRef) -> bool {
+    match boot_type_name(def_ref) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bootstrap_terms.gleam -> runtime builtin signatures.
+// ---------------------------------------------------------------------------
+
+/// One runtime builtin signature: its name, its genesis ref, and its type.
+pub struct BootEntry {
+    pub name: str
+    pub def_ref: DefinitionRef
+    pub typ: Type
+}
+
+/// `Int -> Int -> Int`.
+priv fn boot_type_iii() -> Type {
+    boot_type_fn(boot_type_args2(boot_type_int(), boot_type_int()), boot_type_int())
+}
+
+/// `Text -> Text`.
+priv fn boot_type_tt() -> Type {
+    boot_type_fn(boot_type_args1(boot_type_text()), boot_type_text())
+}
+
+/// Runtime builtin signatures. Pure data: the type cache and effect evidence
+/// both read this table, so neither keeps a partial second list of builtins.
+pub fn boot_entries() -> Vec<BootEntry> {
+    let out = Vec.new<BootEntry>()
+    out.push(BootEntry { name: "add", def_ref: gen0_builtin_int_add(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "+", def_ref: gen0_builtin_int_add(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "sub", def_ref: gen0_builtin_sub(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "mul", def_ref: gen0_builtin_mul(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "div", def_ref: gen0_builtin_div(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "mod", def_ref: gen0_builtin_mod(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "read_line", def_ref: gen0_builtin_io_read_line(), typ: boot_type_text() })
+    out.push(BootEntry {
+        name: "spawn"
+        def_ref: gen0_builtin_process_spawn()
+        typ: boot_type_host(boot_type_args1(boot_type_host_value()), boot_type_process(), "Host")
+    })
+    out.push(BootEntry { name: "self", def_ref: gen0_builtin_process_self(), typ: boot_type_process() })
+    out.push(BootEntry {
+        name: "send"
+        def_ref: gen0_builtin_process_send()
+        typ: boot_type_host(boot_type_args2(boot_type_process(), boot_type_host_value()), boot_type_host_value(), "Host")
+    })
+    out.push(BootEntry { name: "recv", def_ref: gen0_builtin_process_recv(), typ: boot_type_host_value() })
+    out.push(BootEntry {
+        name: "sleep"
+        def_ref: gen0_builtin_timer_sleep()
+        typ: boot_type_host(boot_type_args1(boot_type_int()), boot_type_host_value(), "Host")
+    })
+    out.push(BootEntry { name: "now", def_ref: gen0_builtin_timer_now(), typ: boot_type_int() })
+    out.push(BootEntry {
+        name: "eq?"
+        def_ref: gen0_builtin_eq()
+        typ: boot_type_fn(boot_type_args2(boot_type_var(0), boot_type_var(0)), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "lt?"
+        def_ref: gen0_builtin_lt()
+        typ: boot_type_fn(boot_type_args2(boot_type_var(0), boot_type_var(0)), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "gt?"
+        def_ref: gen0_builtin_gt()
+        typ: boot_type_fn(boot_type_args2(boot_type_var(0), boot_type_var(0)), boot_type_int())
+    })
+    out.push(BootEntry { name: "and", def_ref: gen0_builtin_and(), typ: boot_type_iii() })
+    out.push(BootEntry { name: "or", def_ref: gen0_builtin_or(), typ: boot_type_iii() })
+    out.push(BootEntry {
+        name: "not"
+        def_ref: gen0_builtin_not()
+        typ: boot_type_fn(boot_type_args1(boot_type_int()), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "string-concat"
+        def_ref: gen0_builtin_string_concat()
+        typ: boot_type_fn(boot_type_args2(boot_type_text(), boot_type_text()), boot_type_text())
+    })
+    out.push(BootEntry {
+        name: "string-length"
+        def_ref: gen0_builtin_string_length()
+        typ: boot_type_fn(boot_type_args1(boot_type_text()), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "string-contains?"
+        def_ref: gen0_builtin_string_contains()
+        typ: boot_type_fn(boot_type_args2(boot_type_text(), boot_type_text()), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "string-slice"
+        def_ref: gen0_builtin_string_slice()
+        typ: boot_type_fn(boot_type_args3(boot_type_text(), boot_type_int(), boot_type_int()), boot_type_text())
+    })
+    out.push(BootEntry { name: "string-upcase", def_ref: gen0_builtin_string_upcase(), typ: boot_type_tt() })
+    out.push(BootEntry { name: "string-downcase", def_ref: gen0_builtin_string_downcase(), typ: boot_type_tt() })
+    out.push(BootEntry {
+        name: "string-replace"
+        def_ref: gen0_builtin_string_replace()
+        typ: boot_type_fn(boot_type_args3(boot_type_text(), boot_type_text(), boot_type_text()), boot_type_text())
+    })
+    out.push(BootEntry {
+        name: "string-split"
+        def_ref: gen0_builtin_string_split()
+        typ: boot_type_fn(boot_type_args2(boot_type_text(), boot_type_text()), boot_type_list_of(boot_type_text()))
+    })
+    out.push(BootEntry { name: "string-trim", def_ref: gen0_builtin_string_trim(), typ: boot_type_tt() })
+    out.push(BootEntry {
+        name: "string->int"
+        def_ref: gen0_builtin_string_to_int()
+        typ: boot_type_fn(boot_type_args1(boot_type_text()), boot_type_either_of(boot_type_int(), boot_type_host_value()))
+    })
+    out.push(BootEntry {
+        name: "list-length"
+        def_ref: gen0_builtin_list_length()
+        typ: boot_type_fn(boot_type_args1(boot_type_list_of(boot_type_var(0))), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "list-reverse"
+        def_ref: gen0_builtin_list_reverse()
+        typ: boot_type_fn(boot_type_args1(boot_type_list_of(boot_type_var(0))), boot_type_list_of(boot_type_var(0)))
+    })
+    out.push(BootEntry {
+        name: "list-map"
+        def_ref: gen0_builtin_list_map()
+        typ: boot_type_fn(
+            boot_type_args2(
+                boot_type_fn(boot_type_args1(boot_type_var(0)), boot_type_var(1)),
+                boot_type_list_of(boot_type_var(0))
+            ),
+            boot_type_list_of(boot_type_var(1))
+        )
+    })
+    out.push(BootEntry {
+        name: "list-filter"
+        def_ref: gen0_builtin_list_filter()
+        typ: boot_type_fn(
+            boot_type_args2(
+                boot_type_fn(boot_type_args1(boot_type_var(0)), boot_type_int()),
+                boot_type_list_of(boot_type_var(0))
+            ),
+            boot_type_list_of(boot_type_var(0))
+        )
+    })
+    out.push(BootEntry {
+        name: "list-fold"
+        def_ref: gen0_builtin_list_fold()
+        typ: boot_type_fn(
+            boot_type_args3(
+                boot_type_fn(boot_type_args1(boot_type_var(1)), boot_type_fn(boot_type_args1(boot_type_var(0)), boot_type_var(1))),
+                boot_type_var(1),
+                boot_type_list_of(boot_type_var(0))
+            ),
+            boot_type_var(1)
+        )
+    })
+    out.push(BootEntry {
+        name: "list-append"
+        def_ref: gen0_builtin_list_append()
+        typ: boot_type_fn(
+            boot_type_args2(boot_type_list_of(boot_type_var(0)), boot_type_list_of(boot_type_var(0))),
+            boot_type_list_of(boot_type_var(0))
+        )
+    })
+    out.push(BootEntry {
+        name: "list-flatten"
+        def_ref: gen0_builtin_list_flatten()
+        typ: boot_type_fn(
+            boot_type_args1(boot_type_list_of(boot_type_list_of(boot_type_var(0)))),
+            boot_type_list_of(boot_type_var(0))
+        )
+    })
+    out.push(BootEntry {
+        name: "list-member?"
+        def_ref: gen0_builtin_list_member()
+        typ: boot_type_fn(boot_type_args2(boot_type_var(0), boot_type_list_of(boot_type_var(0))), boot_type_int())
+    })
+    out.push(BootEntry {
+        name: "range"
+        def_ref: gen0_builtin_list_range()
+        typ: boot_type_fn(boot_type_args2(boot_type_int(), boot_type_int()), boot_type_list_of(boot_type_int()))
+    })
+    out.push(BootEntry { name: "list-sort", def_ref: gen0_builtin_list_sort(), typ: boot_type_host_value() })
+    out.push(BootEntry { name: "pair", def_ref: gen0_builtin_pair(), typ: boot_type_host_value() })
+    out.push(BootEntry {
+        name: "fst"
+        def_ref: gen0_builtin_fst()
+        typ: boot_type_fn(boot_type_args1(boot_type_pair_of(boot_type_var(0), boot_type_var(1))), boot_type_var(0))
+    })
+    out.push(BootEntry {
+        name: "snd"
+        def_ref: gen0_builtin_snd()
+        typ: boot_type_fn(boot_type_args1(boot_type_pair_of(boot_type_var(0), boot_type_var(1))), boot_type_var(1))
+    })
+    out.push(BootEntry {
+        name: "left"
+        def_ref: gen0_builtin_left()
+        typ: boot_type_fn(
+            boot_type_args1(boot_type_var(0)),
+            boot_type_either_of(boot_type_var(0), boot_type_var(1))
+        )
+    })
+    out.push(BootEntry {
+        name: "right"
+        def_ref: gen0_builtin_right()
+        typ: boot_type_fn(
+            boot_type_args1(boot_type_var(1)),
+            boot_type_either_of(boot_type_var(0), boot_type_var(1))
+        )
+    })
+    out.push(BootEntry {
+        name: "dict-new"
+        def_ref: gen0_builtin_dict_new()
+        typ: boot_type_dict_of(boot_type_var(0), boot_type_var(1))
+    })
+    out.push(BootEntry {
+        name: "dict-get"
+        def_ref: gen0_builtin_dict_get()
+        typ: boot_type_fn(
+            boot_type_args2(boot_type_dict_of(boot_type_var(0), boot_type_var(1)), boot_type_var(0)),
+            boot_type_host_value()
+        )
+    })
+    out.push(BootEntry {
+        name: "dict-set"
+        def_ref: gen0_builtin_dict_set()
+        typ: boot_type_fn(
+            boot_type_args3(
+                boot_type_dict_of(boot_type_var(0), boot_type_var(1)),
+                boot_type_var(0),
+                boot_type_var(1)
+            ),
+            boot_type_dict_of(boot_type_var(0), boot_type_var(1))
+        )
+    })
+    out.push(BootEntry {
+        name: "dict-keys"
+        def_ref: gen0_builtin_dict_keys()
+        typ: boot_type_fn(
+            boot_type_args1(boot_type_dict_of(boot_type_var(0), boot_type_var(1))),
+            boot_type_list_of(boot_type_var(0))
+        )
+    })
+    out.push(BootEntry { name: "set-new", def_ref: gen0_builtin_set_new(), typ: boot_type_set_of(boot_type_var(0)) })
+    out.push(BootEntry {
+        name: "set-insert"
+        def_ref: gen0_builtin_set_insert()
+        typ: boot_type_fn(
+            boot_type_args2(boot_type_set_of(boot_type_var(0)), boot_type_var(0)),
+            boot_type_set_of(boot_type_var(0))
+        )
+    })
+    out.push(BootEntry {
+        name: "json-parse"
+        def_ref: gen0_builtin_json_parse()
+        typ: boot_type_fn(boot_type_args1(boot_type_text()), boot_type_host_value())
+    })
+    out.push(BootEntry {
+        name: "http-get"
+        def_ref: gen0_builtin_http_get()
+        typ: boot_type_host(boot_type_args1(boot_type_text()), boot_type_text(), "Http")
+    })
+    out.push(BootEntry {
+        name: "file-read"
+        def_ref: gen0_builtin_file_read()
+        typ: boot_type_host(boot_type_args1(boot_type_text()), boot_type_text(), "File")
+    })
+    out
+}
+
+/// The bootstrap names whose operations reach the host. Mirrors the names
+/// Gleamunison listed, so the two ports can diff the lists directly.
+priv fn boot_is_host_entry(name: str) -> bool {
+    match name {
+        "read_line"
+        | "spawn"
+        | "self"
+        | "send"
+        | "recv"
+        | "sleep"
+        | "now"
+        | "http-get"
+        | "file-read" => true
+        _ => false
+    }
+}
+
+/// Is this ref one of the host-touching bootstrap operations?
+pub fn boot_is_host_ref(def_ref: DefinitionRef) -> bool {
+    let entries = boot_entries()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if boot_is_host_entry(e.name) && (e.def_ref == def_ref || boot_type_named(e.name) == def_ref) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The name of the builtin a synthetic ref belongs to, if any.
+pub fn boot_builtin_name_for(target: DefinitionRef) -> Option<str> {
+    let entries = boot_entries()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if e.def_ref == target {
+            return .Some(e.name.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// bootstraps.gleam -> the ability vocabulary and the init definitions.
+// ---------------------------------------------------------------------------
+
+/// Type constructors supplied by the runtime rather than user declarations.
+/// They are references in ordinary Type.App values, not a second type model.
+@derive(Eq)
+pub enum BootType {
+    BTInt
+    BTFloat
+    BTText
+    BTList
+    BTVar(str)
+}
+
+/// One operation of a bootstrap ability: its inputs and result type.
+pub struct BootOp {
+    pub name: str
+    pub inputs: Vec<BootType>
+    pub output: BootType
+}
+
+/// A bootstrap definition: either an ability with its operations, or a term
+/// with its genesis ref and type.
+pub enum BootDef {
+    BAbility { name: str, ops: Vec<BootOp> }
+    BTerm { name: str, def_ref: DefinitionRef, typ: Type }
+}
+
+/// One bootstrap type argument.
+priv fn boot_bt_args1(a: BootType) -> Vec<BootType> {
+    let v = Vec.new<BootType>()
+    v.push(a.clone())
+    v
+}
+
+/// Two bootstrap type arguments.
+priv fn boot_bt_args2(a: BootType, b: BootType) -> Vec<BootType> {
+    let v = Vec.new<BootType>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+/// Build an ability definition.
+priv fn boot_ability(name: str, ops: Vec<BootOp>) -> BootDef {
+    .BAbility { name: name.clone(), ops: ops.clone() }
+}
+
+/// The bootstrap abilities and every builtin term, in one table.
+pub fn boot_get_init_defs_data() -> Vec<BootDef> {
+    let out = Vec.new<BootDef>()
+
+    let ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "print", inputs: boot_bt_args1(.BTText), output: .BTInt })
+    out.push(boot_ability("Console", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "expect", inputs: boot_bt_args1(.BTInt), output: .BTInt })
+    out.push(boot_ability("Test", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "get", inputs: boot_bt_args1(.BTText), output: .BTText })
+    ops.push(BootOp { name: "set", inputs: boot_bt_args2(.BTText, .BTText), output: .BTText })
+    out.push(boot_ability("State", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "transact", inputs: boot_bt_args2(.BTList, .BTList), output: .BTInt })
+    ops.push(BootOp { name: "get", inputs: boot_bt_args2(.BTText, .BTText), output: .BTList })
+    ops.push(BootOp { name: "find", inputs: boot_bt_args2(.BTText, .BTText), output: .BTList })
+    out.push(boot_ability("Db", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "add", inputs: boot_bt_args2(.BTInt, .BTInt), output: .BTInt })
+    ops.push(BootOp { name: "sub", inputs: boot_bt_args2(.BTInt, .BTInt), output: .BTInt })
+    ops.push(BootOp { name: "mul", inputs: boot_bt_args2(.BTInt, .BTInt), output: .BTInt })
+    out.push(boot_ability("Math", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "show", inputs: boot_bt_args1(.BTVar("a")), output: .BTText })
+    out.push(boot_ability("Show", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp {
+        name: "forkAt"
+        inputs: boot_bt_args2(.BTVar("location"), .BTVar("a"))
+        output: .BTVar("task")
+    })
+    ops.push(BootOp { name: "await", inputs: boot_bt_args1(.BTVar("task")), output: .BTVar("a") })
+    ops.push(BootOp { name: "here", inputs: Vec.new<BootType>(), output: .BTVar("location") })
+    out.push(boot_ability("Remote", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "complete", inputs: boot_bt_args1(.BTText), output: .BTText })
+    ops.push(BootOp { name: "complete_with_system", inputs: boot_bt_args2(.BTText, .BTText), output: .BTText })
+    out.push(boot_ability("LLM", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "ambient", inputs: boot_bt_args1(.BTVar("a")), output: .BTVar("a") })
+    out.push(boot_ability("Host", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "read", inputs: boot_bt_args1(.BTText), output: .BTText })
+    out.push(boot_ability("File", ops))
+
+    ops = Vec.new<BootOp>()
+    ops.push(BootOp { name: "get", inputs: boot_bt_args1(.BTText), output: .BTText })
+    out.push(boot_ability("Http", ops))
+
+    let entries = boot_entries()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        out.push(.BTerm { name: e.name.clone(), def_ref: e.def_ref, typ: e.typ.clone() })
+        i += 1
+    }
+    out
+}
+
+/// The operations of one bootstrap ability, if it exists.
+pub fn boot_find_ability(defs: Vec<BootDef>, wanted: str) -> Option<Vec<BootOp>> {
+    let i: u64 = 0
+    while i < defs.len() {
+        let d = defs[i]
+        match d {
+            .BAbility { name, ops } => {
+                if name == wanted {
+                    return .Some(ops.clone())
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "genesis builtin refs are the raw big-endian ordinal encoding" {
+    let add_bytes = hash_to_bytes(ref_hash(gen0_builtin_int_add()))
+    assert add_bytes.len() == 32
+    assert add_bytes[0] == 0
+    assert add_bytes[30] == 0
+    assert add_bytes[31] == 1
+
+    let mul_bytes = hash_to_bytes(ref_hash(gen0_builtin_mul()))
+    assert mul_bytes[31] == 12
+
+    // Ordinals 54 and 55 stay reserved for ability refs: the builtins jump
+    // from 53 (file-read) to 56 (dict-keys).
+    let file_bytes = hash_to_bytes(ref_hash(gen0_builtin_file_read()))
+    assert file_bytes[31] == 53
+    let keys_bytes = hash_to_bytes(ref_hash(gen0_builtin_dict_keys()))
+    assert keys_bytes[31] == 56
+
+    // Distinct ordinals, distinct refs.
+    assert gen0_builtin_int_add() != gen0_builtin_mul()
+    assert gen0_builtin_dict_keys() != gen0_builtin_file_read()
+}
+
+test "genesis builtin refs are stable across calls" {
+    assert gen0_builtin_int_add() == gen0_builtin_int_add()
+    assert gen0_builtin_string_split() == gen0_builtin_string_split()
+    // "add" and "+" are two names over one ref.
+    assert gen0_builtin_int_add() == gen0_builtin_int_add()
+}
+
+test "bootstrap type constructors resolve through the one name-ref derivation" {
+    assert boot_type_named("List") == name_ref("List")
+    assert boot_type_name(boot_type_named("List")) == .Some("List")
+    assert boot_type_name(name_ref("NotAType")) == .None
+    assert boot_type_is_type_ref(boot_type_named("HostValue"))
+    assert !boot_type_is_type_ref(name_ref("NotAType"))
+
+    let list = boot_type_list_of(boot_type_var(3))
+    match list {
+        Type.App { name, args } => {
+            assert name == boot_type_named("List")
+            assert args.len() == 1
+            assert args[0] == boot_type_var(3)
+        }
+        _ => assert false
+    }
+
+    let dict = boot_type_dict_of(boot_type_var(0), boot_type_var(1))
+    match dict {
+        Type.App { name, args } => {
+            assert name == boot_type_named("Dict")
+            assert args.len() == 2
+        }
+        _ => assert false
+    }
+
+    assert boot_type_pair_of(boot_type_int(), boot_type_text()) == boot_type_apply(
+        "Pair",
+        boot_type_args2(boot_type_int(), boot_type_text())
+    )
+    assert boot_type_either_of(boot_type_int(), boot_type_host_value()) == boot_type_apply(
+        "Either",
+        boot_type_args2(boot_type_int(), boot_type_host_value())
+    )
+    assert boot_type_set_of(boot_type_int()) == boot_type_apply("Set", boot_type_args1(boot_type_int()))
+    assert boot_type_process() == boot_type_apply("Process", Vec.new<Type>())
+    assert boot_type_host_value() == boot_type_apply("HostValue", Vec.new<Type>())
+}
+
+test "the builtin table is one table, not several partial ones" {
+    let entries = boot_entries()
+    assert entries.len() == 53
+    assert entries[0].name == "add"
+    assert entries[0].def_ref == gen0_builtin_int_add()
+    assert entries[1].name == "+"
+    assert entries[1].def_ref == gen0_builtin_int_add()
+    assert entries[52].name == "file-read"
+    assert entries[52].def_ref == gen0_builtin_file_read()
+
+    // The empty-input fold matches the Gleamunison signatures: read_line has
+    // no inputs, so its stored type is the output alone.
+    assert entries[6].typ == boot_type_text()
+    // dict-new likewise: Dict(v0, v1), not a function type.
+    assert entries[44].typ == boot_type_dict_of(boot_type_var(0), boot_type_var(1))
+    // set-new likewise: Set(v0).
+    assert entries[48].typ == boot_type_set_of(boot_type_var(0))
+}
+
+test "host-touching builtins are recognised by genesis ref and by name" {
+    assert boot_is_host_ref(gen0_builtin_process_spawn())
+    assert boot_is_host_ref(gen0_builtin_io_read_line())
+    assert boot_is_host_ref(gen0_builtin_timer_now())
+    assert boot_is_host_ref(name_ref("http-get"))
+    assert boot_is_host_ref(name_ref("file-read"))
+    assert !boot_is_host_ref(gen0_builtin_int_add())
+    assert !boot_is_host_ref(name_ref("add"))
+    assert !boot_is_host_ref(name_ref("list-sort"))
+}
+
+test "a synthetic ref resolves back to its builtin name" {
+    assert boot_builtin_name_for(gen0_builtin_int_add()) == .Some("add")
+    assert boot_builtin_name_for(gen0_builtin_timer_now()) == .Some("now")
+    assert boot_builtin_name_for(gen0_builtin_dict_keys()) == .Some("dict-keys")
+    assert boot_builtin_name_for(name_ref("not-a-builtin")) == .None
+}
+
+test "init defs carry the bootstrap abilities and every builtin term" {
+    let defs = boot_get_init_defs_data()
+    // Eleven abilities plus fifty-three builtin terms.
+    assert defs.len() == 64
+
+    match defs[0] {
+        .BAbility { name, ops } => {
+            assert name == "Console"
+            assert ops.len() == 1
+            assert ops[0].name == "print"
+        }
+        _ => assert false
+    }
+
+    // The last definition is the final builtin term.
+    match defs[63] {
+        .BTerm { name, def_ref, typ } => {
+            assert name == "file-read"
+            assert def_ref == gen0_builtin_file_read()
+            assert typ == boot_type_host(boot_type_args1(boot_type_text()), boot_type_text(), "File")
+        }
+        _ => assert false
+    }
+
+    // Abilities keep their operation shapes.
+    match boot_find_ability(defs.clone(), "Show") {
+        .Some(show_ops) => {
+            assert show_ops.len() == 1
+            assert show_ops[0].name == "show"
+            assert show_ops[0].inputs[0] == .BTVar("a")
+            assert show_ops[0].output == .BTText
+        }
+        .None => assert false
+    }
+
+    match boot_find_ability(defs.clone(), "Remote") {
+        .Some(remote_ops) => {
+            assert remote_ops.len() == 3
+            assert remote_ops[0].name == "forkAt"
+            assert remote_ops[0].inputs.len() == 2
+            assert remote_ops[2].name == "here"
+            assert remote_ops[2].inputs.len() == 0
+        }
+        .None => assert false
+    }
+}

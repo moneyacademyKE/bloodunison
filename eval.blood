@@ -1,0 +1,407 @@
+namespace bloodunison
+
+/// Native defunctionalized evaluator for bloodunison Core AST:
+/// replaces Gleamunison's BEAM compiler + loader + 52 m_*.erl genesis modules
+/// with a pure value-based interpreter + explicit algebraic-effect handler stack.
+@derive(Eq)
+pub struct EnvEntry {
+    pub local: LocalVar
+    pub value: Value
+}
+
+@derive(Eq)
+pub struct EvalEnv {
+    pub entries: Vec<EnvEntry>
+}
+
+pub fn empty_env() -> EvalEnv {
+    EvalEnv { entries: Vec.new<EnvEntry>() }
+}
+
+pub fn EvalEnv.extend(env: EvalEnv, local: LocalVar, value: Value) -> EvalEnv {
+    let entries = env.entries.clone()
+    entries.push(EnvEntry { local: local, value: value.clone() })
+    EvalEnv { entries: entries }
+}
+
+pub fn EvalEnv.lookup(env: EvalEnv, local: LocalVar) -> Option<Value> {
+    let i = env.entries.len()
+    while i > 0 {
+        i -= 1
+        if env.entries[i].local == local {
+            return .Some(env.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub enum Value {
+    VInt(i64)
+    VFloat(str)
+    VText(str)
+    VList(Vec<Value>)
+    VClosure { binder: LocalVar, body: Term, env: EvalEnv }
+    VBuiltin { name: str, arity: u64, applied: Vec<Value> }
+    VConstruct { ctor_ref: DefinitionRef, args: Vec<Value> }
+}
+
+@derive(Eq)
+pub struct ActiveHandler {
+    pub ability: DefinitionRef
+    pub handler: Value
+}
+
+pub struct EvalError {
+    pub message: str
+}
+
+priv fn default_builtin(r: DefinitionRef) -> Option<Value> {
+    if r == name_ref("+") { return .Some(Value.VBuiltin { name: "+", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("-") { return .Some(Value.VBuiltin { name: "-", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("*") { return .Some(Value.VBuiltin { name: "*", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("/") { return .Some(Value.VBuiltin { name: "/", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("==") { return .Some(Value.VBuiltin { name: "==", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("<") { return .Some(Value.VBuiltin { name: "<", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref(">") { return .Some(Value.VBuiltin { name: ">", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("concat") { return .Some(Value.VBuiltin { name: "concat", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("len") { return .Some(Value.VBuiltin { name: "len", arity: 1, applied: Vec.new<Value>() }) }
+    .None
+}
+
+priv fn eval_builtin(name: str, args: Vec<Value>) -> Value fails { EvalError } {
+    if name == "len" && args.len() == 1 {
+        match args[0] {
+            Value.VList(xs) => return Value.VInt(xs.len().to_i64())
+            Value.VText(s) => return Value.VInt(s.len().to_i64())
+            _ => fail EvalError { message: "len expects list or text" }
+        }
+    }
+    if args.len() == 2 {
+        if name == "concat" {
+            if args[0] is Value.VText(a) {
+                if args[1] is Value.VText(b) {
+                    return Value.VText("$a$b")
+                }
+            }
+            fail EvalError { message: "concat expects two text values" }
+        }
+        if name == "==" {
+            return if args[0] == args[1] { Value.VInt(1) } else { Value.VInt(0) }
+        }
+        if args[0] is Value.VInt(a) {
+            if args[1] is Value.VInt(b) {
+                if name == "+" { return Value.VInt(a + b) }
+                if name == "-" { return Value.VInt(a - b) }
+                if name == "*" { return Value.VInt(a * b) }
+                if name == "/" {
+                    if b == 0 { fail EvalError { message: "division by zero" } }
+                    return Value.VInt(a / b)
+                }
+                if name == "<" { return if a < b { Value.VInt(1) } else { Value.VInt(0) } }
+                if name == ">" { return if a > b { Value.VInt(1) } else { Value.VInt(0) } }
+            }
+        }
+    }
+    fail EvalError { message: "unsupported builtin application: $name" }
+}
+
+priv fn match_pattern(pat: Pattern, val: Value, env: EvalEnv) -> Option<EvalEnv> {
+    match pat {
+        Pattern.PatVar(lv) => .Some(env.extend(lv, val.clone()))
+        Pattern.PatInt(n) => {
+            if val is Value.VInt(m) {
+                if n == m { .Some(env.clone()) } else { .None }
+            } else {
+                .None
+            }
+        }
+        Pattern.PatText(s) => {
+            if val is Value.VText(t) {
+                if s == t { .Some(env.clone()) } else { .None }
+            } else {
+                .None
+            }
+        }
+        Pattern.PatEmptyList => {
+            if val is Value.VList(xs) {
+                if xs.len() == 0 { .Some(env.clone()) } else { .None }
+            } else {
+                .None
+            }
+        }
+        Pattern.PatCons { head, tail } => {
+            if val is Value.VList(xs) {
+                if xs.len() >= 1 {
+                    let rest = Vec.new<Value>()
+                    let i: u64 = 1
+                    while i < xs.len() {
+                        rest.push(xs[i].clone())
+                        i += 1
+                    }
+                    let e1 = env.extend(head, xs[0].clone())
+                    .Some(e1.extend(tail, Value.VList(rest)))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        Pattern.PatAs { bound, inner } => {
+            let e1 = env.extend(bound, val.clone())
+            match_pattern(inner, val, e1)
+        }
+        Pattern.PatConstructor { ctor_ref, args } => {
+            if val is Value.VConstruct { ctor_ref: vr, args: vargs } {
+                if vr != ctor_ref || args.len() != vargs.len() {
+                    return .None
+                }
+                let cur = env.clone()
+                let i: u64 = 0
+                while i < args.len() {
+                    if match_pattern(args[i], vargs[i], cur) is .Some(next_env) {
+                        cur = next_env
+                    } else {
+                        return .None
+                    }
+                    i += 1
+                }
+                .Some(cur)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn apply_value(fn_val: Value, arg_val: Value, cb: Codebase, handlers: Vec<ActiveHandler>) -> Value fails { EvalError } {
+    match fn_val {
+        Value.VClosure { binder, body, env } => {
+            let next_env = env.extend(binder, arg_val.clone())
+            eval_term_with(body, next_env, cb, handlers)?
+        }
+        Value.VBuiltin { name, arity, applied } => {
+            let next_args = applied.clone()
+            next_args.push(arg_val.clone())
+            if next_args.len() == arity {
+                eval_builtin(name, next_args)?
+            } else {
+                Value.VBuiltin { name: name.clone(), arity: arity, applied: next_args }
+            }
+        }
+        _ => fail EvalError { message: "attempted to apply a non-function value" }
+    }
+}
+
+pub fn eval_term(term: Term, env: EvalEnv, cb: Codebase) -> Value fails { EvalError } {
+    eval_term_with(term, env, cb, Vec.new<ActiveHandler>())?
+}
+
+priv fn eval_term_with(term: Term, env: EvalEnv, cb: Codebase, handlers: Vec<ActiveHandler>) -> Value fails { EvalError } {
+    match term {
+        Term.Located { inner, .. } => eval_term_with(inner, env, cb, handlers)?
+        Term.Int(n) => Value.VInt(n)
+        Term.Float(f) => Value.VFloat(f.clone())
+        Term.Text(s) => Value.VText(s.clone())
+        Term.List(ts) => {
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < ts.len() {
+                out.push(eval_term_with(ts[i], env, cb, handlers)?)
+                i += 1
+            }
+            Value.VList(out)
+        }
+        Term.LocalVarRef(lv) => {
+            if env.lookup(lv) is .Some(v) {
+                v
+            } else {
+                fail EvalError { message: "unbound local variable ${lv.index}" }
+            }
+        }
+        Term.RefTo(r) => {
+            if cb.lookup(r) is .Some(def) {
+                match def {
+                    Definition.TermDef { term: body, .. } => eval_term_with(body, empty_env(), cb, handlers)?
+                    _ => fail EvalError { message: "ref is not a TermDef" }
+                }
+            } else if default_builtin(r) is .Some(b) {
+                b
+            } else {
+                let hex = short_ref_hex(r)
+                fail EvalError { message: "unknown definition ref #$hex" }
+            }
+        }
+        Term.Lambda { binder, body } => {
+            Value.VClosure { binder: binder, body: body.clone(), env: env.clone() }
+        }
+        Term.Apply { function, arg } => {
+            let fv = eval_term_with(function, env, cb, handlers)?
+            let av = eval_term_with(arg, env, cb, handlers)?
+            apply_value(fv, av, cb, handlers)?
+        }
+        Term.Let { binder, value, body } => {
+            let vv = eval_term_with(value, env, cb, handlers)?
+            let next_env = env.extend(binder, vv)
+            eval_term_with(body, next_env, cb, handlers)?
+        }
+        Term.Use { binder, call, body } => {
+            let cv = eval_term_with(call, env, cb, handlers)?
+            let next_env = env.extend(binder, cv)
+            eval_term_with(body, next_env, cb, handlers)?
+        }
+        Term.Construct { ctor_ref, args } => {
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < args.len() {
+                out.push(eval_term_with(args[i], env, cb, handlers)?)
+                i += 1
+            }
+            Value.VConstruct { ctor_ref: ctor_ref, args: out }
+        }
+        Term.Match { scrutinee, cases } => {
+            let sv = eval_term_with(scrutinee, env, cb, handlers)?
+            let i: u64 = 0
+            while i < cases.len() {
+                let c = cases[i]
+                if match_pattern(c.pattern, sv, env) is .Some(bound_env) {
+                    let guard_ok = if c.guard is .Some(g) {
+                        let gv = eval_term_with(g, bound_env, cb, handlers)?
+                        gv == Value.VInt(1)
+                    } else {
+                        true
+                    }
+                    if guard_ok {
+                        return eval_term_with(c.body, bound_env, cb, handlers)?
+                    }
+                }
+                i += 1
+            }
+            fail EvalError { message: "non-exhaustive match" }
+        }
+        Term.Handle { computation, handler, ability } => {
+            let hv = eval_term_with(handler, env, cb, handlers)?
+            let next_h = handlers.clone()
+            next_h.push(ActiveHandler { ability: ability, handler: hv })
+            eval_term_with(computation, env, cb, next_h)?
+        }
+        Term.Do { ability, operation, args } => {
+            let i = handlers.len()
+            while i > 0 {
+                i -= 1
+                if handlers[i].ability == ability {
+                    let arg_vals = Vec.new<Value>()
+                    let ai: u64 = 0
+                    while ai < args.len() {
+                        arg_vals.push(eval_term_with(args[ai], env, cb, handlers)?)
+                        ai += 1
+                    }
+                    // Invoke handler function with (op_index, args_list)
+                    let step1 = apply_value(handlers[i].handler, Value.VInt(operation.index), cb, handlers)?
+                    return apply_value(step1, Value.VList(arg_vals), cb, handlers)?
+                }
+            }
+            let key = ability_key(ability)
+            fail EvalError { message: "unhandled ability $key" }
+        }
+        Term.Hole => fail EvalError { message: "cannot evaluate hole (?)" }
+    }
+}
+
+pub fn default_eval_ctx() -> ElabCtx {
+    empty_elab_ctx()
+        .with_name("+", name_ref("+"))
+        .with_name("-", name_ref("-"))
+        .with_name("*", name_ref("*"))
+        .with_name("/", name_ref("/"))
+        .with_name("==", name_ref("=="))
+        .with_name("<", name_ref("<"))
+        .with_name(">", name_ref(">"))
+        .with_name("concat", name_ref("concat"))
+        .with_name("len", name_ref("len"))
+}
+
+pub fn eval_source(input: str, ctx: ElabCtx, cb: Codebase) -> Value fails { ParseError, ElaborateError, EvalError } {
+    let term = parse_and_elaborate(input, ctx)?
+    eval_term(term, empty_env(), cb)?
+}
+
+/// Static soundness gate: parse -> elaborate -> Hindley-Milner typecheck -> evaluate.
+pub fn typecheck_and_eval(
+    input: str,
+    ctx: ElabCtx,
+    cache: TypeCache,
+    cb: Codebase
+) -> Value fails { ParseError, ElaborateError, InferenceError, EvalError } {
+    let term = parse_and_elaborate(input, ctx)?
+    let _ = infer_term(term, cache)?
+    eval_term(term, empty_env(), cb)?
+}
+
+test "end-to-end pipeline evaluates lambdas, let*, if, match, codebase RefTo, and algebraic effects" {
+    let cb = empty_codebase()
+    let ctx = default_eval_ctx()
+
+    // 1. Curried lambda + arithmetic
+    let v1 = try {
+        eval_source("((lam (x y) (+ (* x 10) y)) 4 2)", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert v1 == Value.VInt(42)
+
+    // 2. let* + if + string concat
+    let v2 = try {
+        eval_source("(let* ((a 5) (b 5)) (if (== a b) (concat \"ok-\" \"yes\") \"no\"))", ctx, cb)?
+    } catch {
+        _ => Value.VText("err")
+    }
+    assert v2 == Value.VText("ok-yes")
+
+    // 3. Content-addressed Codebase insert + RefTo lookup
+    let term_double = try {
+        parse_and_elaborate("(lam x (+ x x))", ctx)?
+    } catch {
+        _ => Term.Hole
+    }
+    let dbl_ref = cb.insert(Definition.TermDef {
+        term: term_double
+        typ: Type.Builtin(BuiltinType.IntType)
+    })
+    let ctx2 = ctx.with_name("double", dbl_ref)
+    let v3 = try {
+        eval_source("(double 21)", ctx2, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert v3 == Value.VInt(42)
+
+    // 4. Algebraic effects: handle + do over explicit HandlerStack
+    let ops = Vec.new<str>()
+    ops.push("ask")
+    let ctx3 = ctx2.with_ability("Reader", name_ref("Reader"), ops)
+    let v4 = try {
+        eval_source("(handle (+ (do Reader ask) 2) (lam (op args) 40) Reader)", ctx3, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert v4 == Value.VInt(42)
+
+    // 5. Static typecheck-before-eval gate: accepts valid, rejects ill-typed before eval
+    let tc = default_type_cache()
+    let v5 = try {
+        typecheck_and_eval("(+ 20 22)", ctx, tc, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert v5 == Value.VInt(42)
+    let caught_type_err = try {
+        let _ = typecheck_and_eval("(+ 20 \"bad\")", ctx, tc, cb)?
+        false
+    } catch {
+        InferenceError.TypeMismatch { .. } => true
+        _ => false
+    }
+    assert caught_type_err
+}

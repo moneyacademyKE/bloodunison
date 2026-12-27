@@ -1,0 +1,612 @@
+// The codebase index: definitions flattened into (entity, attribute, value) facts.
+//
+// Port of /Users/moe/gleamunison/src/gleamunison/codebase_index.gleam. This is
+// the writer half of codebase_graph.blood: one entity per definition carrying
+// name / hash / kind, plus one `def/dep` per in-corpus name its body mentions.
+// Entity numbering starts at 1 in input order, so the graph readers' "established
+// index order" is a fact about this file rather than about sorting.
+//
+// Deliberate divergences from the Gleam original:
+//   * `Datom` and `datom` are not re-declared. They live in
+//     codebase_graph.blood, which ported them as a stopgap explicitly so they
+//     could "move to the index module when that one lands". Both files are in the
+//     `bloodunison` namespace, so the stopgap needs neither a move nor a
+//     duplicate shape: the index writes exactly the type the graph reads.
+//   * bloodunison has no agent read model, so the entry sum Gleam's
+//     `datoms_of_entries` consumes is ported here as `IndexEntry`: a named
+//     surface definition, or a resolved definition plus the name it is filed
+//     under and the ref the store keys it by. Nothing else — provenance is the
+//     read model's concern and the index never reads it.
+//   * Gleam's `ref_hex` is `ref_hex_of` here, because `ref_hex` is already this
+//     namespace's DefinitionRef renderer (identity.blood). Overloading the name
+//     by arity would make a call site mean two different things.
+//   * The builtin arm of Gleam's `ref_hex` calls `bootstraps.builtin_name_for`,
+//     and this package has no bootstraps module: eval.blood's native evaluator
+//     replaced the BEAM genesis set, so there is no synthetic handle to translate.
+//     The seam stays — a body that is only a ref reports the ref it carries — so
+//     a builtin name table drops into that one arm later without touching callers.
+//   * `index_source`, `render_index`, `prelude_source` and `eval_index_source`
+//     are NOT ported. All four exist only to hand a Datalog engine a script, and
+//     this package has no Datalog engine and no lisp_literal module (verified: no
+//     `db-assert-many`, no `bindings-get`, no `eval_source` of that shape anywhere
+//     in bloodunison). They render a second text format over facts that already
+//     exist as a Vec; they arrive with the engine that would read them, not before.
+//   * Gleam's private `kind_of_ast` is deleted rather than ported:
+//     codebase_graph.blood already owns the resolved-definition labels in
+//     `kind_of_definition`, and a second mapping of the same three names is how
+//     vocabularies drift.
+//   * `list.unique` after the corpus filter becomes a first-seen check inside the
+//     collect: one pass, same order, no intermediate list per definition.
+//   * Ref-keyed dep lookup keys on the ref's hex text — the same key `Codebase`
+//     uses for its own store (`Map<str, Definition>`) — instead of a
+//     DefinitionRef-keyed dict.
+namespace bloodunison
+
+/// The definition kind as the index reports it: one vocabulary, four labels.
+/// Surface and resolved definitions are distinct closed unions, so each
+/// conversion is an exhaustive match and a new variant is a compile error at that
+/// boundary instead of a silent omission from a hand-written string.
+priv enum DefinitionKind {
+    TermKind
+    TypeKind
+    AbilityKind
+    TypeAliasKind
+}
+
+priv fn kind_label(kind: DefinitionKind) -> str {
+    match kind {
+        DefinitionKind.TermKind => "term"
+        DefinitionKind.TypeKind => "type"
+        DefinitionKind.AbilityKind => "ability"
+        DefinitionKind.TypeAliasKind => "type-alias"
+    }
+}
+
+priv fn kind_of_surface_def(def: SurfaceDef) -> DefinitionKind {
+    match def {
+        SurfaceDef.SurfaceTermDef(_) => DefinitionKind.TermKind
+        SurfaceDef.SurfaceTypeDef(_) => DefinitionKind.TypeKind
+        SurfaceDef.SurfaceAbilityDef { .. } => DefinitionKind.AbilityKind
+        SurfaceDef.SurfaceTypeAlias { .. } => DefinitionKind.TypeAliasKind
+        SurfaceDef.SurfacePubTypeAlias { .. } => DefinitionKind.TypeAliasKind
+    }
+}
+
+/// A resolved definition held by the index: the name it is filed under, the ref
+/// its store entry is keyed by, and the definition itself.
+@derive(Eq)
+pub struct StoredEntry {
+    pub name: str
+    pub def_ref: DefinitionRef
+    pub def: Definition
+}
+
+/// One definition the index can describe, in either of the two shapes it arrives
+/// in: authored surface syntax, or resolved syntax already in the store. `Source`
+/// reuses elab_types' `NamedSurfaceDef` rather than re-declaring its two fields.
+@derive(Eq)
+pub enum IndexEntry {
+    Source(NamedSurfaceDef)
+    Stored(StoredEntry)
+}
+
+/// The name the index reports for an entry — the `def/name` value, and the join
+/// key every graph query walks back through.
+pub fn entry_name(entry: IndexEntry) -> str {
+    match entry {
+        IndexEntry.Source(d) => d.name.clone()
+        IndexEntry.Stored(s) => s.name.clone()
+    }
+}
+
+/// The definition kind as the index reports it, for surface syntax.
+pub fn kind_of(def: SurfaceDef) -> str {
+    kind_label(kind_of_surface_def(def))
+}
+
+/// The ref hex for a definition: the name hash for surface definitions, and the
+/// carried ref for a body that is nothing but a ref. Single source of ref
+/// identity for the index, search, and graph tools.
+pub fn ref_hex_of(name: str, def: SurfaceDef) -> str {
+    match def {
+        // A body that is only a ref is that ref — the handle it was written with,
+        // not a re-hash of the name it happens to be filed under.
+        SurfaceDef.SurfaceTermDef(SurfaceTerm.SRef(r)) => ref_hex(r)
+        _ => ref_hex(name_ref(name))
+    }
+}
+
+/// The kind label of an index entry, whichever shape it came in.
+pub fn kind_of_entry(entry: IndexEntry) -> str {
+    match entry {
+        IndexEntry.Source(d) => kind_of(d.def)
+        IndexEntry.Stored(s) => kind_of_definition(s.def)
+    }
+}
+
+/// The ref hex of an index entry. A stored entry is keyed by content in the store
+/// but reported by name here: `def/hash` answers "what can a caller reference
+/// this as", which is the name ref, not the handle it was filed under.
+pub fn ref_hex_of_entry(entry: IndexEntry) -> str {
+    match entry {
+        IndexEntry.Source(d) => ref_hex_of(d.name, d.def)
+        IndexEntry.Stored(s) => ref_hex(name_ref(s.name))
+    }
+}
+
+/// The index schema: one entity per definition, carrying name/hash/kind, plus one
+/// `def/dep` per in-corpus name the body references. Entities are numbered from 1
+/// in input order.
+pub fn datoms_of(defs: Vec<NamedSurfaceDef>) -> Vec<Datom> {
+    let entries = Vec.new<IndexEntry>()
+    let i: u64 = 0
+    while i < defs.len() {
+        entries.push(IndexEntry.Source(defs[i].clone()))
+        i += 1
+    }
+    datoms_of_entries(entries)
+}
+
+/// The same schema over mixed surface and stored entries.
+pub fn datoms_of_entries(entries: Vec<IndexEntry>) -> Vec<Datom> {
+    // Two lookup surfaces: the corpus name set, which filters surface deps, and
+    // the ref-to-name map, which resolves stored deps. Later entries overwrite
+    // earlier ones, the same way Gleam's `dict.insert` fold does.
+    let names = Set.new<str>()
+    let ref_names = Map.new<str, str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entry_name(entries[i])
+        names.insert(name.clone())
+        ref_names.insert(ref_hex(name_ref(name.clone())), name.clone())
+        match entries[i] {
+            IndexEntry.Stored(s) => ref_names.insert(ref_hex(s.def_ref), name),
+            IndexEntry.Source(_) => (),
+        }
+        i += 1
+    }
+
+    let out = Vec.new<Datom>()
+    let e: u64 = 0
+    while e < entries.len() {
+        let entry = entries[e]
+        let entity: i64 = (e + 1).to_i64()
+        out.push(datom(entity, "def/name", entry_name(entry)))
+        out.push(datom(entity, "def/hash", ref_hex_of_entry(entry)))
+        out.push(datom(entity, "def/kind", kind_of_entry(entry)))
+        let deps = deps_of_entry(entry, names, ref_names)
+        let k: u64 = 0
+        while k < deps.len() {
+            out.push(datom(entity, "def/dep", deps[k].clone()))
+            k += 1
+        }
+        e += 1
+    }
+    out
+}
+
+/// The in-corpus dependency names an entry contributes, first-seen order, each
+/// recorded once.
+priv fn deps_of_entry(entry: IndexEntry, names: Set<str>, ref_names: Map<str, str>) -> Vec<str> {
+    let deps = Vec.new<str>()
+    match entry {
+        IndexEntry.Source(d) => {
+            let mentioned = surface_deps(d.def)
+            let j: u64 = 0
+            while j < mentioned.len() {
+                // In-corpus only: a bound surface name that is not a definition
+                // is not a dependency.
+                let m = mentioned[j]
+                if names.contains(m) {
+                    push_first(mut deps, m)
+                }
+                j += 1
+            }
+        }
+        IndexEntry.Stored(s) => {
+            let refs = refs_of_definition(s.def)
+            let j: u64 = 0
+            while j < refs.len() {
+                match ref_names.lookup(ref_hex(refs[j])) {
+                    .Some(dep) => push_first(mut deps, dep),
+                    .None => (),
+                }
+                j += 1
+            }
+        }
+    }
+    deps
+}
+
+/// Append unless already recorded. The dedupe that keeps one `def/dep` datom per
+/// name without a second pass over the list.
+priv fn push_first(mut deps: Vec<str>, name: str) {
+    if !deps.contains(name) {
+        deps.push(name.clone())
+    }
+}
+
+/// Names a definition's body references — free names at the surface level. Only
+/// term definitions have a body to walk; a type, ability or alias names its
+/// targets through `Typ`, which is elaboration's business, not a dependency edge
+/// this index claims to know. Out-of-corpus filtering happens in
+/// `datoms_of_entries`.
+pub fn surface_deps(def: SurfaceDef) -> Vec<str> {
+    match def {
+        SurfaceDef.SurfaceTermDef(term) => {
+            let out = Vec.new<str>()
+            collect_term_refs(term, mut out)
+            out
+        }
+        _ => Vec.new<str>(),
+    }
+}
+
+priv fn collect_terms(items: Vec<SurfaceTerm>, mut out: Vec<str>) {
+    let i: u64 = 0
+    while i < items.len() {
+        collect_term_refs(items[i], mut out)
+        i += 1
+    }
+}
+
+/// Every name a surface term mentions, in body order. Binders are deliberately
+/// not collected: a `let`/`use`/lambda name is a binding, and a use of it in the
+/// body is dropped by the corpus filter unless it is also a definition.
+priv fn collect_term_refs(term: SurfaceTerm, mut out: Vec<str>) {
+    match term {
+        SurfaceTerm.SLoc { inner, .. } => collect_term_refs(inner, mut out),
+        SurfaceTerm.SVar(name) => out.push(name.clone()),
+        SurfaceTerm.SRef(_) => (),
+        SurfaceTerm.SInt(_) => (),
+        SurfaceTerm.SFloat(_) => (),
+        SurfaceTerm.SText(_) => (),
+        SurfaceTerm.SHole => (),
+        SurfaceTerm.SList(items) => collect_terms(items, mut out),
+        SurfaceTerm.SApply { function, arg } => {
+            collect_term_refs(function, mut out)
+            collect_term_refs(arg, mut out)
+        }
+        SurfaceTerm.SLambda { body, .. } => collect_term_refs(body, mut out),
+        SurfaceTerm.SLet { value, body, .. } => {
+            collect_term_refs(value, mut out)
+            collect_term_refs(body, mut out)
+        }
+        SurfaceTerm.SMatch { scrutinee, cases } => {
+            collect_term_refs(scrutinee, mut out)
+            let i: u64 = 0
+            while i < cases.len() {
+                collect_case_refs(cases[i], mut out)
+                i += 1
+            }
+        }
+        SurfaceTerm.SDo { args, .. } => collect_terms(args, mut out),
+        SurfaceTerm.SHandle { computation, handler, .. } => {
+            collect_term_refs(computation, mut out)
+            collect_term_refs(handler, mut out)
+        }
+        // The constructed name is a type-level target resolved during
+        // elaboration; the index records only what the arguments mention.
+        SurfaceTerm.SConstruct { args, .. } => collect_terms(args, mut out),
+        SurfaceTerm.SLabeledFn { params, body } => {
+            let i: u64 = 0
+            while i < params.len() {
+                collect_term_refs(params[i].term, mut out)
+                i += 1
+            }
+            collect_term_refs(body, mut out)
+        }
+        SurfaceTerm.SGuardGuard(guard) => collect_term_refs(guard, mut out),
+        SurfaceTerm.SUse { call, body, .. } => {
+            collect_term_refs(call, mut out)
+            collect_term_refs(body, mut out)
+        }
+    }
+}
+
+priv fn collect_case_refs(case_: SCase, mut out: Vec<str>) {
+    match case_.guard {
+        .Some(guard) => collect_term_refs(guard, mut out),
+        .None => (),
+    }
+    collect_term_refs(case_.body, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+test "the index labels all five surface definition shapes" {
+    let ability = SurfaceDef.SurfaceAbilityDef { name: "Writer", ops: Vec.new<SurfaceOp>() }
+    assert kind_of(SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(1))) == "term"
+    assert kind_of(SurfaceDef.SurfaceTypeDef(Typ.TVar("a"))) == "type"
+    assert kind_of(ability) == "ability"
+    assert kind_of(SurfaceDef.SurfaceTypeAlias { name: "A", target: Typ.TVar("a") }) == "type-alias"
+    assert kind_of(SurfaceDef.SurfacePubTypeAlias { name: "P", target: Typ.TVar("a") }) ==
+        "type-alias"
+
+    // An entry and the definition inside it agree: one vocabulary, two shapes.
+    let entry = IndexEntry.Source(NamedSurfaceDef { name: "Writer", def: ability })
+    assert kind_of_entry(entry) == "ability"
+    assert entry_name(entry) == "Writer"
+}
+
+test "a stored entry keeps the resolved labels and reports its name ref" {
+    let term = IndexEntry.Stored(StoredEntry {
+        name: "Resolved"
+        def_ref: name_ref("resolved-handle")
+        def: Definition.TermDef {
+            term: Term.Int(1)
+            typ: Type.Builtin(BuiltinType.IntType)
+        }
+    })
+    assert kind_of_entry(term) == "term"
+    assert entry_name(term) == "Resolved"
+    // `def/hash` is what a caller can reference by name, not the store handle.
+    assert ref_hex_of_entry(term) == ref_hex(name_ref("Resolved"))
+    assert ref_hex_of_entry(term) != ref_hex(name_ref("resolved-handle"))
+
+    let ability = IndexEntry.Stored(StoredEntry {
+        name: "State"
+        def_ref: name_ref("State")
+        def: Definition.AbilityDecl(AbilityDeclaration {
+            name: LocalVar { index: 0 }
+            operations: Vec.new<Operation>()
+        })
+    })
+    assert kind_of_entry(ability) == "ability"
+}
+
+test "index refs are name hashes, except a body that is only a ref" {
+    let term = SurfaceDef.SurfaceTermDef(SurfaceTerm.SVar("abc"))
+    assert ref_hex_of("abc", term) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert ref_hex_of("abc", term) == ref_hex(name_ref("abc"))
+    // The name is the id: two different shapes filed under it hash the same.
+    assert ref_hex_of("abc", SurfaceDef.SurfaceTypeAlias { name: "abc", target: Typ.TVar("a") }) ==
+        ref_hex_of("abc", term)
+
+    let handle = name_ref("synthetic-handle")
+    let carried = SurfaceDef.SurfaceTermDef(SurfaceTerm.SRef(handle))
+    assert ref_hex_of("list-map", carried) == ref_hex(handle)
+    assert ref_hex_of("list-map", carried) != ref_hex(name_ref("list-map"))
+}
+
+test "datoms_of writes name, hash and kind per definition in entity order" {
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(NamedSurfaceDef {
+        name: "main"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SInt(1))
+    })
+    defs.push(NamedSurfaceDef {
+        name: "Alias"
+        def: SurfaceDef.SurfacePubTypeAlias { name: "Alias", target: Typ.TVar("a") }
+    })
+
+    let datoms = datoms_of(defs)
+    assert datoms.len() == 6
+    assert datoms[0] == datom(1, "def/name", "main")
+    assert datoms[1] == datom(1, "def/hash", ref_hex(name_ref("main")))
+    assert datoms[2] == datom(1, "def/kind", "term")
+    assert datoms[3] == datom(2, "def/name", "Alias")
+    assert datoms[4] == datom(2, "def/hash", ref_hex(name_ref("Alias")))
+    assert datoms[5] == datom(2, "def/kind", "type-alias")
+}
+
+test "surface deps keep in-corpus names and drop binders, literals and types" {
+    let main_def = SurfaceDef.SurfaceTermDef(SurfaceTerm.SLambda {
+        param: "x"
+        // `x` is bound by the lambda: mentioned in the body, but not a
+        // definition, so it is not a dependency.
+        body: SurfaceTerm.SApply {
+            function: SurfaceTerm.SVar("inc")
+            arg: SurfaceTerm.SVar("x")
+        }
+    })
+    let inc_def = SurfaceDef.SurfaceTermDef(SurfaceTerm.SLet {
+        name: "y"
+        value: SurfaceTerm.SVar("not_in_corpus")
+        body: SurfaceTerm.SInt(1)
+    })
+    let alias_def = SurfaceDef.SurfaceTypeAlias { name: "Alias", target: Typ.TCon(name_ref("main")) }
+
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(NamedSurfaceDef { name: "main", def: main_def })
+    defs.push(NamedSurfaceDef { name: "inc", def: inc_def })
+    defs.push(NamedSurfaceDef { name: "Alias", def: alias_def })
+
+    let datoms = datoms_of(defs)
+    // main carries one dep, inc and Alias carry none: 4 + 3 + 3 datoms.
+    assert datoms.len() == 10
+    assert datoms[3] == datom(1, "def/dep", "inc")
+    assert deps_of(datoms, "main") == ["inc"]
+    assert deps_of(datoms, "inc").is_empty()
+    assert deps_of(datoms, "Alias").is_empty()
+    assert callers_of(datoms, "inc") == ["main"]
+    // Out-of-corpus and bound names never reach the index at all.
+    assert !has_name(datoms, "x")
+    assert !has_name(datoms, "not_in_corpus")
+    assert callers_of(datoms, "x").is_empty()
+    // The alias entry is still indexed, it just claims no term deps.
+    assert defs_by_kind(datoms, "type-alias") == ["Alias"]
+}
+
+test "surface deps follow first-mention order and are recorded once" {
+    let body = Vec.new<SurfaceTerm>()
+    body.push(SurfaceTerm.SVar("second"))
+    body.push(SurfaceTerm.SVar("first"))
+    body.push(SurfaceTerm.SVar("second"))
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(NamedSurfaceDef {
+        name: "user"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SList(body))
+    })
+    defs.push(NamedSurfaceDef { name: "first", def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SHole) })
+    defs.push(NamedSurfaceDef { name: "second", def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SHole) })
+
+    let datoms = datoms_of(defs)
+    // Body order, not sorted and not reverse; and one datom per name.
+    assert deps_of(datoms, "user") == ["second", "first"]
+    assert callers_of(datoms, "second") == ["user"]
+    assert datoms.len() == 11
+}
+
+test "every surface term shape contributes its subterm names in order" {
+    let cases = Vec.new<SCase>()
+    cases.push(SCase {
+        pattern: SPattern.SPConstructor { name: "Cons", args: Vec.new<SPattern>() }
+        guard: .Some(SurfaceTerm.SVar("ok"))
+        body: SurfaceTerm.SVar("then")
+    })
+    // A constructor name is type-level; only its argument is a term name.
+    let cargs = Vec.new<SurfaceTerm>()
+    cargs.push(SurfaceTerm.SVar("carg"))
+    cases.push(SCase {
+        pattern: SPattern.SPEmptyList
+        guard: .None
+        body: SurfaceTerm.SConstruct { name: "Nil", args: cargs }
+    })
+
+    let params = Vec.new<LabeledParam>()
+    params.push(LabeledParam { name: "a", term: SurfaceTerm.SVar("pa") })
+    params.push(LabeledParam { name: "b", term: SurfaceTerm.SVar("pb") })
+    let do_args = Vec.new<SurfaceTerm>()
+    do_args.push(SurfaceTerm.SVar("d1"))
+    do_args.push(SurfaceTerm.SVar("d2"))
+
+    let items = Vec.new<SurfaceTerm>()
+    items.push(SurfaceTerm.SApply {
+        function: SurfaceTerm.SVar("f")
+        arg: SurfaceTerm.SList(Vec.new<SurfaceTerm>())
+    })
+    items.push(SurfaceTerm.SMatch { scrutinee: SurfaceTerm.SVar("scrut"), cases: cases })
+    items.push(SurfaceTerm.SLambda {
+        param: "p"
+        body: SurfaceTerm.SLet {
+            name: "bound"
+            value: SurfaceTerm.SVar("val")
+            body: SurfaceTerm.SGuardGuard(SurfaceTerm.SVar("guard_name"))
+        }
+    })
+    items.push(SurfaceTerm.SLabeledFn { params: params, body: SurfaceTerm.SVar("lfb") })
+    items.push(SurfaceTerm.SDo { ability: "Reader", operation: "ask", args: do_args })
+    items.push(SurfaceTerm.SHandle {
+        computation: SurfaceTerm.SVar("comp")
+        handler: SurfaceTerm.SVar("hnd")
+        ability: "Writer"
+    })
+    items.push(SurfaceTerm.SUse {
+        binder: "b"
+        call: SurfaceTerm.SVar("callname")
+        body: SurfaceTerm.SVar("usbody")
+    })
+    // Leaves mention nothing at all.
+    items.push(SurfaceTerm.SHole)
+    items.push(SurfaceTerm.SRef(name_ref("ignored")))
+    items.push(SurfaceTerm.SText("ignored too"))
+    items.push(SurfaceTerm.SFloat("1.5"))
+    items.push(SurfaceTerm.SInt(3))
+
+    let whole = SurfaceTerm.SLoc {
+        inner: SurfaceTerm.SList(items)
+        span: Span { line: 7, col: 2 }
+    }
+    let deps = surface_deps(SurfaceDef.SurfaceTermDef(whole))
+    let expected = Vec.new<str>()
+    expected.push("f")
+    expected.push("scrut")
+    expected.push("ok")
+    expected.push("then")
+    expected.push("carg")
+    expected.push("val")
+    expected.push("guard_name")
+    expected.push("pa")
+    expected.push("pb")
+    expected.push("lfb")
+    expected.push("d1")
+    expected.push("d2")
+    expected.push("comp")
+    expected.push("hnd")
+    expected.push("callname")
+    expected.push("usbody")
+    assert deps.len() == expected.len()
+    let i: u64 = 0
+    while i < deps.len() {
+        assert deps[i] == expected[i]
+        // Nothing a literal, a pattern or a type-level name said got in.
+        assert deps[i] != "Cons"
+        assert deps[i] != "Nil"
+        assert deps[i] != "ignored"
+        assert deps[i] != "ignored too"
+        i += 1
+    }
+}
+
+test "stored entries resolve deps through their refs and mix with surface entries" {
+    // `holder` mentions `target` by ref: on the wire that is a ref, so the index
+    // resolves it back to a corpus name through the ref map.
+    let target_def = Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let target_ref = name_ref("target")
+    let holder_def = Definition.TermDef {
+        term: Term.Apply {
+            function: Term.RefTo(target_ref)
+            arg: Term.Int(2)
+        }
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+
+    let entries = Vec.new<IndexEntry>()
+    entries.push(IndexEntry.Stored(StoredEntry {
+        name: "holder"
+        def_ref: name_ref("holder")
+        def: holder_def
+    }))
+    entries.push(IndexEntry.Stored(StoredEntry {
+        name: "target"
+        def_ref: target_ref
+        def: target_def
+    }))
+    entries.push(IndexEntry.Source(NamedSurfaceDef {
+        name: "caller"
+        def: SurfaceDef.SurfaceTermDef(SurfaceTerm.SVar("holder"))
+    }))
+
+    let datoms = datoms_of_entries(entries)
+    assert deps_of(datoms, "holder") == ["target"]
+    assert deps_of(datoms, "caller") == ["holder"]
+    assert deps_of(datoms, "target").is_empty()
+    assert callers_of(datoms, "target") == ["holder"]
+    assert defs_by_kind(datoms, "term") == ["holder", "target", "caller"]
+    assert has_kind(datoms, "term")
+    assert !has_kind(datoms, "type")
+    // holder carries one dep and caller carries one: 4 + 3 + 4 datoms.
+    assert datoms.len() == 11
+    assert datoms[7] == datom(3, "def/name", "caller")
+}
+
+test "unknown refs and empty corpora index cleanly" {
+    // A stored body pointing at a ref outside the corpus contributes no dep: the
+    // map lookup misses and the edge is simply not claimed.
+    let dangling = Definition.TermDef {
+        term: Term.RefTo(name_ref("elsewhere"))
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let entries = Vec.new<IndexEntry>()
+    entries.push(IndexEntry.Stored(StoredEntry {
+        name: "solo"
+        def_ref: name_ref("solo")
+        def: dangling
+    }))
+    let datoms = datoms_of_entries(entries)
+    assert datoms.len() == 3
+    assert deps_of(datoms, "solo").is_empty()
+    assert callers_of(datoms, "elsewhere").is_empty()
+
+    let empty = Vec.new<IndexEntry>()
+    assert datoms_of_entries(empty).len() == 0
+    let none = Vec.new<NamedSurfaceDef>()
+    assert datoms_of(none).len() == 0
+}

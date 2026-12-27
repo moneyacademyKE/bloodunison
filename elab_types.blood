@@ -1,0 +1,287 @@
+// Surface syntax — the shape elaboration consumes, before any name is
+// resolved to a content address. Transpiled from
+// /Users/moe/gleamunison/src/gleamunison/elab_types.gleam.
+//
+// Deliberate divergences from the Gleam original:
+//   * Span, DefinitionRef and LocalVar are not re-declared here; they already
+//     live in ast.blood / identity.blood and this namespace shares them, so a
+//     single location type serves both the surface and the resolved tree.
+//   * SFloat carries str, not a float. Gleam's Float has no lawful equality
+//     and every type here must be Eq so the elaborator can diff trees, which
+//     is the same call ast.blood makes with Term.Float(str).
+//   * Gleam tuples (#(String, SurfaceDef), #(String, SurfaceTerm)) become named
+//     structs, because a field that reads `name` beats one that reads `_0`.
+namespace bloodunison
+
+// The shared position fragment: "at line L, col C". Mirrors lexer.position in
+// the Gleam source; the spelling lives once so every renderer composes its own
+// sentence around the same phrase.
+priv fn position_at(line: u64, col: u64) -> str {
+    "at line $line, col $col"
+}
+
+@derive(Copy, Eq)
+pub enum BuiltinName {
+    TInt
+    TFloat
+    TText
+    TList
+}
+
+@derive(Eq)
+pub enum SPattern {
+    SPVar(str)
+    SPInt(i64)
+    SPText(str)
+    SPCons { head: str, tail: str }
+    SPEmptyList
+    SPAs { name: str, inner: SPattern }
+    SPConstructor { name: str, args: Vec<SPattern> }
+}
+
+// A labelled parameter of a surface labelled function.
+@derive(Eq)
+pub struct LabeledParam {
+    pub name: str
+    pub term: SurfaceTerm
+}
+
+@derive(Eq)
+pub enum SurfaceTerm {
+    SInt(i64)
+    SFloat(str)
+    SText(str)
+    SList(Vec<SurfaceTerm>)
+    SVar(str)
+    SRef(DefinitionRef)
+    SApply { function: SurfaceTerm, arg: SurfaceTerm }
+    SLambda { param: str, body: SurfaceTerm }
+    SLet { name: str, value: SurfaceTerm, body: SurfaceTerm }
+    SMatch { scrutinee: SurfaceTerm, cases: Vec<SCase> }
+    SDo { ability: str, operation: str, args: Vec<SurfaceTerm> }
+    SHandle { computation: SurfaceTerm, handler: SurfaceTerm, ability: str }
+    SConstruct { name: str, args: Vec<SurfaceTerm> }
+    SLabeledFn { params: Vec<LabeledParam>, body: SurfaceTerm }
+    SHole
+    SGuardGuard(SurfaceTerm)
+    SUse { binder: str, call: SurfaceTerm, body: SurfaceTerm }
+    // A term annotated with its source span. Elaboration unwraps it and
+    // attaches the span to any error raised inside.
+    SLoc { inner: SurfaceTerm, span: Span }
+}
+
+@derive(Eq)
+pub struct SCase {
+    pub pattern: SPattern
+    pub guard: Option<SurfaceTerm>
+    pub body: SurfaceTerm
+}
+
+@derive(Eq)
+pub enum Typ {
+    TVar(str)
+    TCon(DefinitionRef)
+    TFun { params: Vec<Typ>, result: Typ }
+    TBuiltin(BuiltinName)
+}
+
+@derive(Eq)
+pub struct SurfaceOp {
+    pub name: str
+    pub inputs: Vec<Typ>
+    pub output: Typ
+}
+
+@derive(Eq)
+pub enum SurfaceDef {
+    SurfaceTermDef(SurfaceTerm)
+    SurfaceTypeDef(Typ)
+    SurfaceAbilityDef { name: str, ops: Vec<SurfaceOp> }
+    SurfaceTypeAlias { name: str, target: Typ }
+    SurfacePubTypeAlias { name: str, target: Typ }
+}
+
+// One (name, def) entry of a surface unit — a tuple in the Gleam source.
+// Named because `_0`/`_1` would not survive a read at 2am.
+@derive(Eq)
+pub struct NamedSurfaceDef {
+    pub name: str
+    pub def: SurfaceDef
+}
+
+@derive(Eq)
+pub struct SurfaceUnit {
+    pub root: DefinitionRef
+    pub defs: Vec<NamedSurfaceDef>
+}
+
+@derive(Eq)
+pub enum ElaborateError {
+    NameNotFound(str)
+    UnknownOperation { ability: str, op: str }
+    MissingAbilityDecl(str)
+    InferFailed { message: str }
+    UnsupportedTypeRef { description: str }
+    // An error with the source span where it originated.
+    At { error: ElaborateError, span: Span }
+}
+
+// The one place an ElaborateError becomes a user sentence. Rendering belongs
+// here, with the type, rather than at each call site — inspect output is a
+// debug rendering and must never reach a user.
+pub fn describe(error: ElaborateError) -> str {
+    match error {
+        ElaborateError.NameNotFound(name) => "no definition found for $name"
+        ElaborateError.UnknownOperation { ability, op } => {
+            "unknown operation $op of ability $ability"
+        }
+        ElaborateError.MissingAbilityDecl(ability) => {
+            "no declaration for ability $ability"
+        }
+        ElaborateError.InferFailed { message } => "type inference failed: $message"
+        ElaborateError.UnsupportedTypeRef { description } => {
+            "unsupported type reference: $description"
+        }
+        ElaborateError.At { error, span } => {
+            let sentence = describe(error)
+            let place = position_at(span.line, span.col)
+            "$sentence $place"
+        }
+    }
+}
+
+test "describe renders every elaborate error variant" {
+    assert describe(ElaborateError.NameNotFound("foo")) == "no definition found for foo"
+    assert describe(ElaborateError.UnknownOperation { ability: "Writer", op: "tell" }) ==
+        "unknown operation tell of ability Writer"
+    assert describe(ElaborateError.MissingAbilityDecl("Store")) ==
+        "no declaration for ability Store"
+    assert describe(ElaborateError.InferFailed { message: "cannot unify" }) ==
+        "type inference failed: cannot unify"
+    assert describe(ElaborateError.UnsupportedTypeRef { description: "Maybe a" }) ==
+        "unsupported type reference: Maybe a"
+    let at = ElaborateError.At {
+        error: ElaborateError.NameNotFound("bar")
+        span: Span { line: 3, col: 7 }
+    }
+    assert describe(at) == "no definition found for bar at line 3, col 7"
+    let doubled = ElaborateError.At { error: at, span: Span { line: 9, col: 1 } }
+    assert describe(doubled) ==
+        "no definition found for bar at line 3, col 7 at line 9, col 1"
+}
+
+test "surface terms build and compare by value" {
+    let args = Vec.new<SurfaceTerm>()
+    args.push(SurfaceTerm.SInt(41))
+    args.push(SurfaceTerm.SVar("x"))
+    let list = SurfaceTerm.SList(args)
+    let lam = SurfaceTerm.SLambda { param: "x", body: list.clone() }
+    let apply = SurfaceTerm.SApply { function: lam.clone(), arg: SurfaceTerm.SHole }
+    let located = SurfaceTerm.SLoc { inner: apply.clone(), span: Span { line: 4, col: 9 } }
+    assert located == SurfaceTerm.SLoc { inner: apply.clone(), span: Span { line: 4, col: 9 } }
+    match located {
+        SurfaceTerm.SLoc { inner, span } => {
+            assert span.line == 4
+            assert span.col == 9
+            assert inner == apply
+        }
+        not_located => {
+            assert not_located == apply
+        }
+    }
+    let params = Vec.new<LabeledParam>()
+    params.push(LabeledParam { name: "n", term: SurfaceTerm.SInt(1) })
+    let guard = SurfaceTerm.SGuardGuard(SurfaceTerm.SVar("ok"))
+    let labeled = SurfaceTerm.SLabeledFn { params: params, body: guard.clone() }
+    assert labeled != apply
+    let use_term = SurfaceTerm.SUse {
+        binder: "line"
+        call: SurfaceTerm.SDo { ability: "Reader", operation: "ask", args: Vec.new<SurfaceTerm>() }
+        body: guard
+    }
+    let handled = SurfaceTerm.SHandle {
+        computation: apply.clone()
+        handler: use_term.clone()
+        ability: "Writer"
+    }
+    assert handled == SurfaceTerm.SHandle {
+        computation: apply
+        handler: use_term
+        ability: "Writer"
+    }
+}
+
+test "a located term keeps its span distinct from an unlocated one" {
+    let bare = SurfaceTerm.SText("hit")
+    let wrapped = SurfaceTerm.SLoc { inner: bare.clone(), span: Span { line: 1, col: 1 } }
+    assert bare != wrapped
+    let deeper = SurfaceTerm.SLet {
+        name: "y"
+        value: wrapped.clone()
+        body: SurfaceTerm.SConstruct { name: "Box", args: Vec.new<SurfaceTerm>() }
+    }
+    assert deeper == SurfaceTerm.SLet {
+        name: "y"
+        value: wrapped
+        body: SurfaceTerm.SConstruct { name: "Box", args: Vec.new<SurfaceTerm>() }
+    }
+    let ref_term = SurfaceTerm.SRef(name_ref("main"))
+    assert ref_term == SurfaceTerm.SRef(name_ref("main"))
+    assert ref_term != SurfaceTerm.SRef(name_ref("other"))
+    assert SurfaceTerm.SFloat("1.5") == SurfaceTerm.SFloat("1.5")
+}
+
+test "surface units hold patterns cases defs and types" {
+    let nil = Vec.new<SPattern>()
+    let ctor = SPattern.SPConstructor { name: "Cons", args: nil.clone() }
+    let as_pat = SPattern.SPAs { name: "whole", inner: ctor.clone() }
+    let cases = Vec.new<SCase>()
+    cases.push(SCase {
+        pattern: SPattern.SPInt(1)
+        guard: .None
+        body: SurfaceTerm.SConstruct { name: "One", args: Vec.new<SurfaceTerm>() }
+    })
+    cases.push(SCase {
+        pattern: as_pat.clone()
+        guard: .Some(SurfaceTerm.SVar("ok"))
+        body: SurfaceTerm.SText("hit")
+    })
+    assert cases.len() == 2
+    assert as_pat == SPattern.SPAs { name: "whole", inner: ctor }
+    assert SPattern.SPCons { head: "h", tail: "t" } ==
+        SPattern.SPCons { head: "h", tail: "t" }
+    assert SPattern.SPEmptyList == SPattern.SPEmptyList
+    let match_term = SurfaceTerm.SMatch {
+        scrutinee: SurfaceTerm.SVar("xs")
+        cases: cases.clone()
+    }
+    assert match_term == SurfaceTerm.SMatch {
+        scrutinee: SurfaceTerm.SVar("xs")
+        cases: cases
+    }
+    let inputs = Vec.new<Typ>()
+    inputs.push(Typ.TBuiltin(BuiltinName.TInt))
+    let fn_typ = Typ.TFun { params: inputs.clone(), result: Typ.TVar("a") }
+    assert fn_typ == Typ.TFun { params: inputs, result: Typ.TVar("a") }
+    assert Typ.TCon(name_ref("Bool")) == Typ.TCon(name_ref("Bool"))
+    let ops = Vec.new<SurfaceOp>()
+    ops.push(SurfaceOp {
+        name: "tell"
+        inputs: Vec.new<Typ>()
+        output: Typ.TBuiltin(BuiltinName.TText)
+    })
+    let defs = Vec.new<NamedSurfaceDef>()
+    defs.push(NamedSurfaceDef { name: "main", def: SurfaceDef.SurfaceTermDef(match_term) })
+    defs.push(NamedSurfaceDef {
+        name: "Writer"
+        def: SurfaceDef.SurfaceAbilityDef { name: "Writer", ops: ops }
+    })
+    defs.push(NamedSurfaceDef {
+        name: "Alias"
+        def: SurfaceDef.SurfacePubTypeAlias { name: "Alias", target: fn_typ.clone() }
+    })
+    defs.push(NamedSurfaceDef { name: "Num", def: SurfaceDef.SurfaceTypeDef(fn_typ) })
+    let unit = SurfaceUnit { root: name_ref("main"), defs: defs.clone() }
+    assert unit.defs.len() == 4
+    assert unit.root == name_ref("main")
+}

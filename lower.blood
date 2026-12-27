@@ -1,0 +1,203 @@
+// Elaborated-type lowering — turns a `Typ` from elaboration into the resolved
+// `TypeRef` / `Type` shapes of ast.blood. Mirrors
+// /Users/moe/gleamunison/src/gleamunison/lower.gleam.
+//
+// Deliberate divergences from the Gleam original:
+//   * `Result(#(TypeRef, Dict(String, Int)), ElaborateError)` becomes a named
+//     struct + `fails { ElaborateError }`: `_0`/`_1` never survive a 2am read,
+//     and this namespace raises failures rather than hand-rolling Result (same
+//     call elaborate.blood makes).
+//   * The Gleam dict is a persistent value, so `dict.insert` returns a new map
+//     while the old one stays intact. Blood's Map is owned and mutable, so the
+//     caller's map is consumed (`move vars`) and the extended map is copied
+//     before insertion — the returned pair is the only survivor.
+namespace bloodunison
+
+/// A lowered type reference plus the type-variable environment it was lowered
+/// against (the Gleam original's `#(ast.TypeRef, dict.Dict(String, Int))`).
+@derive(Eq)
+pub struct LoweredTypeRef {
+    pub type_ref: TypeRef
+    pub vars: Map<str, i64>
+}
+
+/// Copy a variable environment so extending it never mutates the input map.
+priv fn copy_var_map(src: Map<str, i64>) -> Map<str, i64> {
+    let out = Map.new<str, i64>()
+    let keys = src.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let value = src.get(key.clone()) catch {
+            NotFound { .. } => 0
+        }
+        out.insert(move key, value)
+        i += 1
+    }
+    out
+}
+
+pub fn lower_type_ref(t: Typ, move vars: Map<str, i64>) -> LoweredTypeRef fails { ElaborateError } {
+    match t {
+        Typ.TVar(bound_name) => {
+            let name = bound_name.clone()
+            let found = vars.lookup(name.clone())
+            match found {
+                .Some(i) => LoweredTypeRef {
+                    type_ref: TypeRef.TypeRefVar(LocalVar { index: i })
+                    vars: vars
+                }
+                .None => {
+                    let i: i64 = vars.len().to_i64()
+                    let next = copy_var_map(vars)
+                    next.insert(name, i)
+                    LoweredTypeRef {
+                        type_ref: TypeRef.TypeRefVar(LocalVar { index: i })
+                        vars: next
+                    }
+                }
+            }
+        }
+        Typ.TCon(r) => LoweredTypeRef {
+            type_ref: TypeRef.TypeCon(r)
+            vars: vars
+        }
+        Typ.TBuiltin(b) => {
+            let bt = match b {
+                BuiltinName.TInt => BuiltinType.IntType
+                BuiltinName.TFloat => BuiltinType.FloatType
+                BuiltinName.TText => BuiltinType.TextType
+                BuiltinName.TList => BuiltinType.ListType
+            }
+            LoweredTypeRef {
+                type_ref: TypeRef.TypeRefBuiltin(bt)
+                vars: vars
+            }
+        }
+        Typ.TFun { .. } => {
+            fail ElaborateError.UnsupportedTypeRef { description: "TFun not supported" }
+        }
+    }
+}
+
+pub fn type_ref_to_type(tr: TypeRef) -> Type {
+    match tr {
+        TypeRef.TypeRefVar(v) => Type.TypeVar(v.index)
+        TypeRef.TypeCon(r) => Type.App { name: r, args: Vec.new<Type>() }
+        TypeRef.TypeRefBuiltin(bt) => Type.Builtin(bt)
+    }
+}
+
+test "lower_type_ref binds each distinct type variable to the next index" {
+    let empty = Map.new<str, i64>()
+    let first = lower_type_ref(Typ.TVar("a"), move empty) catch {
+        _ => {
+            assert false
+            LoweredTypeRef { type_ref: TypeRef.TypeRefVar(LocalVar { index: 0 }), vars: Map.new<str, i64>() }
+        }
+    }
+    assert first.type_ref == TypeRef.TypeRefVar(LocalVar { index: 0 })
+    assert first.vars.len() == 1
+
+    let second = lower_type_ref(Typ.TVar("b"), move first.vars) catch {
+        _ => {
+            assert false
+            LoweredTypeRef { type_ref: TypeRef.TypeRefVar(LocalVar { index: 0 }), vars: Map.new<str, i64>() }
+        }
+    }
+    assert second.type_ref == TypeRef.TypeRefVar(LocalVar { index: 1 })
+    assert second.vars.len() == 2
+    let a_index: i64 = second.vars.get("a") catch {
+        NotFound { .. } => {
+            assert false
+            -1
+        }
+    }
+    assert a_index == 0
+}
+
+test "lower_type_ref reuses an already-bound type variable" {
+    let vars = Map.new<str, i64>()
+    vars.insert("a", 7)
+    let again = lower_type_ref(Typ.TVar("a"), move vars) catch {
+        _ => {
+            assert false
+            LoweredTypeRef { type_ref: TypeRef.TypeRefVar(LocalVar { index: 0 }), vars: Map.new<str, i64>() }
+        }
+    }
+    assert again.type_ref == TypeRef.TypeRefVar(LocalVar { index: 7 })
+    // No new binding was minted: the environment is exactly what we handed in.
+    assert again.vars.len() == 1
+    let bound: i64 = again.vars.get("a") catch {
+        NotFound { .. } => {
+            assert false
+            -1
+        }
+    }
+    assert bound == 7
+}
+
+test "lower_type_ref passes a concrete type ref straight through" {
+    let ref = name_ref("Bool")
+    let lowered = lower_type_ref(Typ.TCon(ref), move Map.new<str, i64>()) catch {
+        _ => {
+            assert false
+            LoweredTypeRef { type_ref: TypeRef.TypeCon(ref), vars: Map.new<str, i64>() }
+        }
+    }
+    assert lowered.type_ref == TypeRef.TypeCon(ref)
+    assert lowered.vars.len() == 0
+}
+
+test "lower_type_ref maps every builtin name to its builtin type" {
+    let lowered_int = lower_builtin(BuiltinName.TInt, BuiltinType.IntType)
+    assert lowered_int == TypeRef.TypeRefBuiltin(BuiltinType.IntType)
+    assert lower_builtin(BuiltinName.TFloat, BuiltinType.FloatType) ==
+        TypeRef.TypeRefBuiltin(BuiltinType.FloatType)
+    assert lower_builtin(BuiltinName.TText, BuiltinType.TextType) ==
+        TypeRef.TypeRefBuiltin(BuiltinType.TextType)
+    assert lower_builtin(BuiltinName.TList, BuiltinType.ListType) ==
+        TypeRef.TypeRefBuiltin(BuiltinType.ListType)
+}
+
+priv fn lower_builtin(name: BuiltinName, expected: BuiltinType) -> TypeRef {
+    let lowered = lower_type_ref(Typ.TBuiltin(name), move Map.new<str, i64>()) catch {
+        _ => {
+            assert false
+            LoweredTypeRef { type_ref: TypeRef.TypeRefBuiltin(expected), vars: Map.new<str, i64>() }
+        }
+    }
+    assert lowered.vars.len() == 0
+    lowered.type_ref
+}
+
+test "lower_type_ref refuses a function type" {
+    let fn_typ = Typ.TFun { params: Vec.new<Typ>(), result: Typ.TBuiltin(BuiltinName.TInt) }
+    let refused = try {
+        let _ = lower_type_ref(fn_typ, move Map.new<str, i64>())?
+        false
+    } catch {
+        ElaborateError.UnsupportedTypeRef { description } => description == "TFun not supported"
+        _ => false
+    }
+    assert refused
+}
+
+test "type_ref_to_type round-trips the three type-ref shapes" {
+    let var_ref = TypeRef.TypeRefVar(LocalVar { index: 3 })
+    assert type_ref_to_type(var_ref) == Type.TypeVar(3)
+
+    let named = name_ref("Bool")
+    let app = type_ref_to_type(TypeRef.TypeCon(named))
+    assert app == Type.App { name: named, args: Vec.new<Type>() }
+    match app {
+        Type.App { name, args } => {
+            assert name == named
+            assert args.len() == 0
+        }
+        _ => assert false
+    }
+
+    assert type_ref_to_type(TypeRef.TypeRefBuiltin(BuiltinType.ListType)) ==
+        Type.Builtin(BuiltinType.ListType)
+}

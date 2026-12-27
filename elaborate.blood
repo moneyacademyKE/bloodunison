@@ -1,0 +1,324 @@
+namespace bloodunison
+
+/// Name-to-hash & lexical-to-LocalVar elaboration ported from
+/// gleamunison/{elab_ctx,elab_pat,elab_term}.gleam.
+@derive(Eq)
+pub struct ElabCtx {
+    pub names: Map<str, DefinitionRef>
+    pub bindings: Map<str, LocalVar>
+    pub next_local: i64
+    pub abilities: Map<str, DefinitionRef>
+    pub ops: Map<str, i64>
+}
+
+pub fn empty_elab_ctx() -> ElabCtx {
+    ElabCtx {
+        names: Map.new<str, DefinitionRef>()
+        bindings: Map.new<str, LocalVar>()
+        next_local: 0
+        abilities: Map.new<str, DefinitionRef>()
+        ops: Map.new<str, i64>()
+    }
+}
+
+pub fn ElabCtx.with_name(ctx: ElabCtx, name: str, ref: DefinitionRef) -> ElabCtx {
+    let names = ctx.names.clone()
+    names.insert(name.clone(), ref)
+    ElabCtx {
+        names: names
+        bindings: ctx.bindings.clone()
+        next_local: ctx.next_local
+        abilities: ctx.abilities.clone()
+        ops: ctx.ops.clone()
+    }
+}
+
+pub fn ElabCtx.with_ability(ctx: ElabCtx, ability: str, ref: DefinitionRef, op_names: Vec<str>) -> ElabCtx {
+    let abilities = ctx.abilities.clone()
+    abilities.insert(ability.clone(), ref)
+    let ops = ctx.ops.clone()
+    let i: u64 = 0
+    while i < op_names.len() {
+        let op_name = op_names[i]
+        ops.insert("$ability.$op_name", i.to_i64())
+        i += 1
+    }
+    ElabCtx {
+        names: ctx.names.clone()
+        bindings: ctx.bindings.clone()
+        next_local: ctx.next_local
+        abilities: abilities
+        ops: ops
+    }
+}
+
+priv struct BindOut {
+    pub ctx: ElabCtx
+    pub lv: LocalVar
+}
+
+priv fn add_binding(ctx: ElabCtx, name: str) -> BindOut {
+    let lv = LocalVar { index: ctx.next_local }
+    let bindings = ctx.bindings.clone()
+    bindings.insert(name.clone(), lv)
+    BindOut {
+        ctx: ElabCtx {
+            names: ctx.names.clone()
+            bindings: bindings
+            next_local: ctx.next_local + 1
+            abilities: ctx.abilities.clone()
+            ops: ctx.ops.clone()
+        }
+        lv: lv
+    }
+}
+
+pub struct ElabPatOut {
+    pub ctx: ElabCtx
+    pub pat: Pattern
+}
+
+pub fn elaborate_pattern(pat: SPattern, ctx: ElabCtx) -> ElabPatOut fails { ElaborateError } {
+    match pat {
+        SPattern.SPVar(name) => {
+            let b = add_binding(ctx, name)
+            ElabPatOut { ctx: b.ctx, pat: Pattern.PatVar(b.lv) }
+        }
+        SPattern.SPInt(n) => ElabPatOut { ctx: ctx.clone(), pat: Pattern.PatInt(n) }
+        SPattern.SPText(s) => ElabPatOut { ctx: ctx.clone(), pat: Pattern.PatText(s.clone()) }
+        SPattern.SPCons { head, tail } => {
+            let bh = add_binding(ctx, head)
+            let bt = add_binding(bh.ctx, tail)
+            ElabPatOut { ctx: bt.ctx, pat: Pattern.PatCons { head: bh.lv, tail: bt.lv } }
+        }
+        SPattern.SPEmptyList => ElabPatOut { ctx: ctx.clone(), pat: Pattern.PatEmptyList }
+        SPattern.SPAs { name, inner } => {
+            let b = add_binding(ctx, name)
+            let sub = elaborate_pattern(inner, b.ctx)?
+            ElabPatOut { ctx: sub.ctx, pat: Pattern.PatAs { bound: b.lv, inner: sub.pat } }
+        }
+        SPattern.SPConstructor { name, args } => {
+            let ctor_ref = if ctx.names.lookup(name) is .Some(r) {
+                r
+            } else {
+                fail ElaborateError.NameNotFound(name.clone())
+            }
+            let cur = ctx.clone()
+            let pats = Vec.new<Pattern>()
+            let i: u64 = 0
+            while i < args.len() {
+                let sub = elaborate_pattern(args[i], cur)?
+                cur = sub.ctx
+                pats.push(sub.pat)
+                i += 1
+            }
+            ElabPatOut { ctx: cur, pat: Pattern.PatConstructor { ctor_ref: ctor_ref, args: pats } }
+        }
+    }
+}
+
+pub struct ElabTermOut {
+    pub ctx: ElabCtx
+    pub term: Term
+}
+
+pub fn elaborate_term(term: SurfaceTerm, ctx: ElabCtx) -> ElabTermOut fails { ElaborateError } {
+    match term {
+        SurfaceTerm.SInt(n) => ElabTermOut { ctx: ctx.clone(), term: Term.Int(n) }
+        SurfaceTerm.SFloat(f) => ElabTermOut { ctx: ctx.clone(), term: Term.Float(f.clone()) }
+        SurfaceTerm.SText(s) => ElabTermOut { ctx: ctx.clone(), term: Term.Text(s.clone()) }
+        SurfaceTerm.SList(ts) => {
+            let cur = ctx.clone()
+            let out = Vec.new<Term>()
+            let i: u64 = 0
+            while i < ts.len() {
+                let sub = elaborate_term(ts[i], cur)?
+                cur = sub.ctx
+                out.push(sub.term)
+                i += 1
+            }
+            ElabTermOut { ctx: cur, term: Term.List(out) }
+        }
+        SurfaceTerm.SVar(name) => {
+            if ctx.bindings.lookup(name) is .Some(lv) {
+                ElabTermOut { ctx: ctx.clone(), term: Term.LocalVarRef(lv) }
+            } else if ctx.names.lookup(name) is .Some(r) {
+                ElabTermOut { ctx: ctx.clone(), term: Term.RefTo(r) }
+            } else {
+                fail ElaborateError.NameNotFound(name.clone())
+            }
+        }
+        SurfaceTerm.SLoc { inner, span } => {
+            let res = try {
+                elaborate_term(inner, ctx)?
+            } catch {
+                ElaborateError.At { error, span: inner_span } => {
+                    fail ElaborateError.At { error: error, span: inner_span }
+                }
+                other => {
+                    fail ElaborateError.At { error: other, span: span }
+                }
+            }
+            ElabTermOut { ctx: res.ctx, term: Term.Located { inner: res.term, span: span } }
+        }
+        SurfaceTerm.SRef(r) => ElabTermOut { ctx: ctx.clone(), term: Term.RefTo(r) }
+        SurfaceTerm.SApply { function, arg } => {
+            let f = elaborate_term(function, ctx)?
+            let a = elaborate_term(arg, f.ctx)?
+            ElabTermOut { ctx: a.ctx, term: Term.Apply { function: f.term, arg: a.term } }
+        }
+        SurfaceTerm.SLambda { param, body } => {
+            let b = add_binding(ctx, param)
+            let body_out = elaborate_term(body, b.ctx)?
+            ElabTermOut { ctx: body_out.ctx, term: Term.Lambda { binder: b.lv, body: body_out.term } }
+        }
+        SurfaceTerm.SLet { name, value, body } => {
+            let v = elaborate_term(value, ctx)?
+            let b = add_binding(v.ctx, name)
+            let body_out = elaborate_term(body, b.ctx)?
+            ElabTermOut { ctx: body_out.ctx, term: Term.Let { binder: b.lv, value: v.term, body: body_out.term } }
+        }
+        SurfaceTerm.SMatch { scrutinee, cases } => {
+            let sc = elaborate_term(scrutinee, ctx)?
+            let elab_cases = Vec.new<Case>()
+            let i: u64 = 0
+            while i < cases.len() {
+                let c = cases[i]
+                let pat_out = elaborate_pattern(c.pattern, sc.ctx)?
+                let body_out = elaborate_term(c.body, pat_out.ctx)?
+                let guard_opt: Option<Term> = if c.guard is .Some(g) {
+                    let g_out = elaborate_term(g, body_out.ctx)?
+                    .Some(g_out.term)
+                } else {
+                    .None
+                }
+                elab_cases.push(Case { pattern: pat_out.pat, guard: guard_opt, body: body_out.term })
+                i += 1
+            }
+            ElabTermOut { ctx: sc.ctx, term: Term.Match { scrutinee: sc.term, cases: elab_cases } }
+        }
+        SurfaceTerm.SDo { ability, operation, args } => {
+            let ab_ref = if ctx.abilities.lookup(ability) is .Some(r) {
+                r
+            } else {
+                fail ElaborateError.MissingAbilityDecl(ability.clone())
+            }
+            let op_key = "$ability.$operation"
+            let op_idx = if ctx.ops.lookup(op_key) is .Some(idx) {
+                idx
+            } else {
+                fail ElaborateError.UnknownOperation { ability: ability.clone(), op: operation.clone() }
+            }
+            let elab_args = Vec.new<Term>()
+            let i: u64 = 0
+            while i < args.len() {
+                let a_out = elaborate_term(args[i], ctx)?
+                elab_args.push(a_out.term)
+                i += 1
+            }
+            ElabTermOut {
+                ctx: ctx.clone()
+                term: Term.Do { ability: ab_ref, operation: LocalVar { index: op_idx }, args: elab_args }
+            }
+        }
+        SurfaceTerm.SHandle { computation, handler, ability } => {
+            let ab_ref = if ctx.abilities.lookup(ability) is .Some(r) {
+                r
+            } else {
+                fail ElaborateError.MissingAbilityDecl(ability.clone())
+            }
+            let c_out = elaborate_term(computation, ctx)?
+            let h_out = elaborate_term(handler, c_out.ctx)?
+            ElabTermOut {
+                ctx: h_out.ctx
+                term: Term.Handle { computation: c_out.term, handler: h_out.term, ability: ab_ref }
+            }
+        }
+        SurfaceTerm.SConstruct { name, args } => {
+            let ctor_ref = if ctx.names.lookup(name) is .Some(r) {
+                r
+            } else {
+                fail ElaborateError.NameNotFound(name.clone())
+            }
+            let cur = ctx.clone()
+            let out = Vec.new<Term>()
+            let i: u64 = 0
+            while i < args.len() {
+                let sub = elaborate_term(args[i], cur)?
+                cur = sub.ctx
+                out.push(sub.term)
+                i += 1
+            }
+            ElabTermOut { ctx: cur, term: Term.Construct { ctor_ref: ctor_ref, args: out } }
+        }
+        SurfaceTerm.SHole => ElabTermOut { ctx: ctx.clone(), term: Term.Hole }
+        SurfaceTerm.SGuardGuard(_) => {
+            fail ElaborateError.UnsupportedTypeRef { description: "SGuardGuard not a standalone term" }
+        }
+        SurfaceTerm.SUse { binder, call, body } => {
+            let c_out = elaborate_term(call, ctx)?
+            let b = add_binding(c_out.ctx, binder)
+            let b_out = elaborate_term(body, b.ctx)?
+            ElabTermOut { ctx: b_out.ctx, term: Term.Use { binder: b.lv, call: c_out.term, body: b_out.term } }
+        }
+        SurfaceTerm.SLabeledFn { params, body } => {
+            if params.len() == 0 {
+                return elaborate_term(body, ctx)?
+            }
+            let lvs = Vec.new<LocalVar>()
+            let cur = ctx.clone()
+            let i: u64 = 0
+            while i < params.len() {
+                let b = add_binding(cur, params[i].name)
+                cur = b.ctx
+                lvs.push(b.lv)
+                i += 1
+            }
+            let body_out = elaborate_term(body, cur)?
+            let acc = body_out.term
+            let j: u64 = 0
+            while j < lvs.len() {
+                acc = Term.Lambda { binder: lvs[j], body: acc }
+                j += 1
+            }
+            ElabTermOut { ctx: body_out.ctx, term: acc }
+        }
+    }
+}
+
+pub fn parse_and_elaborate(input: str, ctx: ElabCtx) -> Term fails { ParseError, ElaborateError } {
+    let surf = parse_string(input)?
+    let out = elaborate_term(surf, ctx)?
+    out.term
+}
+
+test "elaborate resolves locals, global refs, abilities, and span errors" {
+    let ops = Vec.new<str>()
+    ops.push("get")
+    ops.push("put")
+    let ctx = empty_elab_ctx()
+        .with_name("+", name_ref("+"))
+        .with_ability("State", name_ref("State"), ops)
+
+    let surf = try {
+        parse_string("(let x 10 (+ x (do State get)))")?
+    } catch {
+        ParseError { .. } => SurfaceTerm.SHole
+    }
+    let res = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        _ => ElabTermOut { ctx: empty_elab_ctx(), term: Term.Hole }
+    }
+    assert strip_located(res.term) is Term.Let { binder: LocalVar { index: 0 }, .. }
+
+    let bad = try {
+        let s2 = parse_string("(let x 1 missing_var)")?
+        let _ = elaborate_term(s2, ctx)?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+        e => describe(e)
+    }
+    assert bad.starts_with("no definition found for missing_var at line 1")
+}

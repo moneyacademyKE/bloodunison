@@ -1,0 +1,659 @@
+// Schema-Aligned Parsing (gap analysis concept B) — ported from
+// /Users/moe/gleamunison/src/gleamunison/sap.gleam
+//
+// Liberal-in-what-you-accept repair of near-miss model output: fences,
+// yapping, comments, trailing commas, single quotes, unquoted keys, Python
+// literals — then strict decode, then validation against a JSON-native schema
+// (bridged from Type).
+//
+// Deliberate divergences from the Gleam original, each one because the Blood
+// side says it more directly:
+//   * Every top-level name is `sap_`-prefixed (or `Sap`-prefixed for types):
+//     bloodunison is a flat namespace across files, so `parse`, `validate`,
+//     `Schema` and `describe` would collide with their neighbours.
+//   * The scanner works on bytes, not grapheme lists. Every byte the repair
+//     looks at (quotes, braces, `,`, `:`, `/`, `\`, whitespace) is ASCII and
+//     never appears as a UTF-8 continuation byte, so a byte scan is
+//     UTF-8-safe for a str input while dropping a Vec<String> of one-char
+//     strings per parse.
+//   * `Dynamic`/`decode` are gone: `std.json.Value` is the decoded tree here,
+//     and validation reads it with `is_*`/`as_*` predicates instead of running a
+//     second decoder per schema node.
+//   * `schema_from_type` compares against `name_ref("List")`: gleamunison's
+//     bootstrap_types module has no Blood counterpart in this package, and
+//     `bootstrap_types.named(n)` is exactly `identity.name_ref(n)`.
+namespace bloodunison
+
+/// One field of an object schema, named so the pair reads as data rather than
+/// as an anonymous tuple.
+@derive(Eq)
+pub struct SapField {
+    pub name: str
+    pub schema: SapSchema
+}
+
+/// JSON-native schema: what a value must look like, with no reference to
+/// Type once the bridge has run.
+@derive(Eq)
+pub enum SapSchema {
+    SAny
+    SInt
+    SFloat
+    SText
+    SBool
+    SList { of: SapSchema }
+    SObj { fields: Vec<SapField>, required: Vec<str> }
+}
+
+@derive(Eq)
+pub enum SapError {
+    NoJsonFound
+    StrictError { reason: str }
+    ValidationFailed { paths: Vec<str> }
+}
+
+pub fn sap_describe(error: SapError) -> str {
+    match error {
+        SapError.NoJsonFound => "contains no JSON"
+        SapError.StrictError { reason } => "is not valid JSON: $reason"
+        SapError.ValidationFailed { paths } => {
+            let joined = std.text.join(paths, ", ")
+            "schema mismatch: $joined"
+        }
+    }
+}
+
+/// Repair near-miss model output into strict JSON text.
+pub fn sap_parse(text: str) -> Result<str, SapError> {
+    let unfenced = sap_strip_fences(text)
+    match sap_extract_span(unfenced) {
+        .None => .Err(SapError.NoJsonFound)
+        .Some(span) => {
+            let repaired = sap_repair(span) catch {
+                std.Malformed { .. } => return .Err(SapError.StrictError { reason: "repair produced invalid UTF-8" })
+            }
+            let outcome: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(repaired)
+            match outcome {
+                .Ok(_) => .Ok(repaired)
+                .Err(e) => .Err(SapError.StrictError { reason: e.format() })
+            }
+        }
+    }
+}
+
+/// Repair, decode, and validate against a schema.
+pub fn sap_decode_as(text: str, schema: SapSchema) -> Result<std.json.Value, SapError> {
+    match sap_parse(text) {
+        .Err(e) => .Err(e)
+        .Ok(repaired) => {
+            let outcome: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(repaired)
+            match outcome {
+                .Err(e) => .Err(SapError.StrictError { reason: e.format() })
+                .Ok(value) => {
+                    let paths = sap_validate(schema, value, "$")
+                    if paths.len() == 0 {
+                        .Ok(value)
+                    } else {
+                        .Err(SapError.ValidationFailed { paths: paths })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// KEEP (bk-c681): the single owner of the Type -> SapSchema mapping;
+/// unresolved constructors degrade to SAny. No production caller today:
+/// nothing in src maps a type to a schema. The one SAP schema in production
+/// is generation_candidate's hand-built candidate payload, and MCP tool
+/// schemas are JSON text in mcp.gleam. Kept because this is the only
+/// definition of that mapping; revisit if no consumer appears.
+pub fn sap_schema_from_type(t: Type) -> SapSchema {
+    match t {
+        Type.Builtin(BuiltinType.IntType) => SapSchema.SInt
+        Type.Builtin(BuiltinType.FloatType) => SapSchema.SFloat
+        Type.Builtin(BuiltinType.TextType) => SapSchema.SText
+        Type.Builtin(BuiltinType.BoolType) => SapSchema.SBool
+        Type.Builtin(BuiltinType.ListType) => SapSchema.SList { of: SapSchema.SAny }
+        Type.App { name, args } => {
+            if args.len() == 1 && name == name_ref("List") {
+                let of = match args.get_cloned(0) {
+                    .Some(element) => sap_schema_from_type(element)
+                    .None => SapSchema.SAny
+                }
+                SapSchema.SList { of: of }
+            } else {
+                SapSchema.SAny
+            }
+        }
+        _ => SapSchema.SAny
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: fences
+
+priv fn sap_strip_fences(text: str) -> str {
+    let out = ""
+    let lines = text.split("\n")
+    let first = true
+    for line in lines {
+        let trimmed = line.trim_start()
+        if !trimmed.starts_with("```") {
+            if !first {
+                out.push("\n")
+            }
+            out.push(line)
+            first = false
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: span isolation (first balanced {..} or [..], strings respected)
+
+priv fn sap_extract_span(text: str) -> Option<str> {
+    let n = text.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let found = false
+    while i < n && !found {
+        let b = text.byte(i)
+        if b == 123 || b == 91 {
+            start = i
+            found = true
+        } else {
+            i += 1
+        }
+    }
+    if !found {
+        return .None
+    }
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    let j = start
+    let end: u64 = 0
+    let done = false
+    while j < n && !done {
+        let b = text.byte(j)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else if b == 34 {
+            in_str = true
+        } else if b == 123 || b == 91 {
+            depth += 1
+        } else if b == 125 || b == 93 {
+            if depth == 1 {
+                end = j + 1
+                done = true
+            } else if depth > 1 {
+                depth -= 1
+            }
+        }
+        j += 1
+    }
+    if !done {
+        return .None
+    }
+    let span = ""
+    span.push(text[start..end])
+    .Some(span)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: repair scanner
+
+priv fn sap_is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 10 || b == 9 || b == 13
+}
+
+priv fn sap_is_word_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 36 || b == 45
+}
+
+priv fn sap_word_is(word: Vec<u8>, expected: str) -> bool {
+    if word.len() != expected.len() {
+        return false
+    }
+    let i: u64 = 0
+    let same = true
+    while i < word.len() && same {
+        if word[i] != expected.byte(i) {
+            same = false
+        }
+        i += 1
+    }
+    same
+}
+
+priv fn sap_push_raw(mut out: Vec<u8>, word: Vec<u8>) {
+    let i: u64 = 0
+    while i < word.len() {
+        out.push_byte(word[i])
+        i += 1
+    }
+}
+
+/// Emit a pending word, fixing the Python literals Gleamunison's literal_fix
+/// covers. `word` is cleared so the next run can reuse the buffer.
+priv fn sap_flush_word(mut out: Vec<u8>, mut word: Vec<u8>) {
+    if word.len() == 0 {
+        return
+    }
+    if sap_word_is(word, "True") {
+        out.push_str("true")
+    } else if sap_word_is(word, "False") {
+        out.push_str("false")
+    } else if sap_word_is(word, "None") {
+        out.push_str("null")
+    } else {
+        sap_push_raw(mut out, word)
+    }
+    word.clear()
+}
+
+/// A word directly before `:` is an unquoted key: quote it.
+priv fn sap_flush_key(mut out: Vec<u8>, mut word: Vec<u8>) {
+    if word.len() == 0 {
+        return
+    }
+    out.push_byte(34)
+    sap_push_raw(mut out, word)
+    out.push_byte(34)
+    word.clear()
+}
+
+/// Drop a comma that sits behind trailing whitespace at the end of `out` —
+/// that is exactly the trailing-comma repair, and it is only ever called when a
+/// closer arrives, so the comma cannot be interior.
+priv fn sap_drop_trailing_comma(mut out: Vec<u8>) {
+    let n = out.len()
+    let k = n
+    let scanning = true
+    while k > 0 && scanning {
+        let b = out[k - 1]
+        if sap_is_ws_byte(b) {
+            k -= 1
+        } else {
+            scanning = false
+        }
+    }
+    if k > 0 && out[k - 1] == 44 {
+        let ws = Vec.new<u8>()
+        let i = k
+        while i < n {
+            ws.push_byte(out[i])
+            i += 1
+        }
+        out.truncate(k - 1)
+        for b in ws {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn sap_repair(text: str) -> str fails { std.Malformed } {
+    let out = Vec.new<u8>()
+    let word = Vec.new<u8>()
+    let n = text.len()
+    let i: u64 = 0
+    // 0 normal, 1 in double-quoted string, 2 in single-quoted string
+    let mode: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if mode == 1 {
+            if b == 92 && (i + 1) < n {
+                out.push_byte(92)
+                out.push_byte(text.byte(i + 1))
+                i += 2
+            } else if b == 34 {
+                out.push_byte(34)
+                mode = 0
+                i += 1
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else if mode == 2 {
+            if b == 92 && (i + 1) < n {
+                let nb = text.byte(i + 1)
+                if nb == 39 {
+                    out.push_byte(39)
+                } else {
+                    out.push_byte(92)
+                    out.push_byte(nb)
+                }
+                i += 2
+            } else if b == 39 {
+                out.push_byte(34)
+                mode = 0
+                i += 1
+            } else if b == 34 {
+                out.push_byte(92)
+                out.push_byte(34)
+                i += 1
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else if b == 47 && (i + 1) < n && text.byte(i + 1) == 47 {
+            // line comment: the newline that ends it stays in the output
+            sap_flush_word(mut out, mut word)
+            i += 2
+            while i < n && text.byte(i) != 10 {
+                i += 1
+            }
+        } else if b == 47 && (i + 1) < n && text.byte(i + 1) == 42 {
+            // block comment
+            sap_flush_word(mut out, mut word)
+            i += 2
+            let closed = false
+            while i < n && !closed {
+                if text.byte(i) == 42 && (i + 1) < n && text.byte(i + 1) == 47 {
+                    i += 2
+                    closed = true
+                } else {
+                    i += 1
+                }
+            }
+        } else if b == 34 || b == 39 {
+            sap_flush_word(mut out, mut word)
+            out.push_byte(34)
+            if b == 34 {
+                mode = 1
+            } else {
+                mode = 2
+            }
+            i += 1
+        } else if b == 123 || b == 91 || b == 44 {
+            sap_flush_word(mut out, mut word)
+            out.push_byte(b)
+            i += 1
+        } else if b == 125 || b == 93 {
+            sap_flush_word(mut out, mut word)
+            sap_drop_trailing_comma(mut out)
+            out.push_byte(b)
+            i += 1
+        } else if b == 58 {
+            sap_flush_key(mut out, mut word)
+            out.push_byte(58)
+            i += 1
+        } else if sap_is_word_byte(b) {
+            word.push_byte(b)
+            i += 1
+        } else {
+            sap_flush_word(mut out, mut word)
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    sap_flush_word(mut out, mut word)
+    std.Vec.into_str(move out)?
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: validation
+
+pub fn sap_validate(schema: SapSchema, value: view std.json.Value, path: str) -> Vec<str> {
+    let bad = Vec.new<str>()
+    match schema {
+        SapSchema.SAny => bad
+        SapSchema.SInt => {
+            if value.as_i64().is_none() && value.as_u64().is_none() {
+                bad.push("$path: expected Int")
+            }
+            bad
+        }
+        SapSchema.SFloat => {
+            if value.as_f64().is_none() && value.as_i64().is_none() && value.as_u64().is_none() {
+                bad.push("$path: expected Float")
+            }
+            bad
+        }
+        SapSchema.SText => {
+            if !value.is_str() {
+                bad.push("$path: expected Text")
+            }
+            bad
+        }
+        SapSchema.SBool => {
+            if !value.is_bool() {
+                bad.push("$path: expected Bool")
+            }
+            bad
+        }
+        SapSchema.SList { of } => {
+            if !value.is_array() {
+                bad.push("$path: expected List")
+                bad
+            } else {
+                let i: u64 = 0
+                let count = value.len()
+                while i < count {
+                    let inner_path = "$path[$i]"
+                    match value.at_view(i) {
+                        .Some(item) => {
+                            let more = sap_validate(of, item, inner_path)
+                            for entry in move more {
+                                bad.push(move entry)
+                            }
+                        }
+                        .None => ()
+                    }
+                    i += 1
+                }
+                bad
+            }
+        }
+        SapSchema.SObj { fields, required } => {
+            if !value.is_object() {
+                bad.push("$path: expected Object")
+                bad
+            } else {
+                for field in fields {
+                    match value.get_view(field.name) {
+                        .Some(sub) => {
+                            let inner_path = "$path.${field.name}"
+                            let more = sap_validate(field.schema, sub, inner_path)
+                            for entry in move more {
+                                bad.push(move entry)
+                            }
+                        }
+                        .None => {
+                            if required.contains(field.name) {
+                                bad.push("$path.${field.name}: missing required field")
+                            }
+                        }
+                    }
+                }
+                bad
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "sap_parse strips fences and surrounding yapping" {
+    let raw = "Sure, here you go:\n```json\n{\"a\": 1}\n```\nHope that helps!"
+    let got = match sap_parse(raw) {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert got == "{\"a\": 1}"
+}
+
+test "sap_parse drops trailing commas at the closer" {
+    let obj = match sap_parse("{\"a\": 1,}") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert obj == "{\"a\": 1}"
+    let arr = match sap_parse("[1, 2, ]") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert arr == "[1, 2 ]"
+}
+
+test "sap_parse quotes unquoted keys and single-quoted values" {
+    let got = match sap_parse("{a: 'hi'}") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert got == "{\"a\": \"hi\"}"
+}
+
+test "sap_parse rewrites Python literals" {
+    let got = match sap_parse("{'x': True, 'y': None, 'z': False}") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert got == "{\"x\": true, \"y\": null, \"z\": false}"
+}
+
+test "sap_parse escapes a double quote inside a single-quoted string" {
+    let got = match sap_parse("{'q': 'he said \"hi\"'}") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert got == "{\"q\": \"he said \\\"hi\\\"\"}"
+    let back = std.json.Value.parse(got) catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.from_i64(0)
+        }
+    }
+    assert back.is_object()
+}
+
+test "sap_parse strips block and line comments" {
+    let block = match sap_parse("{\"a\": 1 /* trailing */}") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert block == "{\"a\": 1 }"
+    let line = match sap_parse("{\"a\": 1 // note\n}") {
+        .Ok(s) => s
+        .Err(_) => "parse failed"
+    }
+    assert line == "{\"a\": 1 \n}"
+}
+
+test "sap_parse reports NoJsonFound when no balanced span exists" {
+    let none = sap_parse("there is no json in this reply")
+    assert none.is_err()
+    match none {
+        .Err(SapError.NoJsonFound) => ()
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+    let unbalanced = sap_parse("{\"a\": 1")
+    match unbalanced {
+        .Err(SapError.NoJsonFound) => ()
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+}
+
+test "sap_parse reports StrictError when the repaired text still is not JSON" {
+    let bad = sap_parse("{\"a\": }")
+    match bad {
+        .Err(SapError.StrictError { reason }) => assert reason.len() > 0
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+}
+
+test "sap_decode_as accepts a value that satisfies the schema" {
+    let schema = SapSchema.SObj {
+        fields: [SapField { name: "name", schema: SapSchema.SText }, SapField { name: "n", schema: SapSchema.SInt }]
+        required: ["name"]
+    }
+    let got = sap_decode_as("{name: 'ada', n: 3}", schema)
+    match got {
+        .Ok(v) => assert v.is_object()
+        .Err(_) => assert false
+    }
+}
+
+test "sap_decode_as reports missing required fields and wrong types" {
+    let schema = SapSchema.SObj {
+        fields: [SapField { name: "name", schema: SapSchema.SText }, SapField { name: "n", schema: SapSchema.SInt }]
+        required: ["name"]
+    }
+    match sap_decode_as("{\"n\": \"oops\"}", schema) {
+        .Ok(_) => assert false
+        .Err(SapError.ValidationFailed { paths }) => {
+            assert paths.len() == 2
+            assert paths[0] == "$.name: missing required field"
+            assert paths[1] == "$.n: expected Int"
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "sap_validate indexes list elements in its paths" {
+    let schema = SapSchema.SList { of: SapSchema.SText }
+    let value = std.json.Value.parse("[\"a\", 2]") catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.from_i64(0)
+        }
+    }
+    let paths = sap_validate(schema, value, "$")
+    assert paths.len() == 1
+    assert paths[0] == "$[1]: expected Text"
+}
+
+test "sap_validate rejects the wrong container shape" {
+    let schema = SapSchema.SObj { fields: Vec.new<SapField>(), required: Vec.new<str>() }
+    let value = std.json.Value.parse("[1]") catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.from_i64(0)
+        }
+    }
+    let paths = sap_validate(schema, value, "$")
+    assert paths.len() == 1
+    assert paths[0] == "$: expected Object"
+}
+
+test "sap_schema_from_type maps builtins and List<T>, and degrades the rest to SAny" {
+    assert sap_schema_from_type(Type.Builtin(BuiltinType.IntType)) == SapSchema.SInt
+    assert sap_schema_from_type(Type.Builtin(BuiltinType.FloatType)) == SapSchema.SFloat
+    assert sap_schema_from_type(Type.Builtin(BuiltinType.TextType)) == SapSchema.SText
+    assert sap_schema_from_type(Type.Builtin(BuiltinType.BoolType)) == SapSchema.SBool
+    assert sap_schema_from_type(Type.Builtin(BuiltinType.ListType)) == SapSchema.SList { of: SapSchema.SAny }
+
+    let elements = Vec.new<Type>()
+    elements.push(Type.Builtin(BuiltinType.TextType))
+    let list_of_text = Type.App { name: name_ref("List"), args: elements }
+    assert sap_schema_from_type(list_of_text) == SapSchema.SList { of: SapSchema.SText }
+
+    let other_args = Vec.new<Type>()
+    other_args.push(Type.Builtin(BuiltinType.TextType))
+    let other_app = Type.App { name: name_ref("Box"), args: other_args }
+    assert sap_schema_from_type(other_app) == SapSchema.SAny
+
+    let fn_type = Type.Fn { params: Vec.new<Type>(), result: Type.Builtin(BuiltinType.IntType), reqs: Requirement { abilities: Vec.new<ReqElement>() } }
+    assert sap_schema_from_type(fn_type) == SapSchema.SAny
+}
+
+test "sap_describe renders every SapError shape" {
+    assert sap_describe(SapError.NoJsonFound) == "contains no JSON"
+    assert sap_describe(SapError.StrictError { reason: "boom" }) == "is not valid JSON: boom"
+    let paths = Vec.new<str>()
+    paths.push("$.a: expected Int")
+    paths.push("$.b: missing required field")
+    assert sap_describe(SapError.ValidationFailed { paths: paths }) == "schema mismatch: $.a: expected Int, $.b: missing required field"
+}

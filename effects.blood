@@ -1,0 +1,177 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/effects.gleam
+//
+// Deliberate divergences from the Gleam original:
+//   * Gleam's OpHandler is a function value
+//     `fn(List(Dynamic), fn(Dynamic) -> Dynamic) -> Dynamic`. Blood structs
+//     cannot store capturing closures, so an operation handler is named by a
+//     content-addressed DefinitionRef and the runtime dispatches on that key.
+//   * Gleam's Dict(Int, OpHandler) becomes a Vec of OpEntry (operation index
+//     and handler), keeping the frame data plain and diffable.
+//   * run/ffi_handle_comp (an Erlang `@external` taking a thunk) is omitted:
+//     it needs the Gleamunison FFI bridge and has no Blood counterpart here.
+namespace bloodunison
+
+/// The handler-stack key for an ability: "m_" + last 8 hex of its hash.
+/// Public so tooling keys frames the same way the runtime does.
+pub fn ability_key(ref: DefinitionRef) -> str {
+    runtime_module_name(ref)
+}
+
+/// One operation of an ability, handled at runtime by the definition named
+/// here. See the file note: closures cannot live in Blood structs, so the
+/// handler travels as data.
+@derive(Copy, Eq)
+pub enum OpHandler {
+    HandlerRef(DefinitionRef)
+}
+
+/// A (operation index, handler) pair — the Blood shape of a Gleam Dict entry.
+@derive(Copy, Eq)
+pub struct OpEntry {
+    pub index: i64
+    pub handler: OpHandler
+}
+
+/// A handler frame: one ability plus the handler for each of its operations.
+@derive(Eq)
+pub struct HandlerFrame {
+    pub ability: DefinitionRef
+    pub ops: Vec<OpEntry>
+}
+
+pub fn new_handler_frame(ability: DefinitionRef, ops: Vec<OpEntry>) -> HandlerFrame {
+    HandlerFrame { ability: ability, ops: ops.clone() }
+}
+
+pub fn new_op_entry(index: i64, handler: OpHandler) -> OpEntry {
+    OpEntry { index: index, handler: handler }
+}
+
+pub fn HandlerFrame.lookup_op(frame: HandlerFrame, index: i64) -> Option<OpHandler> {
+    let found: Option<OpHandler> = .None
+    let i: u64 = 0
+    while i < frame.ops.len() {
+        if frame.ops[i].index == index {
+            found = .Some(frame.ops[i].handler)
+        }
+        i += 1
+    }
+    found
+}
+
+/// The ambient handler stack, oldest frame at the bottom. Lookup returns the
+/// most recently pushed matching frame, so an inner push shadows an outer one.
+@derive(Eq)
+pub struct HandlerStack {
+    pub frames: Vec<HandlerFrame>
+}
+
+pub fn new_handler_stack() -> HandlerStack {
+    HandlerStack { frames: Vec.new<HandlerFrame>() }
+}
+
+pub fn HandlerStack.push(mut s: HandlerStack, move frame: HandlerFrame) {
+    s.frames.push(move frame)
+}
+
+pub fn HandlerStack.pop(mut s: HandlerStack) -> Option<HandlerFrame> {
+    if s.frames.len() == 0 {
+        .None
+    } else {
+        try {
+            .Some(s.frames.pop()?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+    }
+}
+
+pub fn HandlerStack.lookup(stack: HandlerStack, ability: DefinitionRef) -> Option<HandlerFrame> {
+    let key = ability_key(ability)
+    let found: Option<HandlerFrame> = .None
+    let n = stack.frames.len()
+    let i: u64 = 0
+    while i < n {
+        let frame = stack.frames[i]
+        if ability_key(frame.ability) == key {
+            found = .Some(frame.clone())
+        }
+        i += 1
+    }
+    found
+}
+
+/// Runtime configuration: the ambient handler frames in scope for a run.
+@derive(Eq)
+pub struct RuntimeConfig {
+    pub ambient_handlers: Vec<HandlerFrame>
+}
+
+pub fn new_runtime_config() -> RuntimeConfig {
+    RuntimeConfig { ambient_handlers: Vec.new<HandlerFrame>() }
+}
+
+test "handler stack pushes and looks up by ability key" {
+    let stack = new_handler_stack()
+    let state = name_ref("State")
+    let log = name_ref("Log")
+
+    let state_ops = Vec.new<OpEntry>()
+    state_ops.push(new_op_entry(0, OpHandler.HandlerRef(name_ref("state.get"))))
+    stack.push(new_handler_frame(state, state_ops))
+
+    let log_ops = Vec.new<OpEntry>()
+    stack.push(new_handler_frame(log, log_ops))
+
+    if stack.lookup(state) is .Some(frame) {
+        assert frame.ability == state
+        if frame.lookup_op(0) is .Some(handler) {
+            assert handler == OpHandler.HandlerRef(name_ref("state.get"))
+        } else {
+            assert false
+        }
+        assert frame.lookup_op(1) == .None
+    } else {
+        assert false
+    }
+
+    if stack.lookup(log) is .Some(frame) {
+        assert frame.ability == log
+        assert frame.ops.len() == 0
+    } else {
+        assert false
+    }
+
+    assert stack.lookup(name_ref("Missing")) == .None
+}
+
+test "handler stack pops top frame and reports empty" {
+    let stack = new_handler_stack()
+    let a = name_ref("AbilityA")
+    let b = name_ref("AbilityB")
+    stack.push(new_handler_frame(a, Vec.new<OpEntry>()))
+    stack.push(new_handler_frame(b, Vec.new<OpEntry>()))
+
+    if stack.pop() is .Some(top) {
+        assert top.ability == b
+    } else {
+        assert false
+    }
+    if stack.pop() is .Some(next) {
+        assert next.ability == a
+    } else {
+        assert false
+    }
+    if stack.pop() is .Some(extra) {
+        assert false
+    } else {
+        assert true
+    }
+    assert stack.lookup(a) == .None
+}
+
+test "runtime config holds ambient handlers and keys abilities" {
+    let cfg = new_runtime_config()
+    assert cfg.ambient_handlers.len() == 0
+    assert ability_key(name_ref("State")) == runtime_module_name(name_ref("State"))
+}

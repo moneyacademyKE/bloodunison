@@ -1,0 +1,363 @@
+namespace bloodunison
+
+/// Canonical structural SHA-256 hashing & content-addressed Codebase store,
+/// bit-for-bit compatible with gleamunison/codebase.gleam.
+priv fn push_h(mut buf: std.bytes.Bytes, h: Hash) {
+    buf.push_str(hash_to_hex(h))
+}
+
+priv fn finish_h(move buf: std.bytes.Bytes) -> Hash {
+    hash_bytes(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn hash_type_ref(tr: TypeRef) -> Hash {
+    match tr {
+        TypeRef.TypeRefVar(lv) => hash_str("typerefvar:${lv.index}")
+        TypeRef.TypeCon(r) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("typecon:")
+            push_h(mut b, r.hash)
+            finish_h(move b)
+        }
+        TypeRef.TypeRefBuiltin(bt) => {
+            let name = match bt {
+                BuiltinType.IntType => "int"
+                BuiltinType.FloatType => "float"
+                BuiltinType.TextType => "text"
+                BuiltinType.BoolType => "bool"
+                BuiltinType.ListType => "list"
+                BuiltinType.HandlerType => "handler"
+            }
+            hash_str("typebuiltin:$name")
+        }
+    }
+}
+
+priv fn hash_constructor(c: Constructor) -> Hash {
+    let b = std.bytes.Bytes.new()
+    b.push_str("constructor:${c.name.index}")
+    let i: u64 = 0
+    while i < c.args.len() {
+        push_h(mut b, hash_type_ref(c.args[i]))
+        i += 1
+    }
+    finish_h(move b)
+}
+
+priv fn hash_operation(op: Operation) -> Hash {
+    let b = std.bytes.Bytes.new()
+    b.push_str("operation:${op.name.index}")
+    push_h(mut b, hash_type_ref(op.output))
+    let i: u64 = 0
+    while i < op.inputs.len() {
+        push_h(mut b, hash_type_ref(op.inputs[i]))
+        i += 1
+    }
+    finish_h(move b)
+}
+
+pub fn hash_pattern(p: Pattern) -> Hash {
+    match p {
+        Pattern.PatVar(lv) => hash_str("patvar:${lv.index}")
+        Pattern.PatInt(n) => hash_str("patint:$n")
+        Pattern.PatText(s) => hash_str("pattext:$s")
+        Pattern.PatCons { head, tail } => hash_str("patcons:${head.index}:${tail.index}")
+        Pattern.PatEmptyList => hash_str("patempty")
+        Pattern.PatAs { bound, inner } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("patas:${bound.index}:")
+            push_h(mut b, hash_pattern(inner))
+            finish_h(move b)
+        }
+        Pattern.PatConstructor { ctor_ref, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("patctor:")
+            push_h(mut b, ctor_ref.hash)
+            let i: u64 = 0
+            while i < args.len() {
+                push_h(mut b, hash_pattern(args[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+    }
+}
+
+priv fn hash_case(c: Case) -> Hash {
+    let guard_h = if c.guard is .Some(g) {
+        hash_term(g)
+    } else {
+        hash_str("noguard")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("case:")
+    push_h(mut b, hash_pattern(c.pattern))
+    push_h(mut b, guard_h)
+    push_h(mut b, hash_term(c.body))
+    finish_h(move b)
+}
+
+pub fn hash_term(term: Term) -> Hash {
+    match term {
+        Term.Located { inner, .. } => hash_term(inner)
+        Term.Int(n) => hash_str("int:$n")
+        Term.Float(f) => hash_str("float:$f")
+        Term.Text(s) => hash_str("text:$s")
+        Term.List(ts) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("list:")
+            let i: u64 = 0
+            while i < ts.len() {
+                push_h(mut b, hash_term(ts[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+        Term.Lambda { binder, body } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("lam:${binder.index}:")
+            push_h(mut b, hash_term(body))
+            finish_h(move b)
+        }
+        Term.Apply { function, arg } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("app:")
+            push_h(mut b, hash_term(function))
+            push_h(mut b, hash_term(arg))
+            finish_h(move b)
+        }
+        Term.Let { binder, value, body } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("let:${binder.index}:")
+            push_h(mut b, hash_term(value))
+            push_h(mut b, hash_term(body))
+            finish_h(move b)
+        }
+        Term.LocalVarRef(lv) => hash_str("localvar:${lv.index}")
+        Term.RefTo(r) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("refto:")
+            push_h(mut b, r.hash)
+            finish_h(move b)
+        }
+        Term.Match { scrutinee, cases } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("match:")
+            push_h(mut b, hash_term(scrutinee))
+            let i: u64 = 0
+            while i < cases.len() {
+                push_h(mut b, hash_case(cases[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+        Term.Do { ability, operation, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("do:${operation.index}:")
+            push_h(mut b, ability.hash)
+            let i: u64 = 0
+            while i < args.len() {
+                push_h(mut b, hash_term(args[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+        Term.Handle { computation, handler, ability } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("handle:")
+            push_h(mut b, ability.hash)
+            push_h(mut b, hash_term(computation))
+            push_h(mut b, hash_term(handler))
+            finish_h(move b)
+        }
+        Term.Construct { ctor_ref, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("construct:")
+            push_h(mut b, ctor_ref.hash)
+            let i: u64 = 0
+            while i < args.len() {
+                push_h(mut b, hash_term(args[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+        Term.Hole => hash_str("hole")
+        Term.Use { binder, call, body } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("use:${binder.index}:")
+            push_h(mut b, hash_term(call))
+            push_h(mut b, hash_term(body))
+            finish_h(move b)
+        }
+    }
+}
+
+priv fn push_requirement(mut b: std.bytes.Bytes, req: Requirement) {
+    if req.abilities.len() == 0 {
+        return
+    }
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < req.abilities.len() {
+        let s = match req.abilities[i] {
+            ReqElement.ReqVar(idx) => "var:$idx"
+            ReqElement.Concrete(ab) => {
+                let hex = hash_to_hex(ab.decl.hash)
+                "ref:$hex"
+            }
+        }
+        if !parts.contains(s) {
+            parts.push(s)
+        }
+        i += 1
+    }
+    parts.sort()
+    b.push_str("requires:")
+    let j: u64 = 0
+    while j < parts.len() {
+        push_h(mut b, hash_str(parts[j]))
+        j += 1
+    }
+}
+
+pub fn hash_type(typ: Type) -> Hash {
+    match typ {
+        Type.Builtin(bt) => {
+            match bt {
+                BuiltinType.IntType => hash_str("int")
+                BuiltinType.FloatType => hash_str("float")
+                BuiltinType.TextType => hash_str("text")
+                BuiltinType.BoolType => hash_str("bool")
+                BuiltinType.ListType => hash_str("list")
+                BuiltinType.HandlerType => hash_str("handler")
+            }
+        }
+        Type.TypeVar(i) => hash_str("var:$i")
+        Type.AbilityVar(i) => hash_str("abilityvar:$i")
+        Type.Fn { params, result, reqs } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("fn:")
+            push_h(mut b, hash_type(result))
+            let i: u64 = 0
+            while i < params.len() {
+                push_h(mut b, hash_type(params[i]))
+                i += 1
+            }
+            push_requirement(mut b, reqs)
+            finish_h(move b)
+        }
+        Type.App { name, args } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("app:")
+            push_h(mut b, name.hash)
+            let i: u64 = 0
+            while i < args.len() {
+                push_h(mut b, hash_type(args[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+    }
+}
+
+pub fn hash_of_definition(def: Definition) -> Hash {
+    match def {
+        Definition.TermDef { term, typ } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("termdef:")
+            push_h(mut b, hash_term(term))
+            push_h(mut b, hash_type(typ))
+            finish_h(move b)
+        }
+        Definition.TypeDef(td) => {
+            match td {
+                TypeDeclaration.Structural { name, parameters, constructors } => {
+                    let b1 = std.bytes.Bytes.new()
+                    b1.push_str("typedef:structural:${name.index}")
+                    let pi: u64 = 0
+                    while pi < parameters.len() {
+                        b1.push_str("p${parameters[pi].index}")
+                        pi += 1
+                    }
+                    let h1 = finish_h(move b1)
+                    let b2 = std.bytes.Bytes.new()
+                    push_h(mut b2, h1)
+                    let ci: u64 = 0
+                    while ci < constructors.len() {
+                        push_h(mut b2, hash_constructor(constructors[ci]))
+                        ci += 1
+                    }
+                    finish_h(move b2)
+                }
+                TypeDeclaration.Unique { name, guid, parameters, constructors } => {
+                    let schema_h = hash_of_definition(Definition.TypeDef(
+                        TypeDeclaration.Structural {
+                            name: name
+                            parameters: parameters.clone()
+                            constructors: constructors.clone()
+                        }
+                    ))
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("typedef:unique:${name.index}:$guid:schema:")
+                    push_h(mut b, schema_h)
+                    finish_h(move b)
+                }
+            }
+        }
+        Definition.AbilityDecl(ad) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("abilitydecl:${ad.name.index}")
+            let i: u64 = 0
+            while i < ad.operations.len() {
+                push_h(mut b, hash_operation(ad.operations[i]))
+                i += 1
+            }
+            finish_h(move b)
+        }
+    }
+}
+
+/// Content-addressed in-memory Codebase store keyed by canonical hex hash.
+@derive(Eq)
+pub struct Codebase {
+    pub defs: Map<str, Definition>
+}
+
+pub fn empty_codebase() -> Codebase {
+    Codebase { defs: Map.new<str, Definition>() }
+}
+
+pub fn Codebase.insert(mut cb: Codebase, move def: Definition) -> DefinitionRef {
+    let h = hash_of_definition(def)
+    let key = hash_to_hex(h)
+    cb.defs.insert(key, move def)
+    DefinitionRef { hash: h }
+}
+
+pub fn Codebase.lookup(cb: Codebase, r: DefinitionRef) -> Option<Definition> {
+    cb.defs.lookup(ref_hex(r))
+}
+
+pub fn Codebase.len(cb: Codebase) -> u64 {
+    cb.defs.len()
+}
+
+test "codebase structural hashing matches Gleamunison golden SHA-256 vectors" {
+    // Gleamunison rule: hash_term(Int(42)) == sha256("int:42")
+    let h42 = hash_term(Term.Int(42))
+    assert hash_to_hex(h42) == hash_to_hex(hash_str("int:42"))
+    // Located wrapper is pure metadata and must produce identical structural hash
+    let loc42 = Term.Located { inner: Term.Int(42), span: Span { line: 9, col: 3 } }
+    assert hash_term(loc42) == h42
+
+    // TermDef(Int(42), Builtin(IntType)) == sha256("termdef:" + hex(sha256("int:42")) + hex(sha256("int")))
+    let def42 = Definition.TermDef { term: Term.Int(42), typ: Type.Builtin(BuiltinType.IntType) }
+    let expected = hash_str("termdef:${hash_to_hex(hash_str("int:42"))}${hash_to_hex(hash_str("int"))}")
+    assert hash_of_definition(def42) == expected
+
+    let cb = empty_codebase()
+    let r = cb.insert(move def42)
+    assert cb.len() == 1
+    assert r.hash == expected
+    assert cb.lookup(r) is .Some(Definition.TermDef { term: Term.Int(42), .. })
+}

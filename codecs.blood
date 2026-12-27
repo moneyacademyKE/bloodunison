@@ -1,0 +1,1813 @@
+// Canonical byte codecs for definition payloads and namespace snapshots.
+// Port of gleamunison/definition_codec.gleam and namespace_codec.gleam.
+//
+// Deliberate divergences from the Gleam originals:
+//   * Gleam's definition envelope carries an Erlang ETF body (term_to_binary and
+//     friends, Erlang-only); Blood has no portable term format, so the envelope
+//     keeps the same marker ("GUDEF") and version byte and carries a canonical
+//     S-expression text body instead. Spans stay erased and requirement rows
+//     stay canonical sets, as before, and the decode side refuses non-keeping
+//     bytes by re-encoding them: one spelling per definition.
+//   * Text payloads are percent-escaped instead of padded base64: one escape
+//     rule serves both the S-expression body and the colon/newline-delimited
+//     namespace lines, with no padding left to mis-read.
+//   * Floats travel as their source decimal text, validated by parse_f64 —
+//     identity (codebase.hash_of_definition) is keyed on that same text.
+namespace bloodunison
+
+/// The envelope marker, as written by the codec. One spelling, on the owner.
+pub fn codec_magic() -> Vec<u8> {
+    std.bytes.of_str("GUDEF")
+}
+
+pub fn codec_version() -> u8 {
+    1
+}
+
+/// Whether a blob claims to be a definition envelope.
+///
+/// Both store_report and dependency_snapshot ask exactly this question, so they
+/// ask it here instead of each re-spelling the marker.
+pub fn codec_is_definition(bytes: Vec<u8>) -> bool {
+    codec_has_prefix(bytes, codec_magic())
+}
+
+priv fn codec_has_prefix(bytes: Vec<u8>, prefix: Vec<u8>) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn codec_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Encode a definition into the versioned envelope.
+///
+/// Wire bytes are recoverable data, not identity: identity stays
+/// codebase.hash_of_definition. Spans are erased and requirement rows are
+/// sorted sets, so two definitions that hash alike encode alike.
+pub fn codec_encode_definition(definition: Definition) -> Vec<u8> {
+    let body = codec_emit_definition(definition)
+    let out = Vec.new<u8>()
+    out.push(71)
+    out.push(85)
+    out.push(68)
+    out.push(69)
+    out.push(70)
+    out.push(codec_version())
+    let body_bytes = std.bytes.of_str(body)
+    let i: u64 = 0
+    while i < body_bytes.len() {
+        out.push(body_bytes[i])
+        i += 1
+    }
+    out
+}
+
+pub struct CodecError {
+    pub message: str
+}
+
+pub fn codec_version_of(bytes: Vec<u8>) -> Option<u8> {
+    if bytes.len() < 6 || !codec_is_definition(bytes) {
+        return .None
+    }
+    .Some(bytes[5])
+}
+
+// ---------------------------------------------------------------------------
+// text escaping — one rule for both the S-expression body and namespace lines
+// ---------------------------------------------------------------------------
+
+/// Percent-escape every byte that could act as a delimiter: control bytes,
+/// space, `%`, the parens, and the namespace codec's `:`.
+pub fn codec_escape(text: str) -> str {
+    let src = std.bytes.of_str(text)
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        let code = b.to_u64()
+        if code <= 32 || code == 37 || code == 40 || code == 41 || code == 58 || code == 127 {
+            out.push(37)
+            out.push(codec_hex_digit(code / 16))
+            out.push(codec_hex_digit(code % 16))
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => "" }
+}
+
+priv fn codec_hex_digit(n: u64) -> u8 {
+    if n < 10 {
+        (n + 48).to_u8()
+    } else {
+        (n + 87).to_u8()
+    }
+}
+
+priv fn codec_hex_value(code: u64) -> Option<u64> {
+    if code >= 48 && code <= 57 {
+        return .Some(code - 48)
+    }
+    if code >= 97 && code <= 102 {
+        return .Some(code - 97 + 10)
+    }
+    if code >= 65 && code <= 70 {
+        return .Some(code - 65 + 10)
+    }
+    .None
+}
+
+/// Reverse of `codec_escape`. Every failure (bad escape, invalid utf-8) is a
+/// `CodecError`, so `codec_decode_text` can collapse them to `.None` exactly
+/// where the Gleam codec collapsed its failures to Nil.
+pub fn codec_unescape(text: str) -> str fails { CodecError } {
+    let src = std.bytes.of_str(text)
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b.to_u64() == 37 {
+            if i + 2 >= src.len() {
+                fail CodecError { message: "invalid_definition_encoding: truncated escape" }
+            }
+            let hi = codec_hex_value(src[i + 1].to_u64())
+            let lo = codec_hex_value(src[i + 2].to_u64())
+            let h = match hi {
+                .Some(v) => v
+                .None => fail CodecError { message: "invalid_definition_encoding: bad escape" }
+            }
+            let l = match lo {
+                .Some(v) => v
+                .None => fail CodecError { message: "invalid_definition_encoding: bad escape" }
+            }
+            out.push((h * 16 + l).to_u8())
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) catch {
+        std.Malformed { .. } => fail CodecError { message: "invalid_definition_encoding: bad utf-8" }
+    }
+}
+
+/// The one text codec: escaped UTF-8 text in, escaped UTF-8 text out.
+pub fn codec_encode_text(text: str) -> str {
+    codec_escape(text)
+}
+
+/// Decode our own escaped text, collapsing every failure to `.None` — the
+/// Gleam codec's `decode_text` contract.
+pub fn codec_decode_text(text: str) -> Option<str> {
+    try {
+        .Some(codec_unescape(text)?)
+    } catch {
+        CodecError { .. } => .None
+    }
+}
+
+priv fn codec_text_lt(a: str, b: str) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    let n = if alen < blen {
+        alen
+    } else {
+        blen
+    }
+    let i: u64 = 0
+    while i < n {
+        let ab = a.byte(i).to_u64()
+        let bb = b.byte(i).to_u64()
+        if ab < bb {
+            return true
+        }
+        if ab > bb {
+            return false
+        }
+        i += 1
+    }
+    alen < blen
+}
+
+/// Sorted, deduplicated: a requirement row is a set, not a list.
+priv fn codec_sort_unique(items: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        if !out.contains(item.clone()) {
+            let next = Vec.new<str>()
+            let placed = false
+            let j: u64 = 0
+            while j < out.len() {
+                let cur = out[j].clone()
+                if !placed && codec_text_lt(item.clone(), cur.clone()) {
+                    next.push(item.clone())
+                    placed = true
+                }
+                next.push(cur)
+                j += 1
+            }
+            if !placed {
+                next.push(item)
+            }
+            out = next
+        }
+        i += 1
+    }
+    out
+}
+
+/// Bytewise string order, so the serialized binding list has one spelling.
+priv fn codec_sort_strs(items: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        let next = Vec.new<str>()
+        let placed = false
+        let j: u64 = 0
+        while j < out.len() {
+            let cur = out[j].clone()
+            if !placed && codec_text_lt(item.clone(), cur.clone()) {
+                next.push(item.clone())
+                placed = true
+            }
+            next.push(cur)
+            j += 1
+        }
+        if !placed {
+            next.push(item)
+        }
+        out = next
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// emitters — one canonical text form per AST shape
+// ---------------------------------------------------------------------------
+
+priv fn codec_node(tag: str, parts: Vec<str>) -> str {
+    let all = Vec.new<str>()
+    all.push(tag.clone())
+    let i: u64 = 0
+    while i < parts.len() {
+        all.push(parts[i].clone())
+        i += 1
+    }
+    let wraps = Vec.new<str>()
+    wraps.push("(")
+    wraps.push(std.text.join(all, " "))
+    wraps.push(")")
+    std.text.join(wraps, "")
+}
+
+priv fn codec_leaf(tag: str, value: str) -> str {
+    let parts = Vec.new<str>()
+    parts.push(value.clone())
+    codec_node(tag.clone(), parts)
+}
+
+priv fn codec_emit_single(value: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    parts.push(value.clone())
+    parts
+}
+
+priv fn codec_builtin_name(builtin: BuiltinType) -> str {
+    match builtin {
+        BuiltinType.IntType => "int_type"
+        BuiltinType.FloatType => "float_type"
+        BuiltinType.TextType => "text_type"
+        BuiltinType.BoolType => "bool_type"
+        BuiltinType.ListType => "list_type"
+        BuiltinType.HandlerType => "handler_type"
+    }
+}
+
+pub fn codec_emit_definition(definition: Definition) -> str {
+    match definition {
+        Definition.TermDef { term, typ } => {
+            let parts = Vec.new<str>()
+            parts.push(codec_emit_term(term))
+            parts.push(codec_emit_type(typ))
+            codec_node("term_def", parts)
+        }
+        Definition.TypeDef(decl) => codec_node("type_def", codec_emit_single(codec_emit_type_decl(decl))),
+        Definition.AbilityDecl(decl) => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(decl.name.index))
+            parts.push(codec_emit_operations(decl.operations))
+            codec_node("ability_decl", parts)
+        }
+    }
+}
+
+priv fn codec_emit_locals(locals: Vec<LocalVar>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < locals.len() {
+        parts.push(std.text.show(locals[i].index))
+        i += 1
+    }
+    codec_node("locals", parts)
+}
+
+priv fn codec_emit_term(term: Term) -> str {
+    match term {
+        Term.RefTo(r) => codec_leaf("ref", ref_hex(r)),
+        Term.LocalVarRef(v) => codec_leaf("lvar", std.text.show(v.index)),
+        Term.Int(n) => codec_leaf("int", std.text.show(n)),
+        Term.Float(text) => codec_leaf("float", codec_escape(text)),
+        Term.Text(text) => codec_leaf("text", codec_escape(text)),
+        Term.Hole => codec_node("hole", Vec.new<str>()),
+        Term.List(terms) => codec_node("list", codec_emit_terms(terms)),
+        Term.Apply { function, arg } => {
+            let parts = Vec.new<str>()
+            parts.push(codec_emit_term(function))
+            parts.push(codec_emit_term(arg))
+            codec_node("apply", parts)
+        }
+        Term.Lambda { binder, body } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(binder.index))
+            parts.push(codec_emit_term(body))
+            codec_node("lambda", parts)
+        }
+        Term.Let { binder, value, body } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(binder.index))
+            parts.push(codec_emit_term(value))
+            parts.push(codec_emit_term(body))
+            codec_node("let", parts)
+        }
+        Term.Match { scrutinee, cases } => {
+            let parts = Vec.new<str>()
+            parts.push(codec_emit_term(scrutinee))
+            let case_parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < cases.len() {
+                case_parts.push(codec_emit_case(cases[i]))
+                i += 1
+            }
+            parts.push(codec_node("cases", case_parts))
+            codec_node("match", parts)
+        }
+        Term.Do { ability, operation, args } => {
+            let parts = Vec.new<str>()
+            parts.push(ref_hex(ability))
+            parts.push(std.text.show(operation.index))
+            let i: u64 = 0
+            while i < args.len() {
+                parts.push(codec_emit_term(args[i]))
+                i += 1
+            }
+            codec_node("do", parts)
+        }
+        Term.Handle { computation, handler, ability } => {
+            let parts = Vec.new<str>()
+            parts.push(codec_emit_term(computation))
+            parts.push(codec_emit_term(handler))
+            parts.push(ref_hex(ability))
+            codec_node("handle", parts)
+        }
+        Term.Construct { ctor_ref, args } => {
+            let parts = Vec.new<str>()
+            parts.push(ref_hex(ctor_ref))
+            let i: u64 = 0
+            while i < args.len() {
+                parts.push(codec_emit_term(args[i]))
+                i += 1
+            }
+            codec_node("construct", parts)
+        }
+        Term.Use { binder, call, body } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(binder.index))
+            parts.push(codec_emit_term(call))
+            parts.push(codec_emit_term(body))
+            codec_node("use", parts)
+        }
+        // Spans are not identity: a Located wrapper encodes as its inner term.
+        Term.Located { inner, .. } => codec_emit_term(inner)
+    }
+}
+
+priv fn codec_emit_terms(terms: Vec<Term>) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < terms.len() {
+        parts.push(codec_emit_term(terms[i]))
+        i += 1
+    }
+    parts
+}
+
+priv fn codec_emit_case(case_: Case) -> str {
+    let parts = Vec.new<str>()
+    parts.push(codec_emit_pattern(case_.pattern))
+    match case_.guard {
+        .Some(term) => parts.push(codec_node("some", codec_emit_single(codec_emit_term(term)))),
+        .None => parts.push(codec_node("none", Vec.new<str>())),
+    }
+    parts.push(codec_emit_term(case_.body))
+    codec_node("case", parts)
+}
+
+priv fn codec_emit_pattern(pattern: Pattern) -> str {
+    match pattern {
+        Pattern.PatVar(v) => codec_leaf("pvar", std.text.show(v.index)),
+        Pattern.PatInt(n) => codec_leaf("pint", std.text.show(n)),
+        Pattern.PatText(text) => codec_leaf("ptext", codec_escape(text)),
+        Pattern.PatEmptyList => codec_node("pempty", Vec.new<str>()),
+        Pattern.PatCons { head, tail } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(head.index))
+            parts.push(std.text.show(tail.index))
+            codec_node("pcons", parts)
+        }
+        Pattern.PatAs { bound, inner } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(bound.index))
+            parts.push(codec_emit_pattern(inner))
+            codec_node("pas", parts)
+        }
+        Pattern.PatConstructor { ctor_ref, args } => {
+            let parts = Vec.new<str>()
+            parts.push(ref_hex(ctor_ref))
+            let i: u64 = 0
+            while i < args.len() {
+                parts.push(codec_emit_pattern(args[i]))
+                i += 1
+            }
+            codec_node("pcon", parts)
+        }
+    }
+}
+
+priv fn codec_emit_type(typ: Type) -> str {
+    match typ {
+        Type.TypeVar(n) => codec_leaf("tvar", std.text.show(n)),
+        Type.AbilityVar(n) => codec_leaf("avar", std.text.show(n)),
+        Type.Builtin(b) => codec_leaf("builtin", codec_builtin_name(b)),
+        Type.App { name, args } => {
+            let parts = Vec.new<str>()
+            parts.push(ref_hex(name))
+            let i: u64 = 0
+            while i < args.len() {
+                parts.push(codec_emit_type(args[i]))
+                i += 1
+            }
+            codec_node("app", parts)
+        }
+        Type.Fn { params, result, reqs } => {
+            let parts = Vec.new<str>()
+            let params_parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < params.len() {
+                params_parts.push(codec_emit_type(params[i]))
+                i += 1
+            }
+            parts.push(codec_node("params", params_parts))
+            parts.push(codec_emit_type(result))
+            parts.push(codec_emit_requirement(reqs))
+            codec_node("fn", parts)
+        }
+    }
+}
+
+priv fn codec_emit_requirement(reqs: Requirement) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < reqs.abilities.len() {
+        match reqs.abilities[i] {
+            ReqElement.Concrete(ability) => parts.push(codec_leaf("concrete", ref_hex(ability.decl))),
+            ReqElement.ReqVar(n) => parts.push(codec_leaf("reqvar", std.text.show(n))),
+        }
+        i += 1
+    }
+    codec_node("reqs", codec_sort_unique(parts))
+}
+
+priv fn codec_emit_type_ref(type_ref: TypeRef) -> str {
+    match type_ref {
+        TypeRef.TypeRefVar(v) => codec_leaf("trvar", std.text.show(v.index)),
+        TypeRef.TypeCon(r) => codec_leaf("trcon", ref_hex(r)),
+        TypeRef.TypeRefBuiltin(b) => codec_leaf("trbuiltin", codec_builtin_name(b)),
+    }
+}
+
+priv fn codec_emit_type_refs(refs: Vec<TypeRef>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < refs.len() {
+        parts.push(codec_emit_type_ref(refs[i]))
+        i += 1
+    }
+    codec_node("type_refs", parts)
+}
+
+priv fn codec_emit_constructors(constructors: Vec<Constructor>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < constructors.len() {
+        let ctor = constructors[i].clone()
+        let cparts = Vec.new<str>()
+        cparts.push(std.text.show(ctor.name.index))
+        cparts.push(codec_emit_type_refs(ctor.args))
+        parts.push(codec_node("ctor", cparts))
+        i += 1
+    }
+    codec_node("ctors", parts)
+}
+
+priv fn codec_emit_type_decl(decl: TypeDeclaration) -> str {
+    match decl {
+        TypeDeclaration.Structural { name, parameters, constructors } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(name.index))
+            parts.push(codec_emit_locals(parameters))
+            parts.push(codec_emit_constructors(constructors))
+            codec_node("structural", parts)
+        }
+        TypeDeclaration.Unique { name, guid, parameters, constructors } => {
+            let parts = Vec.new<str>()
+            parts.push(std.text.show(name.index))
+            parts.push(codec_escape(guid))
+            parts.push(codec_emit_locals(parameters))
+            parts.push(codec_emit_constructors(constructors))
+            codec_node("unique", parts)
+        }
+    }
+}
+
+priv fn codec_emit_operations(operations: Vec<Operation>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < operations.len() {
+        let op = operations[i].clone()
+        let oparts = Vec.new<str>()
+        oparts.push(std.text.show(op.name.index))
+        oparts.push(codec_emit_type_refs(op.inputs))
+        oparts.push(codec_emit_type_ref(op.output))
+        parts.push(codec_node("op", oparts))
+        i += 1
+    }
+    codec_node("ops", parts)
+}
+
+// ---------------------------------------------------------------------------
+// parser — the canonical text form back into ast values
+// ---------------------------------------------------------------------------
+
+pub enum CodecItem {
+    Leaf(str)
+    Node(CodecNode)
+}
+
+pub struct CodecNode {
+    pub tag: str
+    pub items: Vec<CodecItem>
+}
+
+pub struct CodecCursor {
+    pub node: CodecNode
+    pub next: u64
+}
+
+priv fn codec_tokenize(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let src = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i].to_u64()
+        if b == 32 {
+            i += 1
+        } else if b == 40 {
+            out.push("(")
+            i += 1
+        } else if b == 41 {
+            out.push(")")
+            i += 1
+        } else {
+            let start = i
+            let done = false
+            while i < src.len() && !done {
+                let c = src[i].to_u64()
+                if c == 32 || c == 40 || c == 41 {
+                    done = true
+                } else {
+                    i += 1
+                }
+            }
+            out.push(text[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn codec_parse_node(toks: Vec<str>, pos: u64, depth: i64) -> CodecCursor fails { CodecError } {
+    if depth <= 0 {
+        fail CodecError { message: "invalid_definition_encoding: input limit" }
+    }
+    if pos >= toks.len() || toks[pos] != "(" {
+        fail CodecError { message: "invalid_definition_encoding: expected (" }
+    }
+    let items = Vec.new<CodecItem>()
+    let tag = ""
+    let have_tag = false
+    let done = false
+    let next = pos
+    let i: u64 = pos + 1
+    while !done {
+        if i >= toks.len() {
+            fail CodecError { message: "invalid_definition_encoding: unbalanced (" }
+        }
+        let t = toks[i].clone()
+        if t == ")" {
+            if !have_tag {
+                fail CodecError { message: "invalid_definition_encoding: empty node" }
+            }
+            done = true
+            next = i + 1
+        } else if t == "(" {
+            let sub = codec_parse_node(toks.clone(), i, depth - 1)?
+            items.push(CodecItem.Node(sub.node.clone()))
+            i = sub.next
+        } else if !have_tag {
+            tag = t.clone()
+            have_tag = true
+            i += 1
+        } else {
+            items.push(CodecItem.Leaf(t.clone()))
+            i += 1
+        }
+    }
+    CodecCursor {
+        node: CodecNode { tag: tag.clone(), items: items.clone() }
+        next: next
+    }
+}
+
+priv fn codec_parse_body(text: str) -> CodecNode fails { CodecError } {
+    let toks = codec_tokenize(text)
+    let cur = codec_parse_node(toks.clone(), 0, 96)?
+    if cur.next != toks.len() {
+        fail CodecError { message: "invalid_definition_encoding: trailing data" }
+    }
+    cur.node.clone()
+}
+
+priv fn codec_leaf_of(item: CodecItem) -> str fails { CodecError } {
+    match item {
+        CodecItem.Leaf(s) => s.clone(),
+        CodecItem.Node(_) => fail CodecError { message: "invalid_definition_encoding: expected leaf" },
+    }
+}
+
+priv fn codec_node_of(item: CodecItem) -> CodecNode fails { CodecError } {
+    match item {
+        CodecItem.Node(n) => n.clone(),
+        CodecItem.Leaf(_) => fail CodecError { message: "invalid_definition_encoding: expected node" },
+    }
+}
+
+priv fn codec_need(node: CodecNode, n: u64) fails { CodecError } {
+    if node.items.len() != n {
+        fail CodecError { message: "invalid_definition_encoding: wrong arity" }
+    }
+}
+
+priv fn codec_wrong_tag(tag: str) -> CodecError {
+    CodecError { message: "invalid_definition_encoding: unknown tag ${tag}" }
+}
+
+/// Non-negative index and type-variable readings: a negative index or
+/// variable is not a value any elaborator produced, so it is refused here.
+priv fn codec_read_index(text: str) -> i64 fails { CodecError } {
+    let n = std.num.parse_i64(text) catch {
+        _ => fail CodecError { message: "invalid_definition_encoding: bad integer" }
+    }
+    if n < 0 {
+        fail CodecError { message: "invalid_definition_encoding: negative index" }
+    }
+    n
+}
+
+priv fn codec_read_int(text: str) -> i64 fails { CodecError } {
+    std.num.parse_i64(text) catch {
+        _ => fail CodecError { message: "invalid_definition_encoding: bad integer" }
+    }
+}
+
+priv fn codec_read_ref(text: str) -> DefinitionRef fails { CodecError } {
+    parse_ref_hex(text) catch {
+        RefParseError { .. } => fail CodecError { message: "invalid_definition_encoding: bad ref" }
+    }
+}
+
+priv fn codec_read_locals(node: CodecNode) -> Vec<LocalVar> fails { CodecError } {
+    if node.tag != "locals" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    let out = Vec.new<LocalVar>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        let text = codec_leaf_of(node.items[i].clone())?
+        out.push(LocalVar { index: codec_read_index(text)? })
+        i += 1
+    }
+    out
+}
+
+priv fn codec_read_builtin(name: str) -> BuiltinType fails { CodecError } {
+    if name == "int_type" {
+        return BuiltinType.IntType
+    }
+    if name == "float_type" {
+        return BuiltinType.FloatType
+    }
+    if name == "text_type" {
+        return BuiltinType.TextType
+    }
+    if name == "bool_type" {
+        return BuiltinType.BoolType
+    }
+    if name == "list_type" {
+        return BuiltinType.ListType
+    }
+    if name == "handler_type" {
+        return BuiltinType.HandlerType
+    }
+    fail codec_wrong_tag(name)
+}
+
+pub fn codec_decode_definition(bytes: Vec<u8>) -> Definition fails { CodecError } {
+    if bytes.len() > 1048576 || bytes.len() < 6 || !codec_is_definition(bytes.clone()) {
+        fail CodecError { message: "invalid_definition_encoding" }
+    }
+    if bytes[5] != codec_version() {
+        fail CodecError { message: "invalid_definition_encoding" }
+    }
+    let body_bytes = Vec.new<u8>()
+    let i: u64 = 6
+    while i < bytes.len() {
+        body_bytes.push(bytes[i])
+        i += 1
+    }
+    let text = std.text.from_utf8(body_bytes) catch {
+        std.Malformed { .. } => fail CodecError { message: "invalid_definition_encoding" }
+    }
+    let node = codec_parse_body(text)?
+    let def = codec_read_definition(node)?
+    // Canonicality gate: exactly one byte spelling per definition, so a
+    // rewritten blob, a dropped span, or an unsorted requirement row cannot
+    // ride in under a valid-looking header.
+    if !codec_bytes_equal(codec_encode_definition(def.clone()), bytes) {
+        fail CodecError { message: "invalid_definition_encoding" }
+    }
+    def
+}
+
+priv fn codec_read_definition(node: CodecNode) -> Definition fails { CodecError } {
+    let tag = node.tag.clone()
+    if tag == "term_def" {
+        codec_need(node.clone(), 2)?
+        let term = codec_read_term(codec_node_of(node.items[0].clone())?)?
+        let typ = codec_read_type(codec_node_of(node.items[1].clone())?)?
+        return Definition.TermDef { term: term, typ: typ }
+    }
+    if tag == "type_def" {
+        codec_need(node.clone(), 1)?
+        let decl = codec_read_type_decl(codec_node_of(node.items[0].clone())?)?
+        return Definition.TypeDef(decl)
+    }
+    if tag == "ability_decl" {
+        codec_need(node.clone(), 2)?
+        let name = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let ops = codec_read_operations(codec_node_of(node.items[1].clone())?)?
+        return Definition.AbilityDecl(AbilityDeclaration {
+            name: LocalVar { index: name }
+            operations: ops
+        })
+    }
+    fail codec_wrong_tag(tag)
+}
+
+priv fn codec_read_terms(node: CodecNode) -> Vec<Term> fails { CodecError } {
+    let out = Vec.new<Term>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        out.push(codec_read_term(codec_node_of(node.items[i].clone())?)?)
+        i += 1
+    }
+    out
+}
+
+priv fn codec_read_term(node: CodecNode) -> Term fails { CodecError } {
+    let tag = node.tag.clone()
+    if tag == "ref" {
+        codec_need(node.clone(), 1)?
+        return Term.RefTo(codec_read_ref(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "lvar" {
+        codec_need(node.clone(), 1)?
+        let v = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        return Term.LocalVarRef(LocalVar { index: v })
+    }
+    if tag == "int" {
+        codec_need(node.clone(), 1)?
+        return Term.Int(codec_read_int(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "float" {
+        codec_need(node.clone(), 1)?
+        let text = codec_unescape(codec_leaf_of(node.items[0].clone())?)?
+        let _checked = std.num.parse_f64(text.clone()) catch {
+            _ => fail CodecError { message: "invalid_definition_encoding: bad float text" }
+        }
+        return Term.Float(text)
+    }
+    if tag == "text" {
+        codec_need(node.clone(), 1)?
+        return Term.Text(codec_unescape(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "hole" {
+        codec_need(node.clone(), 0)?
+        return Term.Hole
+    }
+    if tag == "list" {
+        return Term.List(codec_read_terms(node)?)
+    }
+    if tag == "apply" {
+        codec_need(node.clone(), 2)?
+        let f = codec_read_term(codec_node_of(node.items[0].clone())?)?
+        let a = codec_read_term(codec_node_of(node.items[1].clone())?)?
+        return Term.Apply { function: f, arg: a }
+    }
+    if tag == "lambda" {
+        codec_need(node.clone(), 2)?
+        let b = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let body = codec_read_term(codec_node_of(node.items[1].clone())?)?
+        return Term.Lambda { binder: LocalVar { index: b }, body: body }
+    }
+    if tag == "let" {
+        codec_need(node.clone(), 3)?
+        let b = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let value = codec_read_term(codec_node_of(node.items[1].clone())?)?
+        let body = codec_read_term(codec_node_of(node.items[2].clone())?)?
+        return Term.Let { binder: LocalVar { index: b }, value: value, body: body }
+    }
+    if tag == "match" {
+        codec_need(node.clone(), 2)?
+        let scrutinee = codec_read_term(codec_node_of(node.items[0].clone())?)?
+        let cases = codec_read_cases(codec_node_of(node.items[1].clone())?)?
+        return Term.Match { scrutinee: scrutinee, cases: cases }
+    }
+    if tag == "do" {
+        if node.items.len() < 2 {
+            fail CodecError { message: "invalid_definition_encoding: short do" }
+        }
+        let ability = codec_read_ref(codec_leaf_of(node.items[0].clone())?)?
+        let op = codec_read_index(codec_leaf_of(node.items[1].clone())?)?
+        let args = Vec.new<Term>()
+        let i: u64 = 2
+        while i < node.items.len() {
+            args.push(codec_read_term(codec_node_of(node.items[i].clone())?)?)
+            i += 1
+        }
+        return Term.Do {
+            ability: ability
+            operation: LocalVar { index: op }
+            args: args
+        }
+    }
+    if tag == "handle" {
+        codec_need(node.clone(), 3)?
+        let computation = codec_read_term(codec_node_of(node.items[0].clone())?)?
+        let handler = codec_read_term(codec_node_of(node.items[1].clone())?)?
+        let ability = codec_read_ref(codec_leaf_of(node.items[2].clone())?)?
+        return Term.Handle { computation: computation, handler: handler, ability: ability }
+    }
+    if tag == "construct" {
+        if node.items.len() < 1 {
+            fail CodecError { message: "invalid_definition_encoding: short construct" }
+        }
+        let ctor_ref = codec_read_ref(codec_leaf_of(node.items[0].clone())?)?
+        let args = Vec.new<Term>()
+        let i: u64 = 1
+        while i < node.items.len() {
+            args.push(codec_read_term(codec_node_of(node.items[i].clone())?)?)
+            i += 1
+        }
+        return Term.Construct { ctor_ref: ctor_ref, args: args }
+    }
+    if tag == "use" {
+        codec_need(node.clone(), 3)?
+        let b = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let call = codec_read_term(codec_node_of(node.items[1].clone())?)?
+        let body = codec_read_term(codec_node_of(node.items[2].clone())?)?
+        return Term.Use { binder: LocalVar { index: b }, call: call, body: body }
+    }
+    fail codec_wrong_tag(tag)
+}
+
+priv fn codec_read_cases(node: CodecNode) -> Vec<Case> fails { CodecError } {
+    if node.tag != "cases" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    let out = Vec.new<Case>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        let c = codec_node_of(node.items[i].clone())?
+        out.push(codec_read_case(c)?)
+        i += 1
+    }
+    out
+}
+
+priv fn codec_read_case(node: CodecNode) -> Case fails { CodecError } {
+    if node.tag != "case" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    codec_need(node.clone(), 3)?
+    let pattern = codec_read_pattern(codec_node_of(node.items[0].clone())?)?
+    let guard_node = codec_node_of(node.items[1].clone())?
+    let guard = codec_read_guard(guard_node)?
+    let body = codec_read_term(codec_node_of(node.items[2].clone())?)?
+    Case { pattern: pattern, guard: guard, body: body }
+}
+
+priv fn codec_read_guard(node: CodecNode) -> Option<Term> fails { CodecError } {
+    if node.tag == "none" {
+        codec_need(node.clone(), 0)?
+        return .None
+    }
+    if node.tag == "some" {
+        codec_need(node.clone(), 1)?
+        return .Some(codec_read_term(codec_node_of(node.items[0].clone())?)?)
+    }
+    fail codec_wrong_tag(node.tag.clone())
+}
+
+priv fn codec_read_pattern(node: CodecNode) -> Pattern fails { CodecError } {
+    let tag = node.tag.clone()
+    if tag == "pvar" {
+        codec_need(node.clone(), 1)?
+        let v = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        return Pattern.PatVar(LocalVar { index: v })
+    }
+    if tag == "pint" {
+        codec_need(node.clone(), 1)?
+        return Pattern.PatInt(codec_read_int(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "ptext" {
+        codec_need(node.clone(), 1)?
+        return Pattern.PatText(codec_unescape(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "pempty" {
+        codec_need(node.clone(), 0)?
+        return Pattern.PatEmptyList
+    }
+    if tag == "pcons" {
+        codec_need(node.clone(), 2)?
+        let head = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let tail = codec_read_index(codec_leaf_of(node.items[1].clone())?)?
+        return Pattern.PatCons { head: LocalVar { index: head }, tail: LocalVar { index: tail } }
+    }
+    if tag == "pas" {
+        codec_need(node.clone(), 2)?
+        let bound = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let inner = codec_read_pattern(codec_node_of(node.items[1].clone())?)?
+        return Pattern.PatAs { bound: LocalVar { index: bound }, inner: inner }
+    }
+    if tag == "pcon" {
+        if node.items.len() < 1 {
+            fail CodecError { message: "invalid_definition_encoding: short pcon" }
+        }
+        let ctor_ref = codec_read_ref(codec_leaf_of(node.items[0].clone())?)?
+        let args = Vec.new<Pattern>()
+        let i: u64 = 1
+        while i < node.items.len() {
+            args.push(codec_read_pattern(codec_node_of(node.items[i].clone())?)?)
+            i += 1
+        }
+        return Pattern.PatConstructor { ctor_ref: ctor_ref, args: args }
+    }
+    fail codec_wrong_tag(tag)
+}
+
+priv fn codec_read_types(node: CodecNode) -> Vec<Type> fails { CodecError } {
+    let out = Vec.new<Type>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        out.push(codec_read_type(codec_node_of(node.items[i].clone())?)?)
+        i += 1
+    }
+    out
+}
+
+priv fn codec_read_type(node: CodecNode) -> Type fails { CodecError } {
+    let tag = node.tag.clone()
+    if tag == "tvar" {
+        codec_need(node.clone(), 1)?
+        return Type.TypeVar(codec_read_index(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "avar" {
+        codec_need(node.clone(), 1)?
+        return Type.AbilityVar(codec_read_index(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "builtin" {
+        codec_need(node.clone(), 1)?
+        return Type.Builtin(codec_read_builtin(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "app" {
+        if node.items.len() < 1 {
+            fail CodecError { message: "invalid_definition_encoding: short app" }
+        }
+        let name = codec_read_ref(codec_leaf_of(node.items[0].clone())?)?
+        let args = Vec.new<Type>()
+        let i: u64 = 1
+        while i < node.items.len() {
+            args.push(codec_read_type(codec_node_of(node.items[i].clone())?)?)
+            i += 1
+        }
+        return Type.App { name: name, args: args }
+    }
+    if tag == "fn" {
+        codec_need(node.clone(), 3)?
+        let params_node = codec_node_of(node.items[0].clone())?
+        if params_node.tag != "params" {
+            fail codec_wrong_tag(params_node.tag.clone())
+        }
+        let params = codec_read_types(params_node)?
+        let result = codec_read_type(codec_node_of(node.items[1].clone())?)?
+        let reqs = codec_read_requirement(codec_node_of(node.items[2].clone())?)?
+        return Type.Fn { params: params, result: result, reqs: reqs }
+    }
+    fail codec_wrong_tag(tag)
+}
+
+priv fn codec_read_requirement(node: CodecNode) -> Requirement fails { CodecError } {
+    if node.tag != "reqs" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    let out = Vec.new<ReqElement>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        let item = codec_node_of(node.items[i].clone())?
+        let tag = item.tag.clone()
+        if tag == "concrete" {
+            codec_need(item.clone(), 1)?
+            let decl = codec_read_ref(codec_leaf_of(item.items[0].clone())?)?
+            out.push(ReqElement.Concrete(AbilityRef { decl: decl }))
+        } else if tag == "reqvar" {
+            codec_need(item.clone(), 1)?
+            out.push(ReqElement.ReqVar(codec_read_index(codec_leaf_of(item.items[0].clone())?)?))
+        } else {
+            fail codec_wrong_tag(tag)
+        }
+        i += 1
+    }
+    Requirement { abilities: out }
+}
+
+priv fn codec_read_type_ref(node: CodecNode) -> TypeRef fails { CodecError } {
+    let tag = node.tag.clone()
+    if tag == "trvar" {
+        codec_need(node.clone(), 1)?
+        let n = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        return TypeRef.TypeRefVar(LocalVar { index: n })
+    }
+    if tag == "trcon" {
+        codec_need(node.clone(), 1)?
+        return TypeRef.TypeCon(codec_read_ref(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    if tag == "trbuiltin" {
+        codec_need(node.clone(), 1)?
+        return TypeRef.TypeRefBuiltin(codec_read_builtin(codec_leaf_of(node.items[0].clone())?)?)
+    }
+    fail codec_wrong_tag(tag)
+}
+
+priv fn codec_read_type_refs(node: CodecNode) -> Vec<TypeRef> fails { CodecError } {
+    if node.tag != "type_refs" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    let out = Vec.new<TypeRef>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        out.push(codec_read_type_ref(codec_node_of(node.items[i].clone())?)?)
+        i += 1
+    }
+    out
+}
+
+priv fn codec_read_constructors(node: CodecNode) -> Vec<Constructor> fails { CodecError } {
+    if node.tag != "ctors" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    let out = Vec.new<Constructor>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        let ctor = codec_node_of(node.items[i].clone())?
+        if ctor.tag != "ctor" {
+            fail codec_wrong_tag(ctor.tag.clone())
+        }
+        codec_need(ctor.clone(), 2)?
+        let name = codec_read_index(codec_leaf_of(ctor.items[0].clone())?)?
+        let args = codec_read_type_refs(codec_node_of(ctor.items[1].clone())?)?
+        out.push(Constructor { name: LocalVar { index: name }, args: args })
+        i += 1
+    }
+    out
+}
+
+priv fn codec_read_type_decl(node: CodecNode) -> TypeDeclaration fails { CodecError } {
+    let tag = node.tag.clone()
+    if tag == "structural" {
+        codec_need(node.clone(), 3)?
+        let name = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let params = codec_read_locals(codec_node_of(node.items[1].clone())?)?
+        let ctors = codec_read_constructors(codec_node_of(node.items[2].clone())?)?
+        return TypeDeclaration.Structural {
+            name: LocalVar { index: name }
+            parameters: params
+            constructors: ctors
+        }
+    }
+    if tag == "unique" {
+        codec_need(node.clone(), 4)?
+        let name = codec_read_index(codec_leaf_of(node.items[0].clone())?)?
+        let guid = codec_unescape(codec_leaf_of(node.items[1].clone())?)?
+        let params = codec_read_locals(codec_node_of(node.items[2].clone())?)?
+        let ctors = codec_read_constructors(codec_node_of(node.items[3].clone())?)?
+        return TypeDeclaration.Unique {
+            name: LocalVar { index: name }
+            guid: guid
+            parameters: params
+            constructors: ctors
+        }
+    }
+    fail codec_wrong_tag(tag)
+}
+
+priv fn codec_read_operations(node: CodecNode) -> Vec<Operation> fails { CodecError } {
+    if node.tag != "ops" {
+        fail codec_wrong_tag(node.tag.clone())
+    }
+    let out = Vec.new<Operation>()
+    let i: u64 = 0
+    while i < node.items.len() {
+        let op = codec_node_of(node.items[i].clone())?
+        if op.tag != "op" {
+            fail codec_wrong_tag(op.tag.clone())
+        }
+        codec_need(op.clone(), 3)?
+        let name = codec_read_index(codec_leaf_of(op.items[0].clone())?)?
+        let inputs = codec_read_type_refs(codec_node_of(op.items[1].clone())?)?
+        let output = codec_read_type_ref(codec_node_of(op.items[2].clone())?)?
+        out.push(Operation { name: LocalVar { index: name }, inputs: inputs, output: output })
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// namespace codec — snapshots, branch heads, and the sync chunk vocabulary
+// ---------------------------------------------------------------------------
+
+pub struct HeadChunk {
+    pub branch: str
+    pub seq: i64
+    pub ns_ref: DefinitionRef
+    pub prev: Option<DefinitionRef>
+}
+
+pub fn codec_serialize_bindings(bindings: Map<str, DefinitionRef>) -> Vec<u8> fails { CodecError } {
+    let keys = bindings.keys_view()
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < keys.len() {
+        names.push(keys[i].clone())
+        i += 1
+    }
+    let sorted = codec_sort_strs(names)
+    let lines = Vec.new<str>()
+    lines.push("ns")
+    lines.push("1")
+    let j: u64 = 0
+    while j < sorted.len() {
+        let name = sorted[j].clone()
+        let r = bindings.get(name.clone()) catch {
+            _ => fail CodecError { message: "corrupt bindings chunk: missing binding" }
+        }
+        lines.push("${codec_escape(name)}:${ref_hex(r)}")
+        j += 1
+    }
+    std.bytes.of_str(std.text.join(lines, "\n"))
+}
+
+pub fn codec_parse_bindings(bytes: Vec<u8>) -> Map<str, DefinitionRef> fails { CodecError } {
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail CodecError { message: "corrupt bindings chunk: not utf-8" }
+    }
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines[0] != "ns" || lines[1] != "1" {
+        fail CodecError { message: "corrupt bindings chunk: expected ns:1 header" }
+    }
+    let out = Map.new<str, DefinitionRef>()
+    let i: u64 = 2
+    while i < lines.len() {
+        let parts = lines[i].clone().split(":")
+        if parts.len() != 2 {
+            fail CodecError { message: "corrupt bindings chunk: expected <name>:<ref>" }
+        }
+        let name = codec_unescape(parts[0].clone())?
+        let r = codec_read_ref(parts[1].clone()) catch {
+            CodecError { .. } => fail CodecError { message: "corrupt bindings chunk: bad definition ref" }
+        }
+        out.insert(name, r)
+        i += 1
+    }
+    out
+}
+
+pub fn codec_serialize_head(
+    branch: str,
+    seq: i64,
+    ns_ref: DefinitionRef,
+    prev: Option<DefinitionRef>,
+) -> Vec<u8> {
+    let prev_text = match prev {
+        .Some(r) => ref_hex(r),
+        .None => "-",
+    }
+    std.bytes.of_str("head:1:${codec_escape(branch)}:${std.text.show(seq)}:${ref_hex(ns_ref)}:${prev_text}")
+}
+
+/// A head chunk that does not parse is refused with the reason it failed:
+/// this codec is the one place that knows which field was wrong, so callers
+/// pass the sentence through instead of inventing one.
+pub fn codec_parse_head(bytes: Vec<u8>) -> HeadChunk fails { CodecError } {
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail CodecError { message: "corrupt head chunk: not utf-8" }
+    }
+    let parts = text.split(":")
+    if parts.len() != 6 || parts[0] != "head" || parts[1] != "1" {
+        fail CodecError { message: "corrupt head chunk: expected head:1:<branch>:<seq>:<ns>:<prev>" }
+    }
+    let branch = codec_unescape(parts[2].clone()) catch {
+        CodecError { .. } => fail CodecError { message: "corrupt head chunk: bad branch name encoding" }
+    }
+    let seq = std.num.parse_i64(parts[3].clone()) catch {
+        _ => fail CodecError { message: "corrupt head chunk: bad sequence" }
+    }
+    let ns_ref = codec_read_ref(parts[4].clone()) catch {
+        CodecError { .. } => fail CodecError { message: "corrupt head chunk: bad namespace ref" }
+    }
+    let prev_text = parts[5].clone()
+    let prev: Option<DefinitionRef> = if prev_text == "-" {
+        .None
+    } else {
+        let r = codec_read_ref(prev_text) catch {
+            CodecError { .. } => fail CodecError { message: "corrupt head chunk: bad predecessor ref" }
+        }
+        .Some(r)
+    }
+    HeadChunk { branch: branch, seq: seq, ns_ref: ns_ref, prev: prev }
+}
+
+/// The sync wire's chunk-key vocabulary. The emitter (`cli_sync`) and the
+/// importer (`namespace`) both ask here, so a prefix cannot change on one
+/// side only.
+pub fn codec_pointer_prefix() -> str {
+    "pointer:"
+}
+
+pub fn codec_chunk_prefix() -> str {
+    "chunk:"
+}
+
+/// The pointer cell's key. Its body is the branch name, not a ref: the
+/// pointer ref is derivable from the name.
+pub fn codec_pointer_key(branch: str) -> str {
+    "${codec_pointer_prefix()}${branch}"
+}
+
+pub fn codec_chunk_key(hex: str) -> str {
+    "${codec_chunk_prefix()}${hex}"
+}
+
+pub fn codec_is_pointer_key(key: str) -> bool {
+    key.starts_with(codec_pointer_prefix())
+}
+
+pub fn codec_is_chunk_key(key: str) -> bool {
+    key.starts_with(codec_chunk_prefix())
+}
+
+/// The branch name inside a pointer key. The offset is the prefix's byte
+/// length, so the number cannot drift from the literal.
+pub fn codec_pointer_body(key: str) -> str {
+    let n = codec_pointer_prefix().len()
+    if key.len() <= n {
+        return ""
+    }
+    key[n..key.len()].clone()
+}
+
+pub fn codec_chunk_body(key: str) -> str {
+    let n = codec_chunk_prefix().len()
+    if key.len() <= n {
+        return ""
+    }
+    key[n..key.len()].clone()
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+priv fn codec_assert_roundtrip(def: Definition) {
+    let bytes = codec_encode_definition(def.clone())
+    let back = codec_decode_definition(bytes) catch {
+        CodecError { .. } => {
+            assert false
+            def.clone()
+        }
+    }
+    assert back == def
+}
+
+priv fn codec_accepts_definition(bytes: Vec<u8>) -> bool {
+    try {
+        let _ = codec_decode_definition(bytes)?
+        true
+    } catch {
+        CodecError { .. } => false
+    }
+}
+
+priv fn codec_int_def(term: Term) -> Definition {
+    Definition.TermDef { term: term.clone(), typ: Type.Builtin(BuiltinType.IntType) }
+}
+
+/// A blob with a real envelope header and an arbitrary body, for the
+/// malformed-input tests.
+priv fn codec_raw_blob(body: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(71)
+    out.push(85)
+    out.push(68)
+    out.push(69)
+    out.push(70)
+    out.push(codec_version())
+    let src = std.bytes.of_str(body)
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+test "codecs: envelope magic classifies what the codec writes" {
+    let bytes = codec_encode_definition(codec_int_def(Term.Int(1)))
+    assert codec_is_definition(bytes.clone())
+    assert codec_version_of(bytes) == .Some(1)
+    assert !codec_is_definition(std.bytes.of_str("nope"))
+    assert !codec_is_definition(std.bytes.of_str("GUDE"))
+    assert codec_version_of(std.bytes.of_str("nope")) == .None
+}
+
+test "codecs: every term shape roundtrips" {
+    let r = name_ref("definition reference")
+    codec_assert_roundtrip(codec_int_def(Term.RefTo(r)))
+    codec_assert_roundtrip(codec_int_def(Term.LocalVarRef(LocalVar { index: 0 })))
+    codec_assert_roundtrip(codec_int_def(Term.Int(-42)))
+    codec_assert_roundtrip(codec_int_def(Term.Float("1.5")))
+    codec_assert_roundtrip(codec_int_def(Term.Text("hello world")))
+    codec_assert_roundtrip(codec_int_def(Term.Text("a b:c(d)%e")))
+    codec_assert_roundtrip(codec_int_def(Term.Hole))
+
+    let body = Term.Int(42)
+    let items = Vec.new<Term>()
+    items.push(body.clone())
+    codec_assert_roundtrip(codec_int_def(Term.List(items)))
+
+    codec_assert_roundtrip(codec_int_def(Term.Apply {
+        function: Term.Lambda { binder: LocalVar { index: 0 }, body: body.clone() }
+        arg: body.clone()
+    }))
+    codec_assert_roundtrip(codec_int_def(Term.Lambda {
+        binder: LocalVar { index: 0 }
+        body: Term.LocalVarRef(LocalVar { index: 0 })
+    }))
+    codec_assert_roundtrip(codec_int_def(Term.Let {
+        binder: LocalVar { index: 0 }
+        value: body.clone()
+        body: body.clone()
+    }))
+    codec_assert_roundtrip(codec_int_def(Term.Use {
+        binder: LocalVar { index: 0 }
+        call: body.clone()
+        body: body.clone()
+    }))
+
+    let args = Vec.new<Term>()
+    args.push(body.clone())
+    codec_assert_roundtrip(codec_int_def(Term.Do {
+        ability: r
+        operation: LocalVar { index: 1 }
+        args: args.clone()
+    }))
+    codec_assert_roundtrip(codec_int_def(Term.Construct { ctor_ref: r, args: args }))
+    codec_assert_roundtrip(codec_int_def(Term.Handle {
+        computation: body.clone()
+        handler: body.clone()
+        ability: r
+    }))
+
+    let patterns = Vec.new<Pattern>()
+    patterns.push(Pattern.PatVar(LocalVar { index: 0 }))
+    patterns.push(Pattern.PatInt(-1))
+    patterns.push(Pattern.PatText("text"))
+    patterns.push(Pattern.PatCons { head: LocalVar { index: 0 }, tail: LocalVar { index: 1 } })
+    patterns.push(Pattern.PatEmptyList)
+    patterns.push(Pattern.PatAs {
+        bound: LocalVar { index: 0 }
+        inner: Pattern.PatVar(LocalVar { index: 1 })
+    })
+    let con_args = Vec.new<Pattern>()
+    con_args.push(Pattern.PatInt(1))
+    patterns.push(Pattern.PatConstructor { ctor_ref: r, args: con_args })
+
+    let cases = Vec.new<Case>()
+    let pi: u64 = 0
+    while pi < patterns.len() {
+        cases.push(Case {
+            pattern: patterns[pi].clone()
+            guard: .Some(Term.Int(1))
+            body: body.clone()
+        })
+        pi += 1
+    }
+    cases.push(Case { pattern: Pattern.PatVar(LocalVar { index: 3 }), guard: .None, body: body.clone() })
+    codec_assert_roundtrip(codec_int_def(Term.Match { scrutinee: body, cases: cases }))
+}
+
+test "codecs: every type shape roundtrips" {
+    let r = name_ref("type reference")
+    codec_assert_roundtrip(Definition.TermDef { term: Term.Int(1), typ: Type.TypeVar(0) })
+    codec_assert_roundtrip(Definition.TermDef { term: Term.Int(1), typ: Type.AbilityVar(0) })
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.IntType)
+    })
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.FloatType)
+    })
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.TextType)
+    })
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.BoolType)
+    })
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.ListType)
+    })
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Builtin(BuiltinType.HandlerType)
+    })
+    let args = Vec.new<Type>()
+    args.push(Type.TypeVar(0))
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.App { name: r, args: args }
+    })
+    let params = Vec.new<Type>()
+    params.push(Type.TypeVar(0))
+    // Requirement rows decode in canonical (sorted, deduplicated) order.
+    let els = Vec.new<ReqElement>()
+    els.push(ReqElement.Concrete(AbilityRef { decl: r }))
+    els.push(ReqElement.ReqVar(0))
+    codec_assert_roundtrip(Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Fn {
+            params: params
+            result: Type.Builtin(BuiltinType.TextType)
+            reqs: Requirement { abilities: els }
+        }
+    })
+}
+
+test "codecs: declarations roundtrip" {
+    let r = name_ref("decl reference")
+    let args = Vec.new<TypeRef>()
+    args.push(TypeRef.TypeRefVar(LocalVar { index: 0 }))
+    args.push(TypeRef.TypeCon(r))
+    args.push(TypeRef.TypeRefBuiltin(BuiltinType.BoolType))
+    let ctors = Vec.new<Constructor>()
+    ctors.push(Constructor { name: LocalVar { index: 0 }, args: args.clone() })
+    let params = Vec.new<LocalVar>()
+    params.push(LocalVar { index: 0 })
+
+    codec_assert_roundtrip(Definition.TypeDef(TypeDeclaration.Structural {
+        name: LocalVar { index: 0 }
+        parameters: params.clone()
+        constructors: ctors.clone()
+    }))
+    codec_assert_roundtrip(Definition.TypeDef(TypeDeclaration.Unique {
+        name: LocalVar { index: 0 }
+        guid: "2f1c0d9e-0000-0000-0000-000000000000"
+        parameters: params
+        constructors: ctors
+    }))
+
+    let ops = Vec.new<Operation>()
+    ops.push(Operation {
+        name: LocalVar { index: 0 }
+        inputs: args
+        output: TypeRef.TypeRefBuiltin(BuiltinType.IntType)
+    })
+    codec_assert_roundtrip(Definition.AbilityDecl(AbilityDeclaration {
+        name: LocalVar { index: 0 }
+        operations: ops
+    }))
+}
+
+test "codecs: spans are erased from the wire bytes" {
+    let plain = codec_int_def(Term.Int(1))
+    let located = codec_int_def(Term.Located {
+        inner: Term.Int(1)
+        span: Span { line: 50, col: 6 }
+    })
+    assert codec_encode_definition(located.clone()) == codec_encode_definition(plain.clone())
+    let back = codec_decode_definition(codec_encode_definition(located)) catch {
+        CodecError { .. } => {
+            assert false
+            plain.clone()
+        }
+    }
+    assert back == plain
+}
+
+test "codecs: requirement rows are canonical sets" {
+    let a = ReqElement.Concrete(AbilityRef { decl: name_ref("ability") })
+    let b = ReqElement.ReqVar(2)
+    let first_reqs = Vec.new<ReqElement>()
+    first_reqs.push(a.clone())
+    first_reqs.push(b.clone())
+    let second_reqs = Vec.new<ReqElement>()
+    second_reqs.push(b)
+    second_reqs.push(a)
+    second_reqs.push(ReqElement.ReqVar(2))
+
+    let first = Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Fn {
+            params: Vec.new<Type>()
+            result: Type.TypeVar(0)
+            reqs: Requirement { abilities: first_reqs }
+        }
+    }
+    let second = Definition.TermDef {
+        term: Term.Int(1)
+        typ: Type.Fn {
+            params: Vec.new<Type>()
+            result: Type.TypeVar(0)
+            reqs: Requirement { abilities: second_reqs }
+        }
+    }
+    assert codec_encode_definition(first.clone()) == codec_encode_definition(second.clone())
+    // And a blob whose row is not in canonical order is refused outright.
+    let rows = Vec.new<str>()
+    rows.push("(reqvar 2)")
+    rows.push("(concrete ${ref_hex(name_ref("ability"))})")
+    // Sorted order is concrete-then-reqvar, so this body is out of order.
+    let unsorted = codec_raw_blob("(term_def (int 1) (fn (params) (tvar 0) (reqs ${rows[0]} ${rows[1]})))")
+    assert !codec_accepts_definition(unsorted)
+}
+
+test "codecs: malformed envelopes fail closed" {
+    assert !codec_accepts_definition(std.bytes.of_str("display text"))
+    assert !codec_accepts_definition(std.bytes.of_str("GUDEF"))
+    assert !codec_accepts_definition(std.bytes.of_str("GUDEF\n"))
+    assert !codec_accepts_definition(codec_raw_blob(""))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (int 1))"))
+    assert !codec_accepts_definition(codec_raw_blob("(nonsense 1)"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (int) (builtin int_type))"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (int abc) (builtin int_type))"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (lvar -1) (builtin int_type))"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (ref deadbeef) (builtin int_type))"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (float nope) (builtin float_type))"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (int 1) (builtin nonsense))"))
+    assert !codec_accepts_definition(codec_raw_blob("(term_def (text %zz) (builtin text_type))"))
+    // Wrong version byte under a correct marker is refused too.
+    let wrong_version = Vec.new<u8>()
+    wrong_version.push(71)
+    wrong_version.push(85)
+    wrong_version.push(68)
+    wrong_version.push(69)
+    wrong_version.push(70)
+    wrong_version.push(2)
+    assert !codec_accepts_definition(wrong_version)
+}
+
+test "codecs: trailing data is not ignored" {
+    let def = codec_int_def(Term.Int(1))
+    let bytes = codec_encode_definition(def)
+    let padded = Vec.new<u8>()
+    let i: u64 = 0
+    while i < bytes.len() {
+        padded.push(bytes[i])
+        i += 1
+    }
+    padded.push(0)
+    assert !codec_accepts_definition(padded)
+    assert codec_accepts_definition(bytes)
+}
+
+test "codecs: excessive depth is rejected" {
+    let term = Term.Int(1)
+    let i: u64 = 0
+    while i < 140 {
+        term = Term.Lambda { binder: LocalVar { index: 0 }, body: term }
+        i += 1
+    }
+    let bytes = codec_encode_definition(codec_int_def(term))
+    assert !codec_accepts_definition(bytes)
+}
+
+test "codecs: escaping roundtrips arbitrary text" {
+    assert codec_escape("a b") == "a%20b"
+    assert codec_escape("a:b") == "a%3ab"
+    assert codec_escape("a(b)%") == "a%28b%29%25"
+    let plain = codec_unescape("a%20b") catch { CodecError { .. } => "" }
+    assert plain == "a b"
+    assert codec_decode_text("a%20b") == .Some("a b")
+    assert codec_decode_text("a%zzb") == .None
+    let tricky = codec_unescape(codec_escape("line one\nline two\t:codd")) catch {
+        CodecError { .. } => ""
+    }
+    assert tricky == "line one\nline two\t:codd"
+    assert codec_decode_text(codec_encode_text("plain")) == .Some("plain")
+}
+
+test "codecs: bindings serialize sorted and roundtrip" {
+    let bindings = Map.new<str, DefinitionRef>()
+    bindings.insert("zeta", name_ref("zeta"))
+    bindings.insert("alpha", name_ref("alpha"))
+    bindings.insert("mixed name:one", name_ref("mixed"))
+    let bytes = codec_serialize_bindings(bindings.clone()) catch {
+        CodecError { .. } => {
+            assert false
+            std.bytes.of_str("")
+        }
+    }
+    let text = std.text.from_utf8(bytes.clone()) catch { std.Malformed { .. } => "" }
+    let lines = text.split("\n")
+    assert lines[0] == "ns"
+    assert lines[1] == "1"
+    assert lines.len() == 5
+    // sorted by name: alpha, mixed name:one, zeta
+    assert lines[2].starts_with("alpha:")
+    assert lines[3].starts_with("mixed%20name%3aone:")
+    assert lines[4].starts_with("zeta:")
+    let back = codec_parse_bindings(bytes) catch {
+        CodecError { .. } => {
+            assert false
+            Map.new<str, DefinitionRef>()
+        }
+    }
+    assert back.len() == 3
+    assert back.contains("alpha")
+    assert back.contains("mixed name:one")
+    let alpha = back.get("alpha") catch { _ => name_ref("nope") }
+    let zeta = back.get("zeta") catch { _ => name_ref("nope") }
+    assert alpha == name_ref("alpha")
+    assert zeta == name_ref("zeta")
+}
+
+test "codecs: bindings parse refuses malformed chunks" {
+    let bad = try {
+        let _ = codec_parse_bindings(std.bytes.of_str("garbage"))?
+        false
+    } catch {
+        CodecError { .. } => true
+    }
+    assert bad
+    let bad_header = try {
+        let _ = codec_parse_bindings(std.bytes.of_str("ns\n2\nalpha:x"))?
+        false
+    } catch {
+        CodecError { .. } => true
+    }
+    assert bad_header
+    let bad_ref = try {
+        let _ = codec_parse_bindings(std.bytes.of_str("ns\n1\nalpha:deadbeef"))?
+        false
+    } catch {
+        CodecError { .. } => true
+    }
+    assert bad_ref
+}
+
+test "codecs: head chunk roundtrips and reports which field was wrong" {
+    let ns_ref = name_ref("ns")
+    let prev = name_ref("prev")
+    let head = codec_serialize_head("feature:one two", 7, ns_ref, .Some(prev))
+    let parsed = codec_parse_head(head) catch {
+        CodecError { .. } => {
+            assert false
+            HeadChunk { branch: "", seq: 0, ns_ref: ns_ref, prev: .None }
+        }
+    }
+    assert parsed.branch == "feature:one two"
+    assert parsed.seq == 7
+    assert parsed.ns_ref == ns_ref
+    assert parsed.prev == .Some(prev)
+
+    let root = codec_parse_head(codec_serialize_head("main", 0, ns_ref, .None)) catch {
+        CodecError { .. } => {
+            assert false
+            HeadChunk { branch: "", seq: 0, ns_ref: ns_ref, prev: .None }
+        }
+    }
+    assert root.prev == .None
+    assert root.seq == 0
+
+    let bad_seq = try {
+        let _ = codec_parse_head(std.bytes.of_str("head:1:main:notanumber:${ref_hex(ns_ref)}:-"))?
+        ""
+    } catch {
+        CodecError { message } => message
+    }
+    assert bad_seq == "corrupt head chunk: bad sequence"
+    let bad_ns = try {
+        let _ = codec_parse_head(std.bytes.of_str("head:1:main:1:deadbeef:-"))?
+        ""
+    } catch {
+        CodecError { message } => message
+    }
+    assert bad_ns == "corrupt head chunk: bad namespace ref"
+    let bad_prev = try {
+        let _ = codec_parse_head(std.bytes.of_str("head:1:main:1:${ref_hex(ns_ref)}:deadbeef"))?
+        ""
+    } catch {
+        CodecError { message } => message
+    }
+    assert bad_prev == "corrupt head chunk: bad predecessor ref"
+    let shape = try {
+        let _ = codec_parse_head(std.bytes.of_str("head:1:main:1"))?
+        ""
+    } catch {
+        CodecError { message } => message
+    }
+    assert shape == "corrupt head chunk: expected head:1:<branch>:<seq>:<ns>:<prev>"
+}
+
+test "codecs: chunk key vocabulary roundtrips" {
+    assert codec_pointer_key("main") == "pointer:main"
+    assert codec_chunk_key("abcd") == "chunk:abcd"
+    assert codec_is_pointer_key("pointer:main")
+    assert !codec_is_pointer_key("chunk:abcd")
+    assert codec_is_chunk_key("chunk:abcd")
+    assert !codec_is_chunk_key("pointer:main")
+    assert codec_pointer_body("pointer:main") == "main"
+    assert codec_chunk_body("chunk:abcd") == "abcd"
+    assert codec_pointer_body("pointer:") == ""
+    assert codec_chunk_body("nope") == ""
+}

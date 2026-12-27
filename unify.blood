@@ -1,0 +1,524 @@
+// Structural unification with fresh inference variables. Ported from
+// /Users/moe/gleamunison/src/gleamunison/infer_unify.gleam.
+//
+// Deliberate divergences from the Gleam original:
+//   * `Result(Bindings, Nil)` becomes `fails { UnifyMismatch }`: a failure
+//     carries the two types that refused to match, because a `Nil` tells the
+//     caller nothing it did not already know.
+//   * `Bindings = List(#(Int, ast.Type))` becomes `Vec<Binding>` with a named
+//     struct, the same call ast.blood makes with DefinitionEntry.
+//   * `max_type_var`/`shift`/`unify_lists` walk Vecs by index instead of
+//     folding lists; there is no `gleam/list` here to fold with.
+//   * `unify_lists` takes two equal-length Vecs and cannot fail on length: the
+//     arity check lives in `unify_with`, so the defensive `Error(Nil)` branch
+//     of the Gleam original is unreachable and is not written down at all.
+namespace bloodunison
+
+/// One inference variable bound to the type it was solved as. `index` is a
+/// source-local index after `unify` subtracts the shift it applied.
+@derive(Eq)
+pub struct Binding {
+    pub index: i64
+    pub replacement: Type
+}
+
+/// Two types that did not unify: the expected side and the actual side.
+@derive(Eq)
+pub struct UnifyMismatch {
+    pub expected: Type
+    pub actual: Type
+}
+
+/// The type every value is allowed to be: it unifies against anything.
+priv fn host_value() -> Type {
+    Type.App { name: name_ref("HostValue"), args: Vec.new<Type>() }
+}
+
+/// The one ref a `Type.Builtin(BuiltinType.ListType)` is allowed to match.
+priv fn list_ref() -> DefinitionRef {
+    name_ref("List")
+}
+
+/// Replace every occurrence of type variable `target_index` with `replacement`.
+pub fn substitute(typ: Type, target_index: i64, replacement: Type) -> Type {
+    match typ {
+        Type.TypeVar(index) => if index == target_index {
+            replacement.clone()
+        } else {
+            Type.TypeVar(index)
+        }
+        Type.Fn { params, result, reqs } => Type.Fn {
+            params: substitute_vec(params, target_index, replacement)
+            result: substitute(result, target_index, replacement)
+            reqs: reqs.clone()
+        }
+        Type.App { name, args } => Type.App {
+            name: name
+            args: substitute_vec(args, target_index, replacement)
+        }
+        Type.AbilityVar(index) => Type.AbilityVar(index)
+        Type.Builtin(bt) => Type.Builtin(bt)
+    }
+}
+
+/// Apply a whole binding list in order: each binding rewrites the type the
+/// previous one produced.
+pub fn substitute_all(typ: Type, bindings: Vec<Binding>) -> Type {
+    let current = typ.clone()
+    let i: u64 = 0
+    while i < bindings.len() {
+        current = substitute(current, bindings[i].index, bindings[i].replacement)
+        i += 1
+    }
+    current
+}
+
+/// Unify an expected type with an actual one. The expected side's variables
+/// are shifted above every source-local variable first, so a binding recorded
+/// here can never capture a lambda's local type variable; the returned
+/// bindings are shifted back down before they leave.
+pub fn unify(expected: Type, actual: Type) -> Vec<Binding> fails { UnifyMismatch } {
+    let offset = max_type_var(expected, max_type_var(actual, 0)) + 1
+    let fresh_expected = shift(expected, offset)
+    let bindings = unify_with(fresh_expected, actual, Vec.new<Binding>(), offset)?
+    let out = Vec.new<Binding>()
+    let i: u64 = 0
+    while i < bindings.len() {
+        out.push(Binding {
+            index: bindings[i].index - offset
+            replacement: bindings[i].replacement.clone()
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn unify_with(
+    expected: Type,
+    actual: Type,
+    bindings: Vec<Binding>,
+    offset: i64,
+) -> Vec<Binding> fails { UnifyMismatch } {
+    let expected_t = substitute_all(expected, bindings)
+    let actual_t = substitute_all(actual, bindings)
+    let untouched = expected_t == actual_t
+        || expected_t == host_value()
+        || actual_t == host_value()
+    if untouched {
+        return bindings.clone()
+    }
+    if actual_t is Type.TypeVar(_) {
+        return bindings.clone()
+    }
+
+    match expected_t {
+        Type.TypeVar(index) => if index >= offset {
+            bind(index, actual_t, bindings)
+        } else {
+            // A variable below the offset belongs to the source, not to this
+            // unification: it is somebody else's to solve.
+            bindings.clone()
+        }
+        Type.Fn { params: e_params, result: e_result, reqs: e_reqs } => match actual_t.clone() {
+            Type.Fn { params: a_params, result: a_result, reqs: a_reqs } => {
+                if e_params.len() != a_params.len() {
+                    fail UnifyMismatch {
+                        expected: Type.Fn {
+                            params: e_params.clone()
+                            result: e_result.clone()
+                            reqs: e_reqs.clone()
+                        }
+                        actual: Type.Fn {
+                            params: a_params.clone()
+                            result: a_result.clone()
+                            reqs: a_reqs.clone()
+                        }
+                    }
+                }
+                let next = unify_lists(e_params, a_params, bindings, offset)?
+                unify_with(e_result, a_result, next, offset)?
+            }
+            other => fail UnifyMismatch {
+                expected: Type.Fn {
+                    params: e_params.clone()
+                    result: e_result.clone()
+                    reqs: e_reqs.clone()
+                }
+                actual: other.clone()
+            }
+        }
+        Type.App { name: e_ref, args: e_args } => match actual_t.clone() {
+            Type.App { name: a_ref, args: a_args } => {
+                if e_ref != a_ref || e_args.len() != a_args.len() {
+                    fail UnifyMismatch {
+                        expected: Type.App { name: e_ref, args: e_args.clone() }
+                        actual: Type.App { name: a_ref, args: a_args.clone() }
+                    }
+                }
+                unify_lists(e_args, a_args, bindings, offset)?
+            }
+            // `List` arrives two ways: as the builtin and as an applied ref.
+            Type.Builtin(BuiltinType.ListType) => if e_ref == list_ref() {
+                bindings.clone()
+            } else {
+                fail UnifyMismatch {
+                    expected: Type.App { name: e_ref, args: e_args.clone() }
+                    actual: Type.Builtin(BuiltinType.ListType)
+                }
+            }
+            other => fail UnifyMismatch {
+                expected: Type.App { name: e_ref, args: e_args.clone() }
+                actual: other.clone()
+            }
+        }
+        Type.Builtin(e_builtin) => match actual_t.clone() {
+            Type.App { name: a_ref, args: a_args } => {
+                if e_builtin == BuiltinType.ListType && a_ref == list_ref() {
+                    bindings.clone()
+                } else {
+                    fail UnifyMismatch {
+                        expected: Type.Builtin(e_builtin)
+                        actual: Type.App { name: a_ref, args: a_args.clone() }
+                    }
+                }
+            }
+            Type.Builtin(a_builtin) => if e_builtin == a_builtin {
+                bindings.clone()
+            } else {
+                fail UnifyMismatch {
+                    expected: Type.Builtin(e_builtin)
+                    actual: Type.Builtin(a_builtin)
+                }
+            }
+            other => fail UnifyMismatch {
+                expected: Type.Builtin(e_builtin)
+                actual: other.clone()
+            }
+        }
+        other => fail UnifyMismatch { expected: other.clone(), actual: actual_t.clone() }
+    }
+}
+
+/// Unify two equally long lists of types, threading the bindings along.
+/// Arity is the caller's business, so every pair here is known to exist.
+priv fn unify_lists(
+    expected: Vec<Type>,
+    actual: Vec<Type>,
+    bindings: Vec<Binding>,
+    offset: i64,
+) -> Vec<Binding> fails { UnifyMismatch } {
+    let next = bindings.clone()
+    let i: u64 = 0
+    while i < expected.len() {
+        next = unify_with(expected[i].clone(), actual[i].clone(), next, offset)?
+        i += 1
+    }
+    next
+}
+
+/// Bind `index` to `replacement` and rewrite the existing bindings so they
+/// mention the replacement rather than the variable it solved.
+priv fn bind(index: i64, replacement: Type, bindings: Vec<Binding>) -> Vec<Binding> {
+    let out = Vec.new<Binding>()
+    out.push(Binding { index: index, replacement: replacement.clone() })
+    let i: u64 = 0
+    while i < bindings.len() {
+        out.push(Binding {
+            index: bindings[i].index
+            replacement: substitute(bindings[i].replacement, index, replacement)
+        })
+        i += 1
+    }
+    out
+}
+
+/// Raise every type variable index by `offset`, leaving an already-negative
+/// index (a rigid variable) exactly where it is.
+priv fn shift(typ: Type, offset: i64) -> Type {
+    match typ {
+        Type.TypeVar(index) => if index >= 0 {
+            Type.TypeVar(index + offset)
+        } else {
+            Type.TypeVar(index)
+        }
+        Type.Fn { params, result, reqs } => Type.Fn {
+            params: shift_vec(params, offset)
+            result: shift(result, offset)
+            reqs: reqs.clone()
+        }
+        Type.App { name, args } => Type.App { name: name, args: shift_vec(args, offset) }
+        Type.AbilityVar(index) => Type.AbilityVar(index)
+        Type.Builtin(bt) => Type.Builtin(bt)
+    }
+}
+
+priv fn shift_vec(types: Vec<Type>, offset: i64) -> Vec<Type> {
+    let out = Vec.new<Type>()
+    let i: u64 = 0
+    while i < types.len() {
+        out.push(shift(types[i], offset))
+        i += 1
+    }
+    out
+}
+
+priv fn substitute_vec(types: Vec<Type>, target_index: i64, replacement: Type) -> Vec<Type> {
+    let out = Vec.new<Type>()
+    let i: u64 = 0
+    while i < types.len() {
+        out.push(substitute(types[i], target_index, replacement))
+        i += 1
+    }
+    out
+}
+
+/// The highest type variable index anywhere in `typ`, or `current` if it holds
+/// none higher — the number the shift offset is derived from.
+priv fn max_type_var(typ: Type, current: i64) -> i64 {
+    match typ {
+        Type.TypeVar(index) => if index > current { index } else { current }
+        Type.Fn { params, result, reqs: _ } => {
+            max_type_var_vec(params, max_type_var(result, current))
+        }
+        Type.App { name: _, args } => max_type_var_vec(args, current)
+        other => current
+    }
+}
+
+priv fn max_type_var_vec(types: Vec<Type>, current: i64) -> i64 {
+    let acc = current
+    let i: u64 = 0
+    while i < types.len() {
+        acc = max_type_var(types[i], acc)
+        i += 1
+    }
+    acc
+}
+
+// --- tests ----------------------------------------------------------------
+
+priv fn int_type() -> Type {
+    Type.Builtin(BuiltinType.IntType)
+}
+
+priv fn bool_type() -> Type {
+    Type.Builtin(BuiltinType.BoolType)
+}
+
+priv fn no_reqs() -> Requirement {
+    Requirement { abilities: Vec.new<ReqElement>() }
+}
+
+priv fn fn_type(params: Vec<Type>, result: Type) -> Type {
+    Type.Fn { params: params.clone(), result: result.clone(), reqs: no_reqs() }
+}
+
+test "substitute rewrites the target variable everywhere it appears" {
+    let target = Type.TypeVar(1)
+    let replacement = int_type()
+    // The variable itself is replaced; a sibling variable is left alone.
+    assert substitute(target, 1, replacement.clone()) == replacement
+    assert substitute(Type.TypeVar(2), 1, replacement.clone()) == Type.TypeVar(2)
+    assert substitute(int_type(), 1, replacement.clone()) == int_type()
+    assert substitute(Type.AbilityVar(1), 1, replacement.clone()) == Type.AbilityVar(1)
+
+    let params = Vec.new<Type>()
+    params.push(Type.TypeVar(1))
+    params.push(bool_type())
+    let f = fn_type(params, Type.TypeVar(1))
+    let want_params = Vec.new<Type>()
+    want_params.push(int_type())
+    want_params.push(bool_type())
+    let expected_f = fn_type(want_params, int_type())
+    assert substitute(f, 1, replacement.clone()) == expected_f
+
+    let args = Vec.new<Type>()
+    args.push(Type.TypeVar(1))
+    let app = Type.App { name: name_ref("Box"), args: args }
+    let want_args = Vec.new<Type>()
+    want_args.push(int_type())
+    assert substitute(app, 1, replacement.clone()) ==
+        Type.App { name: name_ref("Box"), args: want_args }
+}
+
+test "substitute_all applies bindings in order so later ones see earlier results" {
+    let bindings = Vec.new<Binding>()
+    bindings.push(Binding { index: 0, replacement: Type.TypeVar(1) })
+    bindings.push(Binding { index: 1, replacement: int_type() })
+    assert substitute_all(Type.TypeVar(0), bindings) == int_type()
+
+    // Reversed order: the second binding never sees what the first produced.
+    let reversed = Vec.new<Binding>()
+    reversed.push(Binding { index: 1, replacement: int_type() })
+    reversed.push(Binding { index: 0, replacement: Type.TypeVar(1) })
+    assert substitute_all(Type.TypeVar(0), reversed) == Type.TypeVar(1)
+
+    assert substitute_all(int_type(), Vec.new<Binding>()) == int_type()
+}
+
+test "unify accepts identical and host-value types with no bindings" {
+    assert unify(int_type(), int_type())? == Vec.new<Binding>()
+    assert unify(int_type(), host_value())? == Vec.new<Binding>()
+    assert unify(host_value(), int_type())? == Vec.new<Binding>()
+    assert unify(host_value(), host_value())? == Vec.new<Binding>()
+}
+
+test "unify binds an expected variable above the offset and shifts the answer back" {
+    let bindings = unify(Type.TypeVar(0), int_type())?
+    assert bindings.len() == 1
+    assert bindings[0].index == 0
+    assert bindings[0].replacement == int_type()
+}
+
+test "unify solves a function type's parameter and result variables" {
+    let params = Vec.new<Type>()
+    params.push(Type.TypeVar(0))
+    let expected = fn_type(params, bool_type())
+    let actual_params = Vec.new<Type>()
+    actual_params.push(int_type())
+    let actual = fn_type(actual_params, bool_type())
+
+    let bindings = unify(expected, actual)?
+    assert bindings.len() == 1
+    assert bindings[0].index == 0
+    assert bindings[0].replacement == int_type()
+    assert substitute(Type.TypeVar(0), bindings[0].index, bindings[0].replacement) == int_type()
+}
+
+test "unify binds an applied type's argument since the refs agree" {
+    let e_args = Vec.new<Type>()
+    e_args.push(Type.TypeVar(0))
+    let a_args = Vec.new<Type>()
+    a_args.push(bool_type())
+    let bindings = unify(
+        Type.App { name: name_ref("Box"), args: e_args },
+        Type.App { name: name_ref("Box"), args: a_args },
+    )?
+    assert bindings.len() == 1
+    assert bindings[0].index == 0
+    assert bindings[0].replacement == bool_type()
+}
+
+test "unify treats the List builtin and the applied List ref as the same type" {
+    let args = Vec.new<Type>()
+    args.push(Type.Builtin(BuiltinType.ListType))
+    let list_app = Type.App { name: list_ref(), args: args }
+    let builtin = Type.Builtin(BuiltinType.ListType)
+    // Both directions of the cross-shape case, plus the builtin paired with itself.
+    assert unify(list_app, builtin)? == Vec.new<Binding>()
+    assert unify(builtin, list_app)? == Vec.new<Binding>()
+    assert unify(builtin, builtin)? == Vec.new<Binding>()
+    // An applied List ref unifies with the List builtin whatever its args say:
+    // the builtin carries no argument to check, exactly as in the Gleam source.
+    let nil_list = Type.App { name: list_ref(), args: Vec.new<Type>() }
+    assert unify(nil_list, builtin)? == Vec.new<Binding>()
+
+    // A non-List applied ref against the List builtin is a genuine mismatch.
+    let box_args = Vec.new<Type>()
+    box_args.push(int_type())
+    let box = Type.App { name: name_ref("Box"), args: box_args.clone() }
+    let refused = try {
+        let _ = unify(box, builtin)?
+        false
+    } catch {
+        UnifyMismatch { .. } => true
+    }
+    assert refused
+    let refused_rev = try {
+        let _ = unify(builtin, box)?
+        false
+    } catch {
+        UnifyMismatch { .. } => true
+    }
+    assert refused_rev
+}
+
+test "unify refuses types that cannot match and names both sides" {
+    let refused = try {
+        let _ = unify(int_type(), bool_type())?
+        false
+    } catch {
+        UnifyMismatch { expected, actual } => expected == int_type() && actual == bool_type()
+    }
+    assert refused
+
+    // Different applied refs.
+    let e_args = Vec.new<Type>()
+    e_args.push(int_type())
+    let a_args = Vec.new<Type>()
+    a_args.push(int_type())
+    let bad_ref = try {
+        let _ = unify(
+            Type.App { name: name_ref("Box"), args: e_args },
+            Type.App { name: name_ref("Pair"), args: a_args },
+        )?
+        false
+    } catch {
+        UnifyMismatch { .. } => true
+    }
+    assert bad_ref
+}
+
+test "unify refuses mismatched arity in functions and applications" {
+    let e_params = Vec.new<Type>()
+    e_params.push(int_type())
+    e_params.push(int_type())
+    let a_params = Vec.new<Type>()
+    a_params.push(int_type())
+    let bad_fn = try {
+        let _ = unify(fn_type(e_params, bool_type()), fn_type(a_params, bool_type()))?
+        false
+    } catch {
+        UnifyMismatch { .. } => true
+    }
+    assert bad_fn
+
+    let e_args = Vec.new<Type>()
+    e_args.push(int_type())
+    e_args.push(int_type())
+    let a_args = Vec.new<Type>()
+    a_args.push(int_type())
+    let bad_app = try {
+        let _ = unify(
+            Type.App { name: name_ref("Box"), args: e_args },
+            Type.App { name: name_ref("Box"), args: a_args },
+        )?
+        false
+    } catch {
+        UnifyMismatch { .. } => true
+    }
+    assert bad_app
+}
+
+test "unify never binds a source-local variable below the offset" {
+    // The expected side is a bare variable at index 0; the actual side is a
+    // function type whose own variables start at 0 too. The offset keeps the
+    // two apart: the binding records index 0 -> the actual, and the shift-back
+    // lands it back on the expected side's own numbering.
+    let params = Vec.new<Type>()
+    params.push(Type.TypeVar(0))
+    let actual = fn_type(params, bool_type())
+    let bindings = unify(Type.TypeVar(0), actual.clone())?
+    assert bindings.len() == 1
+    assert bindings[0].index == 0
+    assert bindings[0].replacement == actual
+
+    // A function whose expected side is already fully concrete binds nothing.
+    let concrete_params = Vec.new<Type>()
+    concrete_params.push(int_type())
+    assert unify(fn_type(concrete_params, bool_type()), fn_type(concrete_params, bool_type()))? ==
+        Vec.new<Binding>()
+
+    // An expected variable that only appears under a concrete shape resolves
+    // through the function body: `Fn[a] -> a` against `Fn[Int] -> Bool` fails,
+    // because the result sides disagree.
+    let a_params = Vec.new<Type>()
+    a_params.push(int_type())
+    let disagreed = try {
+        let _ = unify(fn_type(params, Type.TypeVar(0)), fn_type(a_params, bool_type()))?
+        false
+    } catch {
+        UnifyMismatch { .. } => true
+    }
+    assert disagreed
+}

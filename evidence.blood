@@ -1,0 +1,726 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/evidence.gleam
+//
+// A fact about a definition hash, stored as a content-addressed chunk. The
+// chunk's own hash is the evidence identity; the subject is the hash it
+// attests to.
+//
+// Deliberate divergences from the Gleam original, each one because the Blood
+// side either lacks the dependency or the failure mode:
+//   * No StorageAdapter, and no `attach`/`attach_signed`/`snapshot`. The Gleam
+//     adapter protocol stored chunks and then *scanned every ref in the store*
+//     to rebuild a snapshot; bloodunison.store keys refs by name in one
+//     `<branch>.ns` file, so there is no all-chunks enumeration to scan and an
+//     adapter here would invent a storage shape the store module does not have.
+//     Storage composes at the call site instead:
+//     `let r = put_object(root, serialize(e))` — and `r == evidence_ref(e)` by
+//     construction, because both are SHA-256 over the same bytes.
+//   * `serialize`/`parse`/`evidence_ref` are public rather than private, since
+//     with no adapter inside this module they are the only way in.
+//   * `sign`/`sign_with_hmac` return `Evidence`, not `Result`. Gleam's HMAC
+//     could fail as a backend operation, so a signing failure had to be an
+//     explicit `SigningFailed` case rather than a record stored with an empty
+//     signature (a signer that says "ci" whose signature says nothing is a lie
+//     about what happened). `std.crypto.hmac_sha256` is total, so that failure
+//     is not reachable here — and the invariant survives anyway: an unsigned
+//     record can never pass `verify`, which recomputes the digest.
+//   * `production_signer` (env-var key lookup) is not ported: no env lane is
+//     wired for this module yet, and a half-ported capability reader is worse
+//     than none. Callers build `new_signer` from their own key source.
+//   * base64 lives here (`encode_text`/`decode_text`) because
+//     gleamunison.namespace_codec has no Blood counterpart. Alphabet is
+//     RFC 4648 standard base64 with `=` padding, so free text can never forge a
+//     `:` delimiter or a newline inside the framing.
+//   * `kind_tag` and `kind_name` were the same string behind two names; one
+//     function remains, and it is the one the framing renders.
+namespace bloodunison
+
+/// What kind of evidence this is. Deploy gates ask for these by name.
+@derive(Copy, Eq)
+pub enum Kind {
+    Test
+    Review
+    PropertyCheck
+    /// Human attestation that an effectful definition behaves: "I ran it and
+    /// it worked." The only honest evidence for IO a suite cannot drive.
+    Io
+}
+
+/// The public name of a kind — reports, CLIs and tools all render this word,
+/// and it is the tag the signed framing carries.
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        Kind.Test => "test"
+        Kind.Review => "review"
+        Kind.PropertyCheck => "property"
+        Kind.Io => "io"
+    }
+}
+
+priv fn tag_kind(s: str) -> Kind fails { EvidenceParseError } {
+    if s == "test" {
+        Kind.Test
+    } else if s == "review" {
+        Kind.Review
+    } else if s == "property" {
+        Kind.PropertyCheck
+    } else if s == "io" {
+        Kind.Io
+    } else {
+        fail EvidenceParseError { reason: "unknown evidence kind tag" }
+    }
+}
+
+/// A fact about a definition hash. `signature` is hex, not base64: it is
+/// rendered into the framing verbatim and hex can never contain the `:`
+/// delimiter, so the record stays parseable without a second codec pass.
+@derive(Eq)
+pub struct Evidence {
+    pub subject: str
+    pub kind: Kind
+    pub verdict: str
+    pub payload: str
+    pub ts: i64
+    pub signer: str
+    pub signature: str
+}
+
+/// A signing identity. Only `id` is ever serialized into evidence; `secret`
+/// stays in the value the caller holds, and there is no path from this struct
+/// into `serialize`.
+pub struct Signer {
+    pub id: str
+    pub secret: str
+}
+
+/// `id` is the only half that reaches a chunk; `secret` is the HMAC key text and
+/// has no path into `serialize`.
+pub fn new_signer(id: str, secret: str) -> Signer {
+    Signer { id: id.clone(), secret: secret.clone() }
+}
+
+/// Not a well-formed evidence record: bad framing, an unknown tag, a
+/// non-decimal timestamp, or a base64 field that does not decode. One shape on
+/// purpose — a chunk that will not parse is excluded, and the caller has no
+/// use for a reason it cannot act on.
+pub struct EvidenceParseError {
+    pub reason: str
+}
+
+priv const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn b64_at(idx: u64) -> str {
+    let ch = B64_TABLE[idx..(idx + 1)]
+    "$ch"
+}
+
+/// RFC 4648 standard base64, padded. ASCII throughout, so the result is valid
+/// UTF-8 by construction.
+pub fn encode_text(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while (i + 3) <= n {
+        let acc = (s.byte(i).to_u64() << 16) | (s.byte(i + 1).to_u64() << 8) | s.byte(i + 2).to_u64()
+        let a = (acc >> 18) & 63
+        let b = (acc >> 12) & 63
+        let c = (acc >> 6) & 63
+        let d = acc & 63
+        out = "$out${b64_at(a)}${b64_at(b)}${b64_at(c)}${b64_at(d)}"
+        i += 3
+    }
+    if (n - i) == 1 {
+        let acc = s.byte(i).to_u64() << 16
+        out = "$out${b64_at((acc >> 18) & 63)}${b64_at((acc >> 12) & 63)}=="
+    }
+    if (n - i) == 2 {
+        let acc = (s.byte(i).to_u64() << 16) | (s.byte(i + 1).to_u64() << 8)
+        out = "$out${b64_at((acc >> 18) & 63)}${b64_at((acc >> 12) & 63)}${b64_at((acc >> 6) & 63)}="
+    }
+    out
+}
+
+pub fn decode_text(s: str) -> str fails { EvidenceParseError } {
+    let n = s.len()
+    if (n % 4) != 0 {
+        fail EvidenceParseError { reason: "base64 length is not a multiple of four" }
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let p3 = s.byte(i + 3) == 61
+        let p2 = s.byte(i + 2) == 61
+        let pad: u64 = if p3 && p2 { 2 } else if p3 { 1 } else { 0 }
+        if pad > 0 && (i + 4) != n {
+            fail EvidenceParseError { reason: "base64 padding appears before the final group" }
+        }
+        let v0 = b64_value(s.byte(i))?
+        let v1 = b64_value(s.byte(i + 1))?
+        let v2 = if p2 { 0 } else { b64_value(s.byte(i + 2))? }
+        let v3 = if p3 { 0 } else { b64_value(s.byte(i + 3))? }
+        let acc = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        if pad == 0 {
+            out.push_byte(((acc >> 16) & 255).to_u8())
+            out.push_byte(((acc >> 8) & 255).to_u8())
+            out.push_byte((acc & 255).to_u8())
+        } else if pad == 1 {
+            out.push_byte(((acc >> 16) & 255).to_u8())
+            out.push_byte(((acc >> 8) & 255).to_u8())
+        } else {
+            out.push_byte(((acc >> 16) & 255).to_u8())
+        }
+        i += 4
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail EvidenceParseError { reason: "decoded bytes are not valid UTF-8" }
+    }
+}
+
+/// The 6-bit value of a base64 character.
+priv fn b64_value(b: u8) -> u64 fails { EvidenceParseError } {
+    if b >= 65 && b <= 90 {
+        (b - 65).to_u64()
+    } else if b >= 97 && b <= 122 {
+        (b - 71).to_u64()
+    } else if b >= 48 && b <= 57 {
+        (b + 4).to_u64()
+    } else if b == 43 {
+        62
+    } else if b == 47 {
+        63
+    } else {
+        fail EvidenceParseError { reason: "byte is outside the base64 alphabet" }
+    }
+}
+
+/// The signed protocol's field order, written once. Supplying the signature
+/// renders the stored chunk; supplying `.None` yields exactly what the
+/// signature binds. A field added here is therefore rendered and bound
+/// together, never one without the other.
+priv fn protocol_fields(e: Evidence, signature: Option<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("evidence")
+    out.push("1")
+    out.push(encode_text(e.subject))
+    out.push(kind_name(e.kind))
+    out.push("${e.ts}")
+    out.push(encode_text(e.signer))
+    match signature {
+        .Some(sig) => out.push(sig.clone())
+        .None => ()
+    }
+    out.push(encode_text(e.verdict))
+    out.push(encode_text(e.payload))
+    out
+}
+
+/// Canonical serialization: `protocol_fields` with the stored signature in
+/// slot seven, colon-joined, UTF-8.
+pub fn serialize(e: Evidence) -> str {
+    let joined = std.text.join(protocol_fields(e, .Some(e.signature.clone())), ":")
+    "$joined"
+}
+
+/// The bytes the signature covers — every admitted field, minus the signature
+/// it is computing.
+priv fn signature_input(e: Evidence) -> str {
+    let joined = std.text.join(protocol_fields(e, .None), ":")
+    "$joined"
+}
+
+/// The evidence identity: the CAS ref of the serialized chunk. Equal to what
+/// `store.put_object` derives from the same bytes, so a stored chunk and its
+/// evidence id cannot disagree.
+pub fn evidence_ref(e: Evidence) -> DefinitionRef {
+    DefinitionRef { hash: hash_str(serialize(e)) }
+}
+
+/// The evidence identity as 64 hex digits (Gleam's `ref_hex` half of the
+/// `#(DefinitionRef, String)` attach result).
+pub fn evidence_id(e: Evidence) -> str {
+    ref_hex(evidence_ref(e))
+}
+
+/// The production HMAC backend: keyed SHA-256 over the bound input, rendered
+/// lowercase hex. Unaudited crypto — see the Blood pre-alpha notice.
+pub fn hmac_sha256_hex(key: str, data: str) -> str {
+    let key_bytes = std.bytes.of_str(key)
+    let data_bytes = std.bytes.of_str(data)
+    std.enc.hex_32(std.crypto.hmac_sha256(key_bytes.view_of(), data_bytes.view_of()))
+}
+
+/// Carry every field over from `base` and replace only the signature: the one
+/// place a signed record is assembled, so no field can be dropped on the way.
+priv fn with_signature(base: Evidence, signature: str) -> Evidence {
+    Evidence {
+        subject: base.subject.clone()
+        kind: base.kind
+        verdict: base.verdict.clone()
+        payload: base.payload.clone()
+        ts: base.ts
+        signer: base.signer.clone()
+        signature: signature.clone()
+    }
+}
+
+/// Create an identity-bearing evidence record, signed with `std.crypto`.
+pub fn sign(signer: Signer, subject: str, kind: Kind, verdict: str, payload: str, ts: i64) -> Evidence {
+    sign_with_hmac(signer, subject, kind, verdict, payload, ts, hmac_sha256_hex)
+}
+
+/// Test seam: inject the keyed-digest primitive so tests can pin the signature
+/// deterministically without depending on the backend. Production callers use
+/// `sign`, which passes the real primitive.
+/// KEEP: tests pin the keyed signature deterministically; the Gleam `signer/0`
+/// equivalent generated a random key (bk-50be), which cannot be asserted.
+pub fn sign_with_hmac(
+    signer: Signer,
+    subject: str,
+    kind: Kind,
+    verdict: str,
+    payload: str,
+    ts: i64,
+    hmac: (str, str) -> str
+) -> Evidence {
+    let unsigned = Evidence {
+        subject: subject.clone()
+        kind: kind
+        verdict: verdict.clone()
+        payload: payload.clone()
+        ts: ts
+        signer: signer.id.clone()
+        signature: ""
+    }
+    with_signature(unsigned, hmac(signer.secret, signature_input(unsigned)))
+}
+
+/// Does this record carry the signature `signer` would have produced? The
+/// stored signature is never the input to the comparison: the digest is
+/// recomputed, and an unsigned (empty-signature) record therefore fails.
+pub fn verify(signer: Signer, e: Evidence) -> bool {
+    secure_compare_hex(hmac_sha256_hex(signer.secret, signature_input(e)), e.signature)
+}
+
+/// Constant-time comparison of two already-rendered tokens (hex signatures).
+/// Both lengths are consumed and the length difference is folded into the
+/// accumulator, so the answer is not carried by an early exit.
+pub fn secure_compare_hex(a: str, b: str) -> bool {
+    let n = a.len()
+    let m = b.len()
+    let shared = if n < m { n } else { m }
+    let diff = n ^ m
+    let i: u64 = 0
+    while i < shared {
+        let x = a.byte(i).to_u64()
+        let y = b.byte(i).to_u64()
+        diff = diff | (x ^ y)
+        i += 1
+    }
+    diff == 0
+}
+
+// ---------------------------------------------------------------- wire format
+
+/// Framing test oracle only: two-field records parse under the same rules a
+/// free-text field of any shape must survive, so this is not a signing seam.
+priv fn unsigned(move subject: str, move payload: str) -> Evidence {
+    Evidence {
+        subject: subject
+        kind: Kind.Test
+        verdict: "pass"
+        payload: payload
+        ts: 1700000000
+        signer: ""
+        signature: ""
+    }
+}
+
+priv fn count_colons(s: str) -> u64 {
+    let parts = s.split(":")
+    parts.len() - 1
+}
+
+priv fn caught_parse_reason(move text: str) -> Option<str> {
+    try {
+        let _ = parse(text)?
+        .None
+    } catch {
+        EvidenceParseError { reason: r } => .Some("${r}")
+    }
+}
+
+pub fn parse(text: str) -> Evidence fails { EvidenceParseError } {
+    let parts = text.split(":")
+    if parts.len() != 9 {
+        fail EvidenceParseError { reason: "expected nine colon-delimited fields" }
+    }
+    if parts[0] != "evidence" {
+        fail EvidenceParseError { reason: "missing evidence magic" }
+    }
+    if parts[1] != "1" {
+        fail EvidenceParseError { reason: "unsupported evidence protocol version" }
+    }
+    let subject = decode_text(parts[2])?
+    let kind = tag_kind(parts[3])?
+    let ts = parse_ts(parts[4])?
+    let signer_name = decode_text(parts[5])?
+    let signature = "${parts[6]}"
+    let verdict = decode_text(parts[7])?
+    let payload = decode_text(parts[8])?
+    Evidence {
+        subject: subject
+        kind: kind
+        verdict: verdict
+        payload: payload
+        ts: ts
+        signer: signer_name
+        signature: signature
+    }
+}
+
+priv fn parse_ts(s: str) -> i64 fails { EvidenceParseError } {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fail EvidenceParseError { reason: "timestamp is not a decimal integer" }
+        std.Overflow { .. } => fail EvidenceParseError { reason: "timestamp overflows i64" }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn fake_hmac(key: str, data: str) -> str {
+    // Shape, not content: 32 bytes of 'a' when a key met framing text, and
+    // empty when the backend was handed nothing to bind.
+    if key.is_empty() || data.is_empty() {
+        ""
+    } else {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+}
+
+priv fn sample(key: str) -> Evidence {
+    sign(new_signer("ci", key), "abc", Kind.Test, "pass", "ok", 1700000000)
+}
+
+/// The `fake_hmac` record, rebuilt rather than reused: a record handed to a
+/// comparison is consumed by it, and Blood moves are linear.
+priv fn expected_signed() -> Evidence {
+    sign_with_hmac(new_signer("ci", "k"), "abc", Kind.Test, "pass", "ok", 1700000000, fake_hmac)
+}
+
+priv fn tagged(move kind: Kind) -> Evidence {
+    Evidence {
+        subject: "s"
+        kind: kind
+        verdict: "v"
+        payload: "p"
+        ts: 1
+        signer: "ci"
+        signature: "ff"
+    }
+}
+
+priv fn parse_maybe(s: str) -> Option<Evidence> {
+    try {
+        .Some(parse(s)?)
+    } catch {
+        EvidenceParseError { .. } => .None
+    }
+}
+
+priv fn decode_error(s: str) -> Option<str> {
+    try {
+        let _ = decode_text(s)?
+        .None
+    } catch {
+        EvidenceParseError { reason: r } => .Some("${r}")
+    }
+}
+
+priv fn b64_roundtrips(move s: str) -> bool {
+    let got = try {
+        decode_text(encode_text(s))?
+    } catch {
+        EvidenceParseError { .. } => "<not decoded>"
+    }
+    got == s
+}
+
+test "kind names are the framing tags, and every tag round-trips through the wire" {
+    assert kind_name(Kind.Test) == "test"
+    assert kind_name(Kind.Review) == "review"
+    assert kind_name(Kind.PropertyCheck) == "property"
+    assert kind_name(Kind.Io) == "io"
+    // Round-trips through the wire tag, which is where a drift would bite.
+    assert parse_maybe(serialize(tagged(Kind.Test))) == .Some(tagged(Kind.Test))
+    assert parse_maybe(serialize(tagged(Kind.Review))) == .Some(tagged(Kind.Review))
+    assert parse_maybe(serialize(tagged(Kind.PropertyCheck))) == .Some(tagged(Kind.PropertyCheck))
+    assert parse_maybe(serialize(tagged(Kind.Io))) == .Some(tagged(Kind.Io))
+    // An unknown tag is excluded, never defaulted to a real kind.
+    assert caught_parse_reason("evidence:1:s:bogus:1:Y2k=:ff:dg==:Zw==").is_some()
+}
+
+test "base64 matches the RFC 4648 vectors and survives framing-hostile text" {
+    assert encode_text("") == ""
+    assert encode_text("f") == "Zg=="
+    assert encode_text("fo") == "Zm8="
+    assert encode_text("foo") == "Zm9v"
+    assert encode_text("foob") == "Zm9vYg=="
+    assert encode_text("abc") == "YWJj"
+    assert encode_text("ci") == "Y2k="
+    assert encode_text("pass") == "cGFzcw=="
+    // The character a hand-written frame above uses for a newline.
+    assert encode_text("\n") == "Cg=="
+    assert b64_roundtrips("")
+    assert b64_roundtrips("a:b:c")
+    assert b64_roundtrips("line1\nline2")
+    assert b64_roundtrips("tab\tand:colon")
+    assert b64_roundtrips("unicode: éè @+/=")
+    assert b64_roundtrips(":")
+    assert decode_error("Zm9v") == .None
+}
+
+test "decode_text rejects what base64 is not, rather than guessing" {
+    assert decode_error("!!!=").is_some()
+    assert decode_error("Zm8").is_some()
+    assert decode_error("Z=m8").is_some()
+    assert decode_error("Zm9vZg==Zg==").is_some()
+    // Two bytes cannot be a UTF-8 scalar: decoded payload bytes are validated.
+    assert decode_error("qq==") == .Some("decoded bytes are not valid UTF-8")
+    assert decode_error("") == .None
+    assert decode_error("YQ==") == .None
+}
+
+test "the signature binds the canonical framing and nothing else" {
+    let e = Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000000
+        signer: "ci"
+        signature: "abcd"
+    }
+    // Pinned byte-for-byte: magic, version, base64 free text, tag, decimal ts,
+    // and the signature sitting between the two halves — absent from the input.
+    assert signature_input(e) == "evidence:1:YWJj:test:1700000000:Y2k=:cGFzcw==:b2s="
+    assert serialize(e) == "evidence:1:YWJj:test:1700000000:Y2k=:abcd:cGFzcw==:b2s="
+    assert count_colons(signature_input(e)) == 7
+    assert count_colons(serialize(e)) == 8
+    // The signature is the only field rendered verbatim; hex carries no colon,
+    // so a hostile note cannot shift the frame.
+    let hostile = serialize(unsigned("has:colon", "line1\nline2:3"))
+    assert count_colons(hostile) == 8
+    assert parse_maybe(hostile) == .Some(unsigned("has:colon", "line1\nline2:3"))
+}
+
+test "sign_with_hmac binds a non-empty key and stores exactly what it produced" {
+    let signed = expected_signed()
+    assert signed.signature.len() == 64
+    assert signed.signer == "ci"
+    assert signed.subject == "abc"
+    assert signed.verdict == "pass"
+    assert signed.payload == "ok"
+    assert signed.ts == 1700000000
+    // The Gleam failure path is a signing backend that returns nothing: the
+    // record must not be stored as a blank-signature lie.
+    let unsigned_back = sign_with_hmac(
+        new_signer("ci", ""),
+        "abc",
+        Kind.Test,
+        "pass",
+        "ok",
+        1700000000,
+        fake_hmac
+    )
+    assert unsigned_back.signature == ""
+    assert parse_maybe(serialize(signed)) == .Some(expected_signed())
+    assert serialize(signed) == "evidence:1:YWJj:test:1700000000:Y2k=:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cGFzcw==:b2s="
+    // The secret never reaches the chunk, whatever the id looks like.
+    assert serialize(signed).contains("Y2k=")
+    assert serialize(signed).contains("a:b") == false
+    assert encode_text("k") != ""
+}
+
+test "sign uses the real keyed digest and is deterministic per key" {
+    let a = sample("secret-one")
+    let b = sample("secret-one")
+    let c = sample("secret-two")
+    assert a == b
+    assert a.signature == hmac_sha256_hex("secret-one", signature_input(a))
+    assert a.signature.len() == 64
+    // Hex, lowercase, no colon.
+    let i: u64 = 0
+    while i < a.signature.len() {
+        let byte_at = a.signature.byte(i)
+        let is_digit = byte_at >= 48 && byte_at <= 57
+        let is_lower_hex = byte_at >= 97 && byte_at <= 102
+        assert is_digit || is_lower_hex
+        i += 1
+    }
+    assert a.signature != c.signature
+    assert verify(new_signer("ci", "secret-one"), a)
+    assert verify(new_signer("ci", "secret-two"), a) == false
+    assert verify(new_signer("ci", "secret-one"), c) == false
+}
+
+test "verify is a signature check, not a signer-name check" {
+    let signer = new_signer("ci", "key")
+    let e = sample("key")
+    assert e.signer == "ci"
+    assert verify(signer, e)
+    // A record that claims a signer and carries no signature is a lie.
+    let blank = with_signature(e, "")
+    assert verify(signer, blank) == false
+    // Any bound field can be forged only by the key holder: flip the claim, the
+    // subject, the ts, the verdict, the payload, or the kind, and it fails.
+    assert verify(signer, Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000000
+        signer: "deploy-bot"
+        signature: e.signature.clone()
+    }) == false
+    assert verify(signer, Evidence {
+        subject: "different"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000000
+        signer: "ci"
+        signature: e.signature.clone()
+    }) == false
+    assert verify(signer, Evidence {
+        subject: "abc"
+        kind: Kind.Io
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000000
+        signer: "ci"
+        signature: e.signature.clone()
+    }) == false
+    assert verify(signer, Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "fail"
+        payload: "ok"
+        ts: 1700000000
+        signer: "ci"
+        signature: e.signature.clone()
+    }) == false
+    assert verify(signer, Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000001
+        signer: "ci"
+        signature: e.signature.clone()
+    }) == false
+    assert verify(signer, Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "tampered"
+        ts: 1700000000
+        signer: "ci"
+        signature: e.signature.clone()
+    }) == false
+    // A signature earned under one key does not transfer to another.
+    assert verify(new_signer("ci", "other"), e) == false
+}
+
+test "parse roundtrips a signed record and excludes every non-evidence chunk" {
+    let e = sample("key")
+    let text = serialize(e)
+    assert parse_maybe(text) == .Some(sample("key"))
+    assert parse_maybe(text) != .None
+    assert sample("key").signature == e.signature
+    // Junk that happens to be colon-shaped never becomes evidence.
+    let junk = Vec.new<str>()
+    junk.push("")
+    junk.push("hello")
+    junk.push("evidence")
+    junk.push("not:evidence")
+    junk.push("evidence:2:YWJj:test:1:Y2k=:ff:dg==:Zw==")
+    junk.push("evidence:1:YWJj:test:1700000000:Y2k=:cGFzcw==:b2s=")
+    junk.push("evidence:1:YWJj:test:notanumber:Y2k=:ff:cGFzcw==:b2s=")
+    junk.push("evidence:1:YWJj:test:1:Y2k=:ff:!!!!:Zw==")
+    junk.push("evidence:1:YWJj:review:1:Y2k=:ff:dg==:Zw==:extra")
+    let i: u64 = 0
+    while i < junk.len() {
+        let got = try {
+            let _ = parse(junk[i])?
+            false
+        } catch {
+            EvidenceParseError { .. } => true
+        }
+        assert got
+        i += 1
+    }
+    // The rejection reasons are distinguishable, so an operator can tell a
+    // foreign chunk from a malformed one instead of seeing one opaque failure.
+    assert caught_parse_reason("evidence:1:a:review:1:Y2k=:ff:dg==:Zw==").is_some()
+    assert count_colons(text) == 8
+    assert text[0..9] == "evidence:"
+    // A bit-rotted chunk fails the store's digest check before parse is reached,
+    // and a chunk whose bytes survive still has to parse: both exclusions hold.
+    assert parse(serialize(unsigned("s", "p")))? == unsigned("s", "p")
+}
+
+test "evidence_ref is the CAS identity of the serialized chunk, not of the subject" {
+    let e = sample("key")
+    let text = serialize(e)
+    assert ref_hex(evidence_ref(e)) == evidence_id(e)
+    assert evidence_id(e) == hash_to_hex(hash_str(text))
+    assert evidence_id(e).len() == 64
+    assert evidence_id(e) != e.subject
+    assert evidence_id(e) != ref_hex(name_ref(e.subject))
+    // The signature is part of the chunk, so it moves the identity.
+    assert evidence_id(with_signature(e, "")) != evidence_id(e)
+    // And the identity composes with the store exactly as the attach path needs:
+    // put_object derives the same ref from the same bytes.
+    let outcome = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/bloodunison-evidence"
+            let stored = put_object(root, serialize(e))?
+            assert ref_hex(stored) == evidence_id(e)
+            assert get_object(root, stored)? == serialize(e)
+            assert parse_maybe(get_object(root, stored)?) == .Some(sample("key"))
+            let other = put_object(root, serialize(sample("other")))?
+            assert ref_hex(other) != ref_hex(stored)
+            "roundtripped"
+        } catch {
+            std.sys.IoError { .. } => "store io error"
+            std.Malformed { .. } => "stored chunk is not utf8"
+            StoreError.Corrupt { .. } => "bitrot in stored chunk"
+            StoreError.NotFound { .. } => "stored chunk vanished"
+            StoreError.InvalidRefEntry { .. } => "namespace line malformed"
+        }
+    }
+    assert outcome == "roundtripped"
+}
+
+test "secure_compare_hex compares bytes without a length shortcut" {
+    let hex = sample("key").signature
+    assert secure_compare_hex(hex, hex)
+    assert secure_compare_hex("", "")
+    assert secure_compare_hex(hex, "") == false
+    assert secure_compare_hex("", hex) == false
+    assert secure_compare_hex("abc", "abcd") == false
+    assert secure_compare_hex("abcd", "abc") == false
+    let flipped = "${hex}"
+    let last = flipped.byte(flipped.len() - 1)
+    let replacement = if last == 97 { "b" } else { "a" }
+    flipped = "${flipped[0..(flipped.len() - 1)]}${replacement}"
+    assert flipped.len() == hex.len()
+    assert secure_compare_hex(hex, flipped) == false
+    // Not a string-identity proxy: equal length, differing in the first byte.
+    assert secure_compare_hex("ff", "ef") == false
+    assert secure_compare_hex("0123456789abcdef", "0123456789abcdee") == false
+    assert secure_compare_hex("same", "same")
+}

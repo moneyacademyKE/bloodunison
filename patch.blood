@@ -1,0 +1,211 @@
+namespace bloodunison
+
+/// Named content-addressed update-propagation patches ported from
+/// gleamunison/patch.gleam, reusing refs_of_definition (definition_refs.blood)
+/// and hash_of_definition (codebase.blood).
+@derive(Copy, Eq)
+pub struct Replacement {
+    pub old_ref: DefinitionRef
+    pub new_ref: DefinitionRef
+}
+
+@derive(Eq)
+pub struct Patch {
+    pub name: str
+    pub replacements: Vec<Replacement>
+}
+
+@derive(Eq)
+pub struct Rewrite {
+    pub old_ref: DefinitionRef
+    pub new_ref: DefinitionRef
+    pub new_def: Definition
+}
+
+@derive(Eq)
+pub struct ApplyResult {
+    pub patch: Patch
+    pub rewritten: Vec<Rewrite>
+}
+
+pub fn new_patch(name: str) -> Patch {
+    Patch { name: name.clone(), replacements: Vec.new<Replacement>() }
+}
+
+pub fn Patch.add(p: Patch, old_ref: DefinitionRef, new_ref: DefinitionRef) -> Patch {
+    let rs = p.replacements.clone()
+    rs.push(Replacement { old_ref: old_ref, new_ref: new_ref })
+    Patch { name: p.name.clone(), replacements: rs }
+}
+
+pub fn Patch.lookup(p: Patch, r: DefinitionRef) -> Option<DefinitionRef> {
+    let i: u64 = 0
+    while i < p.replacements.len() {
+        if p.replacements[i].old_ref == r {
+            return .Some(p.replacements[i].new_ref)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn hash_of_patch(p: Patch) -> Hash {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < p.replacements.len() {
+        let rep = p.replacements[i]
+        parts.push("${ref_hex(rep.old_ref)}->${ref_hex(rep.new_ref)}")
+        i += 1
+    }
+    let body = std.text.join(parts, ",")
+    hash_str("patch:${p.name}:$body")
+}
+
+pub fn dependents(defs: Vec<DefinitionEntry>, target: DefinitionRef) -> Vec<DefinitionRef> {
+    let out = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < defs.len() {
+        let refs = refs_of_definition(defs[i].def)
+        if refs.contains(target) {
+            out.push(defs[i].def_ref)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn rewrite_ref(p: Patch, r: DefinitionRef) -> DefinitionRef {
+    if p.lookup(r) is .Some(nr) { nr } else { r }
+}
+
+pub fn rewrite_term(p: Patch, term: Term) -> Term {
+    match term {
+        Term.RefTo(r) => Term.RefTo(rewrite_ref(p, r))
+        Term.Apply { function, arg } => Term.Apply {
+            function: rewrite_term(p, function)
+            arg: rewrite_term(p, arg)
+        }
+        Term.Lambda { binder, body } => Term.Lambda {
+            binder: binder
+            body: rewrite_term(p, body)
+        }
+        Term.Let { binder, value, body } => Term.Let {
+            binder: binder
+            value: rewrite_term(p, value)
+            body: rewrite_term(p, body)
+        }
+        Term.List(items) => {
+            let out = Vec.new<Term>()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(rewrite_term(p, items[i]))
+                i += 1
+            }
+            Term.List(out)
+        }
+        Term.Match { scrutinee, cases } => {
+            let out_cases = Vec.new<Case>()
+            let i: u64 = 0
+            while i < cases.len() {
+                let c = cases[i]
+                out_cases.push(Case {
+                    pattern: c.pattern.clone()
+                    guard: c.guard.clone()
+                    body: rewrite_term(p, c.body)
+                })
+                i += 1
+            }
+            Term.Match { scrutinee: rewrite_term(p, scrutinee), cases: out_cases }
+        }
+        Term.Do { ability, operation, args } => {
+            let out_args = Vec.new<Term>()
+            let i: u64 = 0
+            while i < args.len() {
+                out_args.push(rewrite_term(p, args[i]))
+                i += 1
+            }
+            Term.Do { ability: rewrite_ref(p, ability), operation: operation, args: out_args }
+        }
+        Term.Handle { computation, handler, ability } => Term.Handle {
+            computation: rewrite_term(p, computation)
+            handler: rewrite_term(p, handler)
+            ability: rewrite_ref(p, ability)
+        }
+        Term.Construct { ctor_ref, args } => {
+            let out_args = Vec.new<Term>()
+            let i: u64 = 0
+            while i < args.len() {
+                out_args.push(rewrite_term(p, args[i]))
+                i += 1
+            }
+            Term.Construct { ctor_ref: rewrite_ref(p, ctor_ref), args: out_args }
+        }
+        Term.Use { binder, call, body } => Term.Use {
+            binder: binder
+            call: rewrite_term(p, call)
+            body: rewrite_term(p, body)
+        }
+        Term.Located { inner, span } => Term.Located {
+            inner: rewrite_term(p, inner)
+            span: span
+        }
+        other => other.clone()
+    }
+}
+
+priv fn rewrite_definition(p: Patch, def: Definition) -> Definition {
+    match def {
+        Definition.TermDef { term, typ } => Definition.TermDef {
+            term: rewrite_term(p, term)
+            typ: typ.clone()
+        }
+        other => other.clone()
+    }
+}
+
+pub fn apply_to_defs(p: Patch, defs: Vec<DefinitionEntry>) -> ApplyResult {
+    let rewritten = Vec.new<Rewrite>()
+    let i: u64 = 0
+    while i < defs.len() {
+        let entry = defs[i]
+        let nd = rewrite_definition(p, entry.def)
+        if nd != entry.def {
+            let new_r = DefinitionRef { hash: hash_of_definition(nd) }
+            rewritten.push(Rewrite { old_ref: entry.def_ref, new_ref: new_r, new_def: nd })
+        }
+        i += 1
+    }
+    ApplyResult { patch: p.clone(), rewritten: rewritten }
+}
+
+test "patch rewrites dependent definitions, re-hashes them, and ignores untouched defs" {
+    let old_r = name_ref("v1")
+    let new_r = name_ref("v2")
+    let p = new_patch("upgrade").add(old_r, new_r)
+    assert p.lookup(old_r) == .Some(new_r)
+    assert p.lookup(new_r) == .None
+    assert hash_of_patch(p) == hash_of_patch(new_patch("upgrade").add(old_r, new_r))
+
+    let dep_def = Definition.TermDef {
+        term: Term.Apply { function: Term.RefTo(old_r), arg: Term.Int(1) }
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let clean_def = Definition.TermDef {
+        term: Term.Int(99)
+        typ: Type.Builtin(BuiltinType.IntType)
+    }
+    let dep_ref = DefinitionRef { hash: hash_of_definition(dep_def) }
+    let clean_ref = DefinitionRef { hash: hash_of_definition(clean_def) }
+    let entries = Vec.new<DefinitionEntry>()
+    entries.push(DefinitionEntry { def_ref: dep_ref, def: dep_def })
+    entries.push(DefinitionEntry { def_ref: clean_ref, def: clean_def })
+
+    let deps = dependents(entries, old_r)
+    assert deps.len() == 1
+    assert deps[0] == dep_ref
+
+    let res = apply_to_defs(p, entries)
+    assert res.rewritten.len() == 1
+    assert res.rewritten[0].old_ref == dep_ref
+    assert res.rewritten[0].new_ref != dep_ref
+}

@@ -1,0 +1,691 @@
+// Ported from /Users/moe/gleamunison/src/gleamunison/{llm_wire,llm_types}.gleam.
+//
+// One owner for the provider wire format: request building, response
+// parsing, and the house completion shape. Every top-level name is
+// `llmw_`-prefixed (or `LlmWire`-prefixed for types) because bloodunison is
+// a flat namespace across files, and `build_request`, `messages_json` or
+// `Completion` would collide with their neighbours.
+//
+// Deliberate divergences from the Gleam originals, each one because the
+// Blood side says it more directly:
+//   * The Gleam `Provider` / `ProviderConfig` pair becomes llm_controls.blood's
+//     `LlmCtrlProvider` / `LlmCtrlConfig`: the provider configuration is
+//     already resolved and validated there, and a second copy of those fields
+//     would be a second set of ceilings to keep in sync. The provider is a
+//     separate argument to `llmw_build_request` because the resolved
+//     configuration does not carry it.
+//   * Gleam's `#(String, List(#(String, String)), String)` request triple
+//     becomes `LlmWireRequest`: a named record with a named header, not three
+//     anonymous slots.
+//   * Gleam's `decode.Decoder` combinators become direct reads of a
+//     `std.json.Value`: those decoders were built over `Dynamic`, which has no
+//     Blood counterpart, and the read is the same read with fewer layers.
+//   * The request body was a `String` and the completion body a `BitArray`;
+//     Blood has one string type, so both are `str`.
+//   * `llmw_error_reason` renders a wire error as the reason sentence
+//     llm_controls.blood's `llm_ctrl_retryable` already reads, so the retry
+//     middleware and the wire speak one vocabulary.
+namespace bloodunison
+
+// ---------------------------------------------------------------- types
+
+/// The role of a message on the wire.
+@derive(Copy, Eq)
+pub enum LlmWireRole {
+    System
+    User
+    Assistant
+}
+
+/// One message on the wire: who said it, and what.
+pub struct LlmWireMessage {
+    pub role: LlmWireRole
+    pub content: str
+}
+
+/// The house completion shape: what a provider call produced, in the shape
+/// the house speaks everywhere else. The counters are llm_budget.blood's
+/// `LlmUsage` — the same counters the budget settles — so a completion
+/// carries its own settlement and no second copy of the arithmetic.
+pub struct LlmWireCompletion {
+    pub content: str
+    pub model: str
+    pub usage: LlmUsage
+}
+
+/// Why a wire call failed. Every refusal is a value: the caller either has a
+/// completion or has the sentence explaining what went wrong.
+pub enum LlmWireError {
+    TransportError { reason: str }
+    HttpError { status: i64, body: str }
+    DecodeError { reason: str }
+}
+
+/// One header of a provider request: the name and the value, named so the
+/// pair reads as data rather than as an anonymous tuple.
+pub struct LlmWireHeader {
+    pub name: str
+    pub value: str
+}
+
+/// A provider request: where to post, with what headers, carrying what body.
+pub struct LlmWireRequest {
+    pub url: str
+    pub headers: Vec<LlmWireHeader>
+    pub body: str
+}
+
+// --------------------------------------------------------- JSON primitives
+
+/// A JSON string literal, escaped by the stdlib encoder so the wire never
+/// hand-rolls an escape table.
+pub fn llmw_json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// A JSON array of already-rendered element text.
+pub fn llmw_json_array(parts: Vec<str>) -> str {
+    let joined = std.text.join(parts, ",")
+    "[$joined]"
+}
+
+/// The wire name of a role.
+pub fn llmw_role_name(role: LlmWireRole) -> str {
+    match role {
+        LlmWireRole.System => "system"
+        LlmWireRole.User => "user"
+        LlmWireRole.Assistant => "assistant"
+    }
+}
+
+/// The role a wire name names, or nothing when the name is not one of ours.
+pub fn llmw_role_from_name(name: str) -> Option<LlmWireRole> {
+    match name {
+        "system" => .Some(LlmWireRole.System)
+        "user" => .Some(LlmWireRole.User)
+        "assistant" => .Some(LlmWireRole.Assistant)
+        _ => .None
+    }
+}
+
+// -------------------------------------------------------- request building
+
+/// One message as a JSON object: the role and the content.
+priv fn llmw_message_object(m: LlmWireMessage) -> str {
+    let role_json = llmw_json_quote(llmw_role_name(m.role))
+    let content_json = llmw_json_quote(m.content)
+    "{\"role\":$role_json,\"content\":$content_json}"
+}
+
+/// The JSON objects of the messages, minus the ones whose role is excluded.
+priv fn llmw_message_objects(msgs: Vec<LlmWireMessage>, exclude: Option<LlmWireRole>) -> Vec<str> {
+    let parts = Vec.new<str>()
+    for m in msgs {
+        let keep = match exclude {
+            .None => true
+            .Some(dropped) => !(m.role == dropped)
+        }
+        if keep {
+            parts.push(llmw_message_object(m))
+        }
+    }
+    parts
+}
+
+/// The message array: every message, in order.
+pub fn llmw_messages_json(msgs: Vec<LlmWireMessage>) -> str {
+    llmw_json_array(llmw_message_objects(msgs, .None))
+}
+
+/// The system messages' contents joined by newlines. Anthropic's `system`
+/// field is one string, not a message.
+priv fn llmw_system_text(msgs: Vec<LlmWireMessage>) -> str {
+    let contents = Vec.new<str>()
+    for m in msgs {
+        if m.role == LlmWireRole.System {
+            contents.push(m.content.clone())
+        }
+    }
+    std.text.join(contents, "\n")
+}
+
+/// Build the provider request: the URL, the headers, and the body. The two
+/// providers really are two wire shapes, so this is two shapes and not one
+/// shape with switches.
+pub fn llmw_build_request(
+    provider: LlmCtrlProvider,
+    cfg: LlmCtrlConfig,
+    messages: Vec<LlmWireMessage>
+) -> LlmWireRequest {
+    let model_json = llmw_json_quote(cfg.model)
+    let max_tokens_text = "${cfg.tokens}"
+    match provider {
+        LlmCtrlProvider.Openai => {
+            let effort_field = if cfg.effort.is_empty() {
+                ""
+            } else {
+                let effort_json = llmw_json_quote(cfg.effort)
+                ",\"reasoning_effort\":$effort_json"
+            }
+            let message_json = llmw_json_array(llmw_message_objects(messages, .None))
+            let body = "{\"model\":$model_json,\"max_tokens\":$max_tokens_text$effort_field,\"messages\":$message_json}"
+            let headers = Vec.new<LlmWireHeader>()
+            headers.push(LlmWireHeader { name: "authorization", value: "Bearer ${cfg.key}" })
+            headers.push(LlmWireHeader { name: "content-type", value: "application/json" })
+            LlmWireRequest { url: "${cfg.url}/chat/completions", headers: headers, body: body }
+        }
+        LlmCtrlProvider.Anthropic => {
+            let system_text = llmw_system_text(messages)
+            let system_field = if system_text.is_empty() {
+                ""
+            } else {
+                let system_json = llmw_json_quote(system_text)
+                "\"system\":$system_json,"
+            }
+            let message_json = llmw_json_array(llmw_message_objects(messages, .Some(LlmWireRole.System)))
+            let body = "{\"model\":$model_json,\"max_tokens\":$max_tokens_text,$system_field\"messages\":$message_json}"
+            let headers = Vec.new<LlmWireHeader>()
+            headers.push(LlmWireHeader { name: "x-api-key", value: cfg.key.clone() })
+            headers.push(LlmWireHeader { name: "anthropic-version", value: "2023-06-01" })
+            headers.push(LlmWireHeader { name: "content-type", value: "application/json" })
+            LlmWireRequest { url: "${cfg.url}/v1/messages", headers: headers, body: body }
+        }
+    }
+}
+
+// -------------------------------------------------------- response parsing
+
+/// The schema of an OpenAI chat-completions response: the model, the first
+/// choice's message content, and the usage counters.
+priv fn llmw_openai_schema() -> SapSchema {
+    let message_schema = SapSchema.SObj {
+        fields: [SapField { name: "content", schema: SapSchema.SText }]
+        required: ["content"]
+    }
+    let choice_schema = SapSchema.SObj {
+        fields: [SapField { name: "message", schema: message_schema }]
+        required: ["message"]
+    }
+    let usage_schema = SapSchema.SObj {
+        fields: [
+            SapField { name: "prompt_tokens", schema: SapSchema.SInt },
+            SapField { name: "completion_tokens", schema: SapSchema.SInt }
+        ]
+        required: ["prompt_tokens", "completion_tokens"]
+    }
+    SapSchema.SObj {
+        fields: [
+            SapField { name: "model", schema: SapSchema.SText },
+            SapField { name: "choices", schema: SapSchema.SList { of: choice_schema } },
+            SapField { name: "usage", schema: usage_schema }
+        ]
+        required: ["model", "choices", "usage"]
+    }
+}
+
+/// The schema of an Anthropic messages response: the model, the first content
+/// block's text, and the usage counters.
+priv fn llmw_anthropic_schema() -> SapSchema {
+    let block_schema = SapSchema.SObj {
+        fields: [SapField { name: "text", schema: SapSchema.SText }]
+        required: ["text"]
+    }
+    let usage_schema = SapSchema.SObj {
+        fields: [
+            SapField { name: "input_tokens", schema: SapSchema.SInt },
+            SapField { name: "output_tokens", schema: SapSchema.SInt }
+        ]
+        required: ["input_tokens", "output_tokens"]
+    }
+    SapSchema.SObj {
+        fields: [
+            SapField { name: "model", schema: SapSchema.SText },
+            SapField { name: "content", schema: SapSchema.SList { of: block_schema } },
+            SapField { name: "usage", schema: usage_schema }
+        ]
+        required: ["model", "content", "usage"]
+    }
+}
+
+/// The schema of the house completion shape.
+priv fn llmw_completion_schema() -> SapSchema {
+    SapSchema.SObj {
+        fields: [
+            SapField { name: "content", schema: SapSchema.SText },
+            SapField { name: "model", schema: SapSchema.SText },
+            SapField { name: "input_tokens", schema: SapSchema.SInt },
+            SapField { name: "output_tokens", schema: SapSchema.SInt }
+        ]
+        required: ["content", "model", "input_tokens", "output_tokens"]
+    }
+}
+
+/// A JSON string field, as an owned string.
+priv fn llmw_json_text(value: view std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+/// A JSON integer field, as an unsigned count. A provider may render a token
+/// count as a signed number; a negative count is not a count.
+priv fn llmw_json_count(value: view std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Some(n)
+            .None => match v.as_i64() {
+                .Some(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// The OpenAI completion in a response body.
+priv fn llmw_openai_completion(value: view std.json.Value) -> Result<LlmWireCompletion, LlmWireError> {
+    let choices = match value.get_view("choices") {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let choice = match choices.at_view(0) {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let message = match choice.get_view("message") {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let content = match llmw_json_text(message, "content") {
+        .Some(s) => s
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let model = match llmw_json_text(value, "model") {
+        .Some(s) => s
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let usage = match value.get_view("usage") {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let prompt = match llmw_json_count(usage, "prompt_tokens") {
+        .Some(n) => n
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let completion = match llmw_json_count(usage, "completion_tokens") {
+        .Some(n) => n
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    .Ok(LlmWireCompletion {
+        content: content
+        model: model
+        usage: LlmUsage { input_tokens: prompt, output_tokens: completion }
+    })
+}
+
+/// The Anthropic completion in a response body.
+priv fn llmw_anthropic_completion(value: view std.json.Value) -> Result<LlmWireCompletion, LlmWireError> {
+    let blocks = match value.get_view("content") {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let block = match blocks.at_view(0) {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let content = match llmw_json_text(block, "text") {
+        .Some(s) => s
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let model = match llmw_json_text(value, "model") {
+        .Some(s) => s
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let usage = match value.get_view("usage") {
+        .Some(v) => v
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let prompt = match llmw_json_count(usage, "input_tokens") {
+        .Some(n) => n
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    let completion = match llmw_json_count(usage, "output_tokens") {
+        .Some(n) => n
+        .None => return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    .Ok(LlmWireCompletion {
+        content: content
+        model: model
+        usage: LlmUsage { input_tokens: prompt, output_tokens: completion }
+    })
+}
+
+/// Parse a provider response body into the house completion. A non-2xx status
+/// is refused before the body is looked at — a failed call's body is not read,
+/// so it cannot leak into the reason.
+pub fn llmw_parse_response(
+    provider: LlmCtrlProvider,
+    status: i64,
+    body: str
+) -> Result<LlmWireCompletion, LlmWireError> {
+    if status < 200 || status >= 300 {
+        return .Err(LlmWireError.HttpError { status: status, body: "provider_error_body_omitted" })
+    }
+    let value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .Err(LlmWireError.DecodeError { reason: "json: undecodable body" })
+    }
+    let schema = match provider {
+        LlmCtrlProvider.Openai => llmw_openai_schema()
+        LlmCtrlProvider.Anthropic => llmw_anthropic_schema()
+    }
+    let problems = sap_validate(schema, value, "$")
+    if problems.len() > 0 {
+        return .Err(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    }
+    match provider {
+        LlmCtrlProvider.Openai => llmw_openai_completion(value)
+        LlmCtrlProvider.Anthropic => llmw_anthropic_completion(value)
+    }
+}
+
+/// The reason a wire call failed, in the vocabulary llm_controls.blood's
+/// `llm_ctrl_retryable` reads: "http <status> ...", "decode: ...", or the
+/// transport's own reason.
+pub fn llmw_error_reason(e: LlmWireError) -> str {
+    match e {
+        LlmWireError.TransportError { reason } => reason.clone()
+        LlmWireError.HttpError { status, body } => "http $status $body"
+        LlmWireError.DecodeError { reason } => "decode: $reason"
+    }
+}
+
+// ----------------------------------------------------- house completion shape
+
+/// The house completion as JSON: what the house emits and what mocks return.
+pub fn llmw_completion_json(c: LlmWireCompletion) -> str {
+    let content = "${c.content}"
+    let model = "${c.model}"
+    let content_json = llmw_json_quote(content)
+    let model_json = llmw_json_quote(model)
+    "{\"content\":$content_json,\"model\":$model_json,\"input_tokens\":${c.usage.input_tokens},\"output_tokens\":${c.usage.output_tokens}}"
+}
+
+/// Decode the house completion body. A body that is not JSON at all and a body
+/// that is JSON of the wrong shape are two different refusals, because one is
+/// a broken transport and the other is a broken contract.
+pub fn llmw_decode_completion(text: str) -> Result<LlmWireCompletion, str> {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("llm: undecodable completion payload")
+    }
+    let problems = sap_validate(llmw_completion_schema(), value, "$")
+    if problems.len() > 0 {
+        return .Err("llm: completion shape mismatch")
+    }
+    let content = match llmw_json_text(value, "content") {
+        .Some(s) => s
+        .None => return .Err("llm: completion shape mismatch")
+    }
+    let model = match llmw_json_text(value, "model") {
+        .Some(s) => s
+        .None => return .Err("llm: completion shape mismatch")
+    }
+    let input = match llmw_json_count(value, "input_tokens") {
+        .Some(n) => n
+        .None => return .Err("llm: completion shape mismatch")
+    }
+    let output = match llmw_json_count(value, "output_tokens") {
+        .Some(n) => n
+        .None => return .Err("llm: completion shape mismatch")
+    }
+    .Ok(LlmWireCompletion {
+        content: content
+        model: model
+        usage: LlmUsage { input_tokens: input, output_tokens: output }
+    })
+}
+
+/// A message read out of a JSON object: a role name and a content string. The
+/// role name is one of ours or the message is refused — a message whose role
+/// nobody can name is a message nobody can answer.
+pub fn llmw_message_from_json(value: view std.json.Value) -> Result<LlmWireMessage, str> {
+    let role_name = match llmw_json_text(value, "role") {
+        .Some(s) => s
+        .None => return .Err("llm: message has no role")
+    }
+    let role = match llmw_role_from_name(role_name) {
+        .Some(r) => r
+        .None => return .Err("llm: unknown message role")
+    }
+    let content = match llmw_json_text(value, "content") {
+        .Some(s) => s
+        .None => return .Err("llm: message has no content")
+    }
+    .Ok(LlmWireMessage { role: role, content: content })
+}
+
+/// The value of a header, by name.
+pub fn llmw_header_value(headers: Vec<LlmWireHeader>, name: str) -> Option<str> {
+    let i: u64 = 0
+    let found: Option<str> = .None
+    while i < headers.len() {
+        match headers.get_view(i) {
+            .Some(h) => {
+                if h.name == name {
+                    found = .Some("${h.value}")
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    found
+}
+
+// -------------------------------------------------------------------- tests
+
+priv fn llmw_test_config(url: str, model: str, effort: str) -> LlmCtrlConfig {
+    LlmCtrlConfig {
+        url: url.clone()
+        key: "sk-test"
+        model: model.clone()
+        tokens: 4096
+        timeout_ms: 1000
+        effort: effort.clone()
+    }
+}
+
+priv fn llmw_test_message(role: LlmWireRole, content: str) -> LlmWireMessage {
+    LlmWireMessage { role: role, content: content.clone() }
+}
+
+test "llmw_build_request builds an openai chat completions request" {
+    let messages = Vec.new<LlmWireMessage>()
+    messages.push(llmw_test_message(LlmWireRole.User, "hi"))
+    let req = llmw_build_request(
+        LlmCtrlProvider.Openai,
+        llmw_test_config("https://api.openai.com/v1", "gpt-4o-mini", ""),
+        messages
+    )
+    assert req.url == "https://api.openai.com/v1/chat/completions"
+    assert req.headers.len() == 2
+    assert llmw_header_value(req.headers, "authorization") == .Some("Bearer sk-test")
+    assert llmw_header_value(req.headers, "content-type") == .Some("application/json")
+    assert req.body == "{\"model\":\"gpt-4o-mini\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+}
+
+test "llmw_build_request omits the reasoning effort when there is none" {
+    let messages = Vec.new<LlmWireMessage>()
+    messages.push(llmw_test_message(LlmWireRole.User, "hi"))
+    let bare = llmw_build_request(
+        LlmCtrlProvider.Openai,
+        llmw_test_config("https://api.openai.com/v1", "gpt-4o-mini", ""),
+        messages
+    )
+    assert !bare.body.contains("reasoning_effort")
+    let eager = llmw_build_request(
+        LlmCtrlProvider.Openai,
+        llmw_test_config("https://api.openai.com/v1", "gpt-4o-mini", "high"),
+        messages
+    )
+    assert eager.body.contains("\"reasoning_effort\":\"high\"")
+}
+
+test "llmw_build_request builds an anthropic messages request and lifts the system prompt out" {
+    let messages = Vec.new<LlmWireMessage>()
+    messages.push(llmw_test_message(LlmWireRole.System, "be brief"))
+    messages.push(llmw_test_message(LlmWireRole.User, "hi"))
+    let req = llmw_build_request(
+        LlmCtrlProvider.Anthropic,
+        llmw_test_config("https://api.anthropic.com", "claude-haiku-4-5", ""),
+        messages
+    )
+    assert req.url == "https://api.anthropic.com/v1/messages"
+    assert req.headers.len() == 3
+    assert llmw_header_value(req.headers, "x-api-key") == .Some("sk-test")
+    assert llmw_header_value(req.headers, "anthropic-version") == .Some("2023-06-01")
+    assert req.body == "{\"model\":\"claude-haiku-4-5\",\"max_tokens\":4096,\"system\":\"be brief\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+}
+
+test "llmw_messages_json escapes the content it quotes" {
+    let messages = Vec.new<LlmWireMessage>()
+    messages.push(llmw_test_message(LlmWireRole.User, "say \"hi\""))
+    messages.push(llmw_test_message(LlmWireRole.Assistant, "done"))
+    assert llmw_messages_json(messages) == "[{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\"},{\"role\":\"assistant\",\"content\":\"done\"}]"
+}
+
+test "llmw_parse_response reads an openai completion" {
+    let body = "{\"model\":\"gpt-4o-mini\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi there\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}"
+    let got = llmw_parse_response(LlmCtrlProvider.Openai, 200, body)
+    match got {
+        .Ok(c) => {
+            assert c.content == "hi there"
+            assert c.model == "gpt-4o-mini"
+            assert c.usage.input_tokens == 11
+            assert c.usage.output_tokens == 7
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "llmw_parse_response reads an anthropic completion" {
+    let body = "{\"model\":\"claude-haiku-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}"
+    let got = llmw_parse_response(LlmCtrlProvider.Anthropic, 200, body)
+    match got {
+        .Ok(c) => {
+            assert c.content == "hello"
+            assert c.model == "claude-haiku-4-5"
+            assert c.usage.input_tokens == 5
+            assert c.usage.output_tokens == 3
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "llmw_parse_response refuses a failed status without reading the body" {
+    let got = llmw_parse_response(LlmCtrlProvider.Openai, 500, "{\"secret\":\"leak\"}")
+    match got {
+        .Err(LlmWireError.HttpError { status, body }) => {
+            assert status == 500
+            assert body == "provider_error_body_omitted"
+        }
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+}
+
+test "llmw_parse_response refuses an undecodable body and a wrong shape" {
+    match llmw_parse_response(LlmCtrlProvider.Openai, 200, "not json") {
+        .Err(LlmWireError.DecodeError { reason }) => assert reason == "json: undecodable body"
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+    match llmw_parse_response(LlmCtrlProvider.Openai, 200, "{\"model\":\"gpt-4o-mini\"}") {
+        .Err(LlmWireError.DecodeError { reason }) => assert reason == "response shape mismatch"
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+}
+
+test "llmw_completion_json and llmw_decode_completion round-trip" {
+    let completion = LlmWireCompletion {
+        content: "hi \"there\""
+        model: "gpt-4o-mini"
+        usage: LlmUsage { input_tokens: 4, output_tokens: 2 }
+    }
+    let text = llmw_completion_json(completion)
+    assert text == "{\"content\":\"hi \\\"there\\\"\",\"model\":\"gpt-4o-mini\",\"input_tokens\":4,\"output_tokens\":2}"
+    match llmw_decode_completion(text) {
+        .Ok(c) => {
+            assert c.content == "hi \"there\""
+            assert c.model == "gpt-4o-mini"
+            assert c.usage.input_tokens == 4
+            assert c.usage.output_tokens == 2
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "llmw_decode_completion refuses an undecodable payload and a wrong shape" {
+    match llmw_decode_completion("not json") {
+        .Err(reason) => assert reason == "llm: undecodable completion payload"
+        .Ok(_) => assert false
+    }
+    match llmw_decode_completion("{\"content\":\"hi\"}") {
+        .Err(reason) => assert reason == "llm: completion shape mismatch"
+        .Ok(_) => assert false
+    }
+}
+
+test "llmw_message_from_json reads a role and refuses an unknown one" {
+    let value = std.json.Value.parse("{\"role\":\"assistant\",\"content\":\"hi\"}") catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.from_i64(0)
+        }
+    }
+    match llmw_message_from_json(value) {
+        .Ok(m) => {
+            assert m.role == LlmWireRole.Assistant
+            assert m.content == "hi"
+        }
+        .Err(_) => assert false
+    }
+    let unknown = std.json.Value.parse("{\"role\":\"tool\",\"content\":\"hi\"}") catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.from_i64(0)
+        }
+    }
+    match llmw_message_from_json(unknown) {
+        .Err(reason) => assert reason == "llm: unknown message role"
+        .Ok(_) => assert false
+    }
+}
+
+test "llmw_error_reason speaks the retry vocabulary llm_controls reads" {
+    let http = llmw_error_reason(LlmWireError.HttpError { status: 401, body: "unauthorized" })
+    assert http == "http 401 unauthorized"
+    assert !llm_ctrl_retryable(http)
+    let decode = llmw_error_reason(LlmWireError.DecodeError { reason: "response shape mismatch" })
+    assert decode == "decode: response shape mismatch"
+    assert !llm_ctrl_retryable(decode)
+    let transport = llmw_error_reason(LlmWireError.TransportError { reason: "connection reset by peer" })
+    assert llm_ctrl_retryable(transport)
+}
+
+test "a wire completion settles straight into the llm budget" {
+    let body = "{\"model\":\"gpt-4o-mini\",\"choices\":[{\"message\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}"
+    let completion = match llmw_parse_response(LlmCtrlProvider.Openai, 200, body) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            LlmWireCompletion { content: "", model: "", usage: LlmUsage { input_tokens: 0, output_tokens: 0 } }
+        }
+    }
+    let book = llm_settle_admit(llm_settle_new(LlmCtrlProvider.Openai, 1000, 4))
+    let settled = try { llm_settle_success(book, completion.usage)? } catch { _ => book }
+    assert settled.budget.used_tokens == 18
+    assert settled.budget.used_calls == 1
+    assert settled.in_flight == 0
+}

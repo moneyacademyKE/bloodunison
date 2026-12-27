@@ -1,0 +1,152 @@
+namespace bloodunison
+
+/// Hierarchical Unison-style namespace tree (dotted paths -> content-addressed DefinitionRef),
+/// with pure bind, lookup, delete, list, diff, and merge operations.
+@derive(Eq)
+pub struct NsEntry {
+    pub path: str
+    pub def_ref: DefinitionRef
+}
+
+@derive(Eq)
+pub struct Namespace {
+    pub entries: Vec<NsEntry>
+}
+
+@derive(Eq)
+pub enum DiffKind {
+    Added(DefinitionRef)
+    Removed(DefinitionRef)
+    Changed { old_ref: DefinitionRef, new_ref: DefinitionRef }
+}
+
+@derive(Eq)
+pub struct NsDiff {
+    pub path: str
+    pub kind: DiffKind
+}
+
+pub fn empty_namespace() -> Namespace {
+    Namespace { entries: Vec.new<NsEntry>() }
+}
+
+pub fn Namespace.lookup(ns: Namespace, path: str) -> Option<DefinitionRef> {
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        if ns.entries[i].path == path {
+            return .Some(ns.entries[i].def_ref)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Namespace.bind(ns: Namespace, path: str, r: DefinitionRef) -> Namespace {
+    let out = Vec.new<NsEntry>()
+    let replaced = false
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        if ns.entries[i].path == path {
+            out.push(NsEntry { path: path.clone(), def_ref: r })
+            replaced = true
+        } else {
+            out.push(ns.entries[i].clone())
+        }
+        i += 1
+    }
+    if !replaced {
+        out.push(NsEntry { path: path.clone(), def_ref: r })
+    }
+    Namespace { entries: out }
+}
+
+pub fn Namespace.remove(ns: Namespace, path: str) -> Namespace {
+    let out = Vec.new<NsEntry>()
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        if ns.entries[i].path != path {
+            out.push(ns.entries[i].clone())
+        }
+        i += 1
+    }
+    Namespace { entries: out }
+}
+
+pub fn Namespace.list_prefix(ns: Namespace, prefix: str) -> Vec<NsEntry> {
+    let out = Vec.new<NsEntry>()
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        if prefix.is_empty() || ns.entries[i].path.starts_with(prefix) {
+            out.push(ns.entries[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn Namespace.len(ns: Namespace) -> u64 {
+    ns.entries.len()
+}
+
+/// Compute structural diff from `old_ns` to `new_ns`.
+pub fn diff_namespaces(old_ns: Namespace, new_ns: Namespace) -> Vec<NsDiff> {
+    let out = Vec.new<NsDiff>()
+    let i: u64 = 0
+    while i < old_ns.entries.len() {
+        let e = old_ns.entries[i]
+        match new_ns.lookup(e.path) {
+            .None => out.push(NsDiff { path: e.path.clone(), kind: DiffKind.Removed(e.def_ref) })
+            .Some(nr) => {
+                if nr != e.def_ref {
+                    out.push(NsDiff {
+                        path: e.path.clone()
+                        kind: DiffKind.Changed { old_ref: e.def_ref, new_ref: nr }
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < new_ns.entries.len() {
+        let e = new_ns.entries[j]
+        if old_ns.lookup(e.path) is .None {
+            out.push(NsDiff { path: e.path.clone(), kind: DiffKind.Added(e.def_ref) })
+        }
+        j += 1
+    }
+    out
+}
+
+/// Right-biased merge: all bindings from `overlay` override `base`.
+pub fn merge_namespaces(base: Namespace, overlay: Namespace) -> Namespace {
+    let cur = base.clone()
+    let i: u64 = 0
+    while i < overlay.entries.len() {
+        cur = cur.bind(overlay.entries[i].path, overlay.entries[i].def_ref)
+        i += 1
+    }
+    cur
+}
+
+test "namespace supports bind, lookup, prefix listing, diff, and merge" {
+    let r_add = name_ref("math.add")
+    let r_sub = name_ref("math.sub")
+    let r_add2 = name_ref("math.add.v2")
+    let r_log = name_ref("io.log")
+
+    let ns1 = empty_namespace()
+        .bind("math.add", r_add)
+        .bind("math.sub", r_sub)
+    assert ns1.len() == 2
+    assert ns1.lookup("math.add") == .Some(r_add)
+    assert ns1.list_prefix("math.").len() == 2
+
+    let ns2 = ns1.bind("math.add", r_add2).remove("math.sub").bind("io.log", r_log)
+    let diffs = diff_namespaces(ns1, ns2)
+    assert diffs.len() == 3
+
+    let merged = merge_namespaces(ns1, empty_namespace().bind("io.log", r_log))
+    assert merged.len() == 3
+    assert merged.lookup("io.log") == .Some(r_log)
+}

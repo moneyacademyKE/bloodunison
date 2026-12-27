@@ -1,0 +1,78 @@
+namespace bloodunison
+
+/// End-to-end definition verification & witness builder ported from
+/// gleamunison/verify.gleam, composing parse/elaborate/infer/codebase/evidence.
+@derive(Eq)
+pub struct VerifyReceipt {
+    pub name: str
+    pub content_ref: DefinitionRef
+    pub inferred_type: str
+    pub evidence: Evidence
+}
+
+@derive(Eq)
+pub enum VerifyError {
+    ParseFailed(str)
+    ElaborateFailed(str)
+    TypeFailed(str)
+}
+
+pub fn verify_definition_source(
+    name: str,
+    source: str,
+    ctx: ElabCtx,
+    cache: TypeCache,
+    signer: Signer,
+    at: i64,
+) -> VerifyReceipt fails { VerifyError } {
+    let surf = try {
+        parse_string(source)?
+    } catch {
+        ParseError { message, .. } => fail VerifyError.ParseFailed(message)
+    }
+    let elab = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        e => fail VerifyError.ElaborateFailed(describe(e))
+    }
+    let typ = try {
+        infer_term(elab.term, cache)?
+    } catch {
+        e => fail VerifyError.TypeFailed(describe_inference_error(e))
+    }
+    let def = Definition.TermDef { term: elab.term, typ: typ.clone() }
+    let r = DefinitionRef { hash: hash_of_definition(def) }
+    let ev = sign(signer, ref_hex(r), Kind.Test, "pass", pretty_print(typ), at)
+    VerifyReceipt {
+        name: name.clone()
+        content_ref: r
+        inferred_type: pretty_print(typ)
+        evidence: ev
+    }
+}
+
+test "verify_definition_source produces a cryptographically verifiable Evidence receipt" {
+    let signer = new_signer("ci", "secret-key")
+    let rec = try {
+        verify_definition_source("inc", "(+ 20 22)", default_eval_ctx(), default_type_cache(), signer, 1000)?
+    } catch {
+        _ => VerifyReceipt {
+            name: ""
+            content_ref: name_ref("err")
+            inferred_type: ""
+            evidence: sign(signer, "", Kind.Test, "fail", "", 0)
+        }
+    }
+    assert rec.name == "inc"
+    assert rec.inferred_type == "Int"
+    assert verify(signer, rec.evidence)
+
+    let bad = try {
+        let _ = verify_definition_source("bad", "(+ 1 \"nope\")", default_eval_ctx(), default_type_cache(), signer, 1000)?
+        false
+    } catch {
+        VerifyError.TypeFailed(_) => true
+        _ => false
+    }
+    assert bad
+}

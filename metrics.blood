@@ -1,0 +1,468 @@
+namespace bloodunison
+
+// Metrics registry ported from gleamunison/src/gleamunison_metrics.erl.
+//
+// The Erlang module keeps one gen_server state (`series` + `rows`) and
+// serves flat `{Key, Value}` rows to Bankai's `metrics_view.gleam`, which
+// renders each row as a JSON string. This port keeps the same admission
+// rules and the same row shape, but makes the state explicit: every
+// recording function takes the registry and returns the updated registry,
+// so the single state map stays the one authority and there is no second
+// store to drift from it.
+//
+// Rules carried over verbatim:
+//   * a series is `{kind, name}`; at most 256 series are admitted,
+//   * a histogram series keeps a ring cursor over 128 samples,
+//   * a counter row accumulates deltas, a gauge row replaces its value,
+//   * names must be 1..=128 bytes; anything else is dropped,
+//   * a sample for a series past the cap is dropped, never raised.
+
+@derive(Copy, Eq)
+pub enum MetKind {
+    Counter
+    Gauge
+    Histogram
+}
+
+/// One admitted series. The cursor is the histogram ring position and is
+/// 0 for counters and gauges.
+@derive(Eq)
+pub struct MetSeries {
+    pub kind: MetKind
+    pub name: str
+    pub cursor: u64
+}
+
+/// One flat row: the Blood shape of the Erlang `{Key, Value}` pair. The
+/// Erlang key is `{kind, name}` for counters and gauges and
+/// `{kind, name, cursor}` for histogram samples.
+pub struct MetRow {
+    pub kind: MetKind
+    pub name: str
+    pub cursor: u64
+    pub value: f64
+}
+
+/// The registry: admitted series plus the flat rows `met_list` serves.
+pub struct MetRegistry {
+    pub series: Vec<MetSeries>
+    pub rows: Vec<MetRow>
+}
+
+/// Maximum admitted series (Erlang's `?MAX_SERIES`).
+pub fn met_max_series() -> u64 {
+    256
+}
+
+/// Maximum histogram samples per series (Erlang's `?MAX_SAMPLES`).
+pub fn met_max_samples() -> u64 {
+    128
+}
+
+/// Maximum name length in bytes (Erlang's `byte_size(Name) =< 128`).
+pub fn met_max_name_bytes() -> u64 {
+    128
+}
+
+/// An empty registry.
+pub fn met_new() -> MetRegistry {
+    MetRegistry { series: Vec.new<MetSeries>(), rows: Vec.new<MetRow>() }
+}
+
+/// The Erlang `record/3` name guard: a non-empty name of at most 128 bytes.
+fn met_valid_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= met_max_name_bytes()
+}
+
+/// The kind tag as it appears in a row.
+fn met_kind_name(kind: MetKind) -> str {
+    match kind {
+        MetKind.Counter => "counter",
+        MetKind.Gauge => "gauge",
+        MetKind.Histogram => "histogram",
+    }
+}
+
+/// Index of the series `{kind, name}`, if it is admitted.
+fn met_find_series(reg: MetRegistry, kind: MetKind, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < reg.series.len() {
+        if reg.series[i].kind == kind && reg.series[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The Erlang admission rule: an already admitted series always records,
+/// a new one only while the registry holds fewer than 256 series.
+fn met_series_admits(reg: MetRegistry, kind: MetKind, name: str) -> bool {
+    if met_find_series(reg, kind, name).is_some() {
+        return true
+    }
+    reg.series.len() < met_max_series()
+}
+
+/// The series list with `{kind, name}` admitted when it is new.
+fn met_series_with(reg: MetRegistry, kind: MetKind, name: str) -> Vec<MetSeries> {
+    let out = Vec.new<MetSeries>()
+    let i: u64 = 0
+    while i < reg.series.len() {
+        out.push(MetSeries {
+            kind: reg.series[i].kind,
+            name: reg.series[i].name.clone(),
+            cursor: reg.series[i].cursor,
+        })
+        i += 1
+    }
+    if met_find_series(reg, kind, name).is_none() {
+        out.push(MetSeries { kind: kind, name: name.clone(), cursor: 0 })
+    }
+    out
+}
+
+/// The series list with the cursor of `{kind, name}` moved.
+fn met_series_set_cursor(series: Vec<MetSeries>, kind: MetKind, name: str, cursor: u64) -> Vec<MetSeries> {
+    let out = Vec.new<MetSeries>()
+    let i: u64 = 0
+    while i < series.len() {
+        if series[i].kind == kind && series[i].name == name {
+            out.push(MetSeries { kind: kind, name: name.clone(), cursor: cursor })
+        } else {
+            out.push(MetSeries {
+                kind: series[i].kind,
+                name: series[i].name.clone(),
+                cursor: series[i].cursor,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// The histogram ring position of `{kind, name}`; 0 when it is new.
+fn met_series_cursor(reg: MetRegistry, kind: MetKind, name: str) -> u64 {
+    let i: u64 = 0
+    while i < reg.series.len() {
+        if reg.series[i].kind == kind && reg.series[i].name == name {
+            return reg.clone().series[i].cursor
+        }
+        i += 1
+    }
+    0
+}
+
+/// Index of the row `{kind, name, cursor}`, if it exists.
+fn met_row_index(reg: MetRegistry, kind: MetKind, name: str, cursor: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < reg.rows.len() {
+        if reg.rows[i].kind == kind && reg.rows[i].name == name && reg.rows[i].cursor == cursor {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The value of the row `{kind, name, cursor}`; 0.0 when it is absent.
+fn met_row_value(reg: MetRegistry, kind: MetKind, name: str, cursor: u64) -> f64 {
+    let i: u64 = 0
+    while i < reg.rows.len() {
+        if reg.rows[i].kind == kind && reg.rows[i].name == name && reg.rows[i].cursor == cursor {
+            return reg.clone().rows[i].value
+        }
+        i += 1
+    }
+    0.0
+}
+
+/// The rows with the value of `{kind, name, cursor}` set, appended when the
+/// row is new. Every other row keeps its place, so rows stay in the order
+/// they were first recorded.
+fn met_rows_upsert(reg: MetRegistry, kind: MetKind, name: str, cursor: u64, value: f64) -> Vec<MetRow> {
+    let out = Vec.new<MetRow>()
+    let i: u64 = 0
+    let found = false
+    while i < reg.rows.len() {
+        if reg.rows[i].kind == kind && reg.rows[i].name == name && reg.rows[i].cursor == cursor {
+            out.push(MetRow { kind: kind, name: name.clone(), cursor: cursor, value: value })
+            found = true
+        } else {
+            out.push(MetRow {
+                kind: reg.rows[i].kind,
+                name: reg.rows[i].name.clone(),
+                cursor: reg.rows[i].cursor,
+                value: reg.rows[i].value,
+            })
+        }
+        i += 1
+    }
+    if !found {
+        out.push(MetRow { kind: kind, name: name.clone(), cursor: cursor, value: value })
+    }
+    out
+}
+
+/// Record a counter delta. The row accumulates deltas; the series cursor
+/// stays 0. An invalid name or a series past the cap drops the sample.
+pub fn met_counter(reg: MetRegistry, name: str, delta: i64) -> MetRegistry {
+    if !met_valid_name(name) {
+        return reg.clone()
+    }
+    if !met_series_admits(reg, MetKind.Counter, name) {
+        return reg.clone()
+    }
+    let current = met_row_value(reg, MetKind.Counter, name, 0)
+    let series = met_series_with(reg, MetKind.Counter, name)
+    let rows = met_rows_upsert(reg, MetKind.Counter, name, 0, current + delta.to_f64())
+    MetRegistry { series: series, rows: rows }
+}
+
+/// Record a gauge value. The row replaces its value; the series cursor
+/// stays 0. An invalid name or a series past the cap drops the sample.
+pub fn met_gauge(reg: MetRegistry, name: str, value: f64) -> MetRegistry {
+    if !met_valid_name(name) {
+        return reg.clone()
+    }
+    if !met_series_admits(reg, MetKind.Gauge, name) {
+        return reg.clone()
+    }
+    let series = met_series_with(reg, MetKind.Gauge, name)
+    let rows = met_rows_upsert(reg, MetKind.Gauge, name, 0, value)
+    MetRegistry { series: series, rows: rows }
+}
+
+/// Record a histogram sample. Each sample takes the next ring slot of the
+/// series and the cursor wraps after 128 samples. An invalid name or a
+/// series past the cap drops the sample.
+pub fn met_histogram(reg: MetRegistry, name: str, value: f64) -> MetRegistry {
+    if !met_valid_name(name) {
+        return reg.clone()
+    }
+    if !met_series_admits(reg, MetKind.Histogram, name) {
+        return reg.clone()
+    }
+    let cursor = met_series_cursor(reg, MetKind.Histogram, name)
+    let next_cursor = if cursor + 1 >= met_max_samples() { 0 } else { cursor + 1 }
+    let series = met_series_with(reg, MetKind.Histogram, name)
+    let moved = met_series_set_cursor(series, MetKind.Histogram, name, next_cursor)
+    let rows = met_rows_upsert(reg, MetKind.Histogram, name, cursor, value)
+    MetRegistry { series: moved, rows: rows }
+}
+
+/// The flat rows, in the order they were first recorded (Erlang's
+/// `list_metrics/0`).
+pub fn met_list(reg: MetRegistry) -> Vec<MetRow> {
+    let out = Vec.new<MetRow>()
+    let i: u64 = 0
+    while i < reg.rows.len() {
+        out.push(MetRow {
+            kind: reg.rows[i].kind,
+            name: reg.rows[i].name.clone(),
+            cursor: reg.rows[i].cursor,
+            value: reg.rows[i].value,
+        })
+        i += 1
+    }
+    out
+}
+
+/// The snapshot rows Bankai's `metrics_view.gleam` reads: one string per
+/// row, empty when nothing has been recorded.
+pub fn met_snapshot_rows(reg: MetRegistry) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < reg.rows.len() {
+        out.push(met_format_row(MetRow {
+            kind: reg.rows[i].kind,
+            name: reg.rows[i].name.clone(),
+            cursor: reg.rows[i].cursor,
+            value: reg.rows[i].value,
+        }))
+        i += 1
+    }
+    out
+}
+
+/// Render one row. The Erlang peer prints an Erlang tuple; this prints a
+/// flat row that survives the JSON string boundary Bankai puts it through.
+fn met_format_row(row: MetRow) -> str {
+    let kind = met_kind_name(row.kind)
+    let name = row.name
+    let cursor = row.cursor
+    let value = met_format_value(row.value)
+    if row.kind == MetKind.Histogram {
+        "$kind $name #${cursor} = $value"
+    } else {
+        "$kind $name = $value"
+    }
+}
+
+/// Format a metric value: integral values print without a fraction,
+/// fractional values print with up to six decimals.
+fn met_format_value(value: f64) -> str {
+    let neg = value < 0.0
+    let magnitude = if neg { 0.0 - value } else { value }
+    let scaled_float = magnitude * 1000000.0
+    let scaled = scaled_float.to_i64()
+    let whole_i = scaled / 1000000
+    let fraction_i = scaled - whole_i * 1000000
+    let whole = whole_i.to_u64()
+    let fraction = fraction_i.to_u64()
+    let sign = if neg { "-" } else { "" }
+    if fraction == 0 {
+        "$sign$whole"
+    } else {
+        let frac = met_format_fraction(fraction)
+        "$sign$whole.$frac"
+    }
+}
+
+/// The decimal part of a value, without trailing zeros.
+fn met_format_fraction(fraction: u64) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    let rest = fraction
+    let count: u64 = 6
+    while count > 0 && rest - (rest / 10) * 10 == 0 {
+        rest = rest / 10
+        count = count - 1
+    }
+    let out = ""
+    let value = fraction
+    let place: u64 = 100000
+    let remaining = count
+    while remaining > 0 {
+        let digit = value / place
+        let d = digits[digit]
+        out = "$out$d"
+        value = value - digit * place
+        place = place / 10
+        remaining = remaining - 1
+    }
+    out
+}
+
+test "counter accumulates deltas under one series and one row" {
+    let reg0 = met_new()
+    let reg1 = met_counter(reg0, "requests", 2)
+    let reg2 = met_counter(reg1, "requests", 3)
+    let rows = met_list(reg2)
+    assert rows.len() == 1
+    let snapshot = met_snapshot_rows(reg2)
+    assert snapshot.len() == 1
+    assert snapshot[0] == "counter requests = 5"
+}
+
+test "counter deltas may be negative" {
+    let reg0 = met_new()
+    let reg1 = met_counter(reg0, "errors", -2)
+    let snapshot = met_snapshot_rows(reg1)
+    assert snapshot[0] == "counter errors = -2"
+}
+
+test "gauge replaces the previous value" {
+    let reg0 = met_new()
+    let reg1 = met_gauge(reg0, "queue_depth", 5.0)
+    let reg2 = met_gauge(reg1, "queue_depth", 9.0)
+    let rows = met_list(reg2)
+    assert rows.len() == 1
+    let snapshot = met_snapshot_rows(reg2)
+    assert snapshot[0] == "gauge queue_depth = 9"
+}
+
+test "a counter and a gauge with one name stay distinct series and rows" {
+    let reg0 = met_new()
+    let reg1 = met_counter(reg0, "work", 1)
+    let reg2 = met_gauge(reg1, "work", 4.0)
+    assert met_list(reg2).len() == 2
+    let snapshot = met_snapshot_rows(reg2)
+    assert snapshot[0] == "counter work = 1"
+    assert snapshot[1] == "gauge work = 4"
+}
+
+test "histogram keeps one row per ring slot" {
+    let reg0 = met_new()
+    let reg1 = met_histogram(reg0, "latency", 12.0)
+    let reg2 = met_histogram(reg1, "latency", 20.0)
+    let rows = met_list(reg2)
+    assert rows.len() == 2
+    let snapshot = met_snapshot_rows(reg2)
+    assert snapshot[0] == "histogram latency #0 = 12"
+    assert snapshot[1] == "histogram latency #1 = 20"
+}
+
+test "histogram ring wraps after 128 samples" {
+    let reg0 = met_new()
+    let reg = reg0
+    let i: u64 = 0
+    while i < 128 {
+        reg = met_histogram(reg, "latency", i.to_f64())
+        i += 1
+    }
+    assert met_list(reg).len() == 128
+    let reg1 = met_histogram(reg, "latency", 999.0)
+    assert met_list(reg1).len() == 128
+    let snapshot = met_snapshot_rows(reg1)
+    assert snapshot[0] == "histogram latency #0 = 999"
+}
+
+test "invalid names are dropped" {
+    let reg0 = met_new()
+    let long = ""
+    let i: u64 = 0
+    while i < 129 {
+        long = "${long}x"
+        i += 1
+    }
+    let reg1 = met_counter(reg0, "", 1)
+    let reg2 = met_counter(reg1, long, 1)
+    let reg3 = met_gauge(reg2, "", 1.0)
+    let reg4 = met_histogram(reg3, long, 1.0)
+    assert met_list(reg4).len() == 0
+    assert met_snapshot_rows(reg4).len() == 0
+}
+
+test "a name of exactly 128 bytes is admitted" {
+    let reg0 = met_new()
+    let name = ""
+    let i: u64 = 0
+    while i < 128 {
+        name = "${name}x"
+        i += 1
+    }
+    let reg1 = met_counter(reg0, name, 1)
+    assert met_list(reg1).len() == 1
+}
+
+test "the series cap drops new series past 256" {
+    let reg0 = met_new()
+    let reg = reg0
+    let i: u64 = 0
+    while i < 256 {
+        let name = "series_$i"
+        reg = met_counter(reg, name, 1)
+        i += 1
+    }
+    assert met_list(reg).len() == 256
+    let reg1 = met_counter(reg, "one_too_many", 1)
+    assert met_list(reg1).len() == 256
+    let reg2 = met_counter(reg1, "series_0", 5)
+    let snapshot = met_snapshot_rows(reg2)
+    assert snapshot[0] == "counter series_0 = 6"
+}
+
+test "fractional values keep their decimals" {
+    let reg0 = met_new()
+    let reg1 = met_gauge(reg0, "temp", 0.5)
+    let reg2 = met_gauge(reg1, "ratio", 2.25)
+    let snapshot = met_snapshot_rows(reg2)
+    assert snapshot[0] == "gauge temp = 0.5"
+    assert snapshot[1] == "gauge ratio = 2.25"
+}
+
+test "an empty registry serves an empty snapshot" {
+    let reg0 = met_new()
+    assert met_list(reg0).len() == 0
+    assert met_snapshot_rows(reg0).len() == 0
+}

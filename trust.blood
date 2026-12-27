@@ -1,0 +1,694 @@
+// Transpiled from /Users/moe/gleamunison/src/gleamunison/trust.gleam
+//
+// This module owns ONE decision: does this evidence count, right now? A
+// signature is necessary but not sufficient — the key that made it must be
+// inside its validity window, must not be revoked, and the attestation itself
+// must not be older than the policy allows. evidence.blood owns the record and
+// the HMAC; believing it is this module's job, and nobody else's.
+//
+// Deliberate divergences from the Gleam original, each one because the Blood
+// side either lacks the dependency or makes a failure unreachable:
+//   * No StorageAdapter, no `Snapshot`, no `evidence.snapshot`/`from_snapshot`.
+//     The Gleam `verified`/`admits` read a store and returned
+//     `EvidenceReadFailed`/`NoRecord`/`NoPassingVerdict` for what a read can
+//     fail with. bloodunison.store keys refs by name (see evidence.blood) and
+//     there is no all-chunks enumeration to scan, so selection happens over a
+//     corpus the caller already holds: `select_passing` is the record-selection
+//     seam, `verified_at` the decision seam. An empty corpus therefore ADMITS
+//     (vacuously, as it does in Gleam's list-shaped entry): the refusal that
+//     used to distinguish "never attested" from "attested but refused" had to
+//     go with the adapter. Callers who require an attestation to exist test
+//     `passing_records(...).len() > 0` — pinned in the corpus test below.
+//   * `production_policy` is not ported. It read GLEAMUNISON_EVIDENCE_* through
+//     gleamunison.config plus `evidence.production_signer`, and neither lane
+//     exists on the Blood side yet (evidence.blood declines the same env
+//     reader). A half-ported capability reader is worse than none; callers
+//     build `require_keys` from their own key source.
+//   * `TrustRefusal.SignatureComputationFailed` is not ported: `evidence.sign`
+//     is total here (std.crypto.hmac_sha256 cannot fail), so the case has no
+//     constructor. A refusal the decision can never produce is a fiction a
+//     caller would write dead code for.
+//   * No clock: gleamunison.datetime has no Blood counterpart, so the
+//     explicit-time entries are the only entries — `admit_at`, `verified_at`,
+//     `admits_at`. Callers pass the wall clock (e.g. `std.time.now_ms() / 1000`)
+//     or a fixture; nothing here reads time, which also retires the Gleam
+//     `verified_at` "nothing else in src calls this" KEEP note.
+namespace bloodunison
+
+/// No expiry: an `Active` key with `until = never` is valid until revoked.
+/// i64 max, so any real timestamp falls inside the window.
+pub const never: i64 = 9223372036854775807
+
+@derive(Copy, Eq)
+pub enum KeyState {
+    // Valid for `since <= ts < until` (a half-open window, so a rotation at T
+    // can hand `until = T` to the old key and `since = T` to the new one
+    // without a gap or a double-credit). A rotation OVERLAP is two Active
+    // entries: old with `until = T + w`, new with `since = T - w`.
+    Active(i64, i64)
+    // Permanently untrusted, regardless of timestamps.
+    Revoked
+}
+
+/// A signer plus the state its key is in. The `Signer` carries the secret:
+/// admission recomputes the record's signature, so a policy entry is a key, not
+/// just a name.
+pub struct TrustedKey {
+    pub signer: Signer
+    pub state: KeyState
+}
+
+/// Why a record was not believed. Named per decision, so an operator can act on
+/// the reason: an expired key is rotated, a mismatch is an incident.
+pub enum TrustRefusal {
+    // No policy entry claims this signer id.
+    UnknownSigner(str)
+    // An entry exists and is revoked: permanent, timestamp-independent.
+    KeyRevoked(str)
+    // ts < since.
+    KeyNotYetValid(str, i64)
+    // ts >= until.
+    KeyExpired(str, i64)
+    // The key is admitted but the signature does not match what that key would
+    // have produced.
+    SignatureMismatch(str)
+    // A record that claims a signer and carries no signature (or vice versa).
+    UnsignedRecord
+    // older than the policy's maximum attestation age.
+    AttestationTooOld(str, i64, i64)
+}
+
+/// How evidence is judged. `keys` are consulted in list order and the FIRST
+/// entry claiming an id wins (Gleam's `list.find` semantics, kept so a rotation
+/// list is ordered deliberately: put the key you want records judged against
+/// first). `max_age_secs` 0 means no attestation age limit.
+pub struct TrustPolicy {
+    pub keys: Vec<TrustedKey>
+    pub max_age_secs: i64
+}
+
+/// Keys only, no attestation age limit (Gleam's `policy/1`).
+pub fn policy(move keys: Vec<TrustedKey>) -> TrustPolicy {
+    TrustPolicy { keys: keys, max_age_secs: 0 }
+}
+
+/// The production shape: a key set plus the maximum attestation age in seconds
+/// (0 = no limit). Gleam spelled this as the `RequireKeys` variant constructor;
+/// with one policy shape there is no variant to name, so the intent lives here.
+pub fn require_keys(move keys: Vec<TrustedKey>, max_age_secs: i64) -> TrustPolicy {
+    TrustPolicy { keys: keys, max_age_secs: max_age_secs }
+}
+
+/// A usable key from `since` until `until` (exclusive).
+pub fn active(move signer: Signer, since: i64, until: i64) -> TrustedKey {
+    TrustedKey { signer: signer, state: KeyState.Active(since, until) }
+}
+
+/// A permanently untrusted key.
+pub fn revoked(move signer: Signer) -> TrustedKey {
+    TrustedKey { signer: signer, state: KeyState.Revoked }
+}
+
+/// The pure key-state decision: does a signer's key, in its current state,
+/// admit a timestamp? No signature, no freshness, just the window. Kept public
+/// for downstream consumers deciding on bare key state — in Gleam that is
+/// bankai's replica-author admission, which calls it at
+/// bankai/src/bankai/sync/trust.gleam:33 and :84. bk-d007's "zero external
+/// callers" premise was false and privatizing it broke that build (bk-7a68), so
+/// this stays public on the Blood side too.
+pub fn keys_admit(keys: [TrustedKey], signer_id: str, ts: i64) -> Result<TrustedKey, TrustRefusal> {
+    let idx = index_of_signer(keys, signer_id)
+    if idx < 0 {
+        .Err(TrustRefusal.UnknownSigner(signer_id.clone()))
+    } else {
+        let at = idx.to_u64()
+        match keys[at].state {
+            KeyState.Revoked => .Err(TrustRefusal.KeyRevoked(signer_id.clone())),
+            KeyState.Active(since, until) => if ts < since {
+                .Err(TrustRefusal.KeyNotYetValid(signer_id.clone(), since))
+            } else if ts >= until {
+                .Err(TrustRefusal.KeyExpired(signer_id.clone(), until))
+            } else {
+                .Ok(keys[at].clone())
+            }
+        }
+    }
+}
+
+/// The position of the first entry claiming `signer_id`, or -1. First match, as
+/// in Gleam's `list.find`.
+priv fn index_of_signer(keys: [TrustedKey], signer_id: str) -> i64 {
+    let n = keys.len()
+    let found: i64 = -1
+    let i: u64 = 0
+    while i < n && found < 0 {
+        if keys[i].signer.id == signer_id {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// Full admission at an explicit time: the record must be signed, young enough,
+/// inside an admitted key's window, and carry the signature that key would have
+/// produced. Order is deliberate — cheap well-formedness, then freshness, then
+/// the window, then the digest — because the first refusal an operator sees
+/// should be the one they can act on first.
+pub fn admit_at(pol: TrustPolicy, move e: Evidence, now: i64) -> Result<Evidence, TrustRefusal> {
+    if e.signer.is_empty() || e.signature.is_empty() {
+        .Err(TrustRefusal.UnsignedRecord)
+    } else if fresh(e, pol.max_age_secs, now) is .Some(refusal) {
+        .Err(refusal)
+    } else {
+        match keys_admit(pol.keys.view_of(), e.signer, e.ts) {
+            .Err(refusal) => .Err(refusal),
+            .Ok(key) => if signature_matches(e, key) {
+                .Ok(e)
+            } else {
+                .Err(TrustRefusal.SignatureMismatch(e.signer.clone()))
+            }
+        }
+    }
+}
+
+/// The recomputation, in one place: the record is re-signed with the admitted
+/// key and the stored hex compared without a length shortcut.
+priv fn signature_matches(e: Evidence, key: TrustedKey) -> bool {
+    let expected = sign(key.signer, e.subject, e.kind, e.verdict, e.payload, e.ts)
+    secure_compare_hex(e.signature, expected.signature)
+}
+
+/// Is the record young enough? `.None` means fresh; 0 means no limit.
+priv fn fresh(e: Evidence, max_age_secs: i64, now: i64) -> Option<TrustRefusal> {
+    if max_age_secs == 0 {
+        .None
+    } else if now - e.ts > max_age_secs {
+        .Some(TrustRefusal.AttestationTooOld(kind_name(e.kind), e.ts, max_age_secs))
+    } else {
+        .None
+    }
+}
+
+/// Is there evidence of this kind for this subject that the policy admits, at
+/// `now`? `.None` is the answer "yes"; `.Some(refusal)` says why not — "expired
+/// key" and "signature mismatch" are different facts and an operator acts on
+/// them differently. An empty candidate set admits vacuously (see the header:
+/// the `NoRecord`/`NoPassingVerdict` refusals left with the storage lane).
+pub fn verified_at(corpus: [Evidence], subject: str, kind: Kind, pol: TrustPolicy, now: i64) -> Option<TrustRefusal> {
+    first_admitted(select_passing(corpus, subject, kind, default_verdicts()), pol, now)
+}
+
+/// Bool form for callers that only branch on the answer. Gate paths use
+/// `verified_at` so they can report the refusal.
+pub fn admits_at(corpus: [Evidence], subject: str, kind: Kind, pol: TrustPolicy, now: i64) -> bool {
+    verified_at(corpus, subject, kind, pol, now).is_none()
+}
+
+/// The candidates for one subject and kind, newest first, verdicts accepted.
+/// Selection is here so the decision below has one input to reason about.
+pub fn select_passing(corpus: [Evidence], subject: str, kind: Kind, move verdicts: Vec<str>) -> Vec<Evidence> {
+    let out = Vec.new<Evidence>()
+    let n = corpus.len()
+    let i: u64 = 0
+    while i < n {
+        if corpus[i].subject == subject && corpus[i].kind == kind {
+            if mentions(verdicts.view_of(), corpus[i].verdict) {
+                out.push(corpus[i].clone())
+            }
+        }
+        i += 1
+    }
+    sort_newest_first(out)
+}
+
+/// `select_passing` with the gate verdicts ("pass", "approved").
+pub fn passing_records(corpus: [Evidence], subject: str, kind: Kind) -> Vec<Evidence> {
+    select_passing(corpus, subject, kind, default_verdicts())
+}
+
+pub fn default_verdicts() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("pass")
+    out.push("approved")
+    out
+}
+
+priv fn mentions(needle: [str], v: str) -> bool {
+    let n = needle.len()
+    let found = false
+    let i: u64 = 0
+    while i < n && found == false {
+        if needle[i] == v {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// Newest first. The comparator spells out the reversed timestamp order so the
+/// intent is readable at the call site, not buried in `int.compare` argument
+/// order.
+/// Newest first, in place. Takes the vector by `move` (ownership) rather than
+/// `mut` (a mutable borrow) because it hands the same vector back: a borrowed
+/// parameter cannot be returned as an owned value.
+priv fn sort_newest_first(move items: Vec<Evidence>) -> Vec<Evidence> {
+    items.sort_by(newest_first)
+    items
+}
+
+priv fn newest_first(a: Evidence, b: Evidence) -> Ordering {
+    if b.ts < a.ts {
+        .Less
+    } else if b.ts > a.ts {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// The first record, newest first, that the policy admits decides the answer;
+/// if none is admitted, the FIRST refusal is reported. That is why a rotation
+/// overlap works: the newest record can be refused by the key at the head of
+/// the list while an older record of the same kind is still a candidate.
+priv fn first_admitted(candidates: Vec<Evidence>, pol: TrustPolicy, now: i64) -> Option<TrustRefusal> {
+    if candidates.len() == 0 {
+        .None
+    } else {
+        // Cloned because `admit_at` hands back the record it accepted; this
+        // decision only wants the verdict.
+        match admit_at(pol, candidates[0].clone(), now) {
+            .Ok(_) => .None,
+            .Err(refusal) => if later_admitted(candidates.view_of(), pol, now) {
+                .None
+            } else {
+                .Some(refusal)
+            }
+        }
+    }
+}
+
+/// The rotation fallback proper: the older records are still candidates, so the
+/// head's refusal is only the answer when nothing behind it is admitted.
+priv fn later_admitted(candidates: [Evidence], pol: TrustPolicy, now: i64) -> bool {
+    let n = candidates.len()
+    let found = false
+    let i: u64 = 1
+    while i < n && found == false {
+        let verdict = admit_at(pol, candidates[i].clone(), now)
+        if verdict.is_ok() {
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+/// A stable machine-readable name. Exit codes tell a script what happened; this
+/// tells a human why, and both come from the same decision.
+pub fn trust_refusal_name(refusal: TrustRefusal) -> str {
+    match refusal {
+        TrustRefusal.UnknownSigner(id) => "unknown_signer:$id",
+        TrustRefusal.KeyRevoked(id) => "key_revoked:$id",
+        TrustRefusal.KeyNotYetValid(id, _) => "key_not_yet_valid:$id",
+        TrustRefusal.KeyExpired(id, _) => "key_expired:$id",
+        TrustRefusal.SignatureMismatch(id) => "signature_mismatch:$id",
+        TrustRefusal.UnsignedRecord => "unsigned_record",
+        TrustRefusal.AttestationTooOld(kind, _, _) => "attestation_too_old:$kind"
+    }
+}
+
+/// A process exit status for this refusal, so a script can branch without
+/// parsing `refusal_name`.
+///
+/// FROZEN PER BUILD, not across builds. These are one integer each on an
+/// unlabeled enum, and an enum variant inserted before another silently shifts
+/// every later code: the source has no `as i64` discriminant to pin them to and
+/// no mechanical check catches a shift. 0 is reserved for admitted, so codes
+/// start at 1; anything beyond the table is a caller bug rather than a refusal.
+pub fn trust_refusal_code(refusal: TrustRefusal) -> u64 {
+    match refusal {
+        TrustRefusal.UnknownSigner(_) => 1,
+        TrustRefusal.KeyRevoked(_) => 2,
+        TrustRefusal.KeyNotYetValid(_, _) => 3,
+        TrustRefusal.KeyExpired(_, _) => 4,
+        TrustRefusal.SignatureMismatch(_) => 5,
+        TrustRefusal.UnsignedRecord => 6,
+        TrustRefusal.AttestationTooOld(_, _, _) => 7
+    }
+}
+
+/// What the policy actually enforces, for a report an operator can read. The
+/// secret never appears here: only ids and windows.
+pub fn describe_policy(pol: TrustPolicy) -> str {
+    let keys_text = describe_keys(pol.keys.view_of())
+    let age_text = if pol.max_age_secs == 0 {
+        "no attestation age limit"
+    } else {
+        "max attestation age ${pol.max_age_secs}s"
+    }
+    "$keys_text; $age_text"
+}
+
+priv fn describe_keys(keys: [TrustedKey]) -> str {
+    let n = keys.len()
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            out = "$out; "
+        }
+        out = "$out${describe_key(keys[i])}"
+        i += 1
+    }
+    out
+}
+
+priv fn describe_key(key: TrustedKey) -> str {
+    match key.state {
+        KeyState.Revoked => "${key.signer.id}: revoked",
+        KeyState.Active(since, until) => if until == never {
+            "${key.signer.id}: active since $since, no expiry"
+        } else {
+            "${key.signer.id}: active $since..$until"
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fixtures
+
+priv fn key_vec(move k: TrustedKey) -> Vec<TrustedKey> {
+    let out = Vec.new<TrustedKey>()
+    out.push(k)
+    out
+}
+
+priv fn key_pair(move a: TrustedKey, move b: TrustedKey) -> Vec<TrustedKey> {
+    let out = Vec.new<TrustedKey>()
+    out.push(a)
+    out.push(b)
+    out
+}
+
+/// A key the window never constrains, so a test can isolate the signature and
+/// freshness decisions from the window.
+priv fn open_key() -> Vec<TrustedKey> {
+    key_vec(active(new_signer("ci", "k"), 0, never))
+}
+
+priv fn record(move signer: Signer, move subject: str, move kind: Kind, move verdict: str, ts: i64) -> Evidence {
+    sign(signer, subject, kind, verdict, "ok", ts)
+}
+
+priv fn passing(ts: i64) -> Evidence {
+    record(new_signer("ci", "k"), "abc", Kind.Test, "pass", ts)
+}
+
+priv fn single(move e: Evidence) -> Vec<Evidence> {
+    let out = Vec.new<Evidence>()
+    out.push(e)
+    out
+}
+
+priv fn pair(move a: Evidence, move b: Evidence) -> Vec<Evidence> {
+    let out = Vec.new<Evidence>()
+    out.push(a)
+    out.push(b)
+    out
+}
+
+/// A key decision as text, so the assertion names the refusal instead of
+/// depending on `Result<TrustedKey, _>` being comparable (Signer is not Eq).
+priv fn key_text(r: Result<TrustedKey, TrustRefusal>) -> str {
+    match r {
+        .Ok(_) => "admitted",
+        .Err(refusal) => trust_refusal_name(refusal)
+    }
+}
+
+priv fn admit_text(r: Result<Evidence, TrustRefusal>) -> str {
+    match r {
+        .Ok(_) => "admitted",
+        .Err(refusal) => trust_refusal_name(refusal)
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+test "never is the unbounded expiry a live key gets" {
+    assert never == 9223372036854775807
+    // Any real timestamp is inside an open window, and the edge is exclusive.
+    let keys = open_key()
+    assert key_text(keys_admit(keys.view_of(), "ci", never - 1)) == "admitted"
+    assert key_text(keys_admit(keys.view_of(), "ci", never)) == "key_expired:ci"
+}
+
+test "keys_admit reports every window state distinctly" {
+    let keys = key_vec(active(new_signer("ci", "k"), 1000, 2000))
+    assert key_text(keys_admit(keys.view_of(), "ghost", 1500)) == "unknown_signer:ghost"
+    assert key_text(keys_admit(keys.view_of(), "ci", 999)) == "key_not_yet_valid:ci"
+    // `since` is inclusive, `until` exclusive: a rotation at T never leaves a
+    // second where neither key admits.
+    assert key_text(keys_admit(keys.view_of(), "ci", 1000)) == "admitted"
+    assert key_text(keys_admit(keys.view_of(), "ci", 1999)) == "admitted"
+    assert key_text(keys_admit(keys.view_of(), "ci", 2000)) == "key_expired:ci"
+    assert key_text(keys_admit(keys.view_of(), "ci", 5000)) == "key_expired:ci"
+    // Revocation ignores the window entirely.
+    let dead = key_vec(revoked(new_signer("ci", "k")))
+    assert key_text(keys_admit(dead.view_of(), "ci", 1500)) == "key_revoked:ci"
+    assert key_text(keys_admit(dead.view_of(), "ci", 0)) == "key_revoked:ci"
+    assert key_text(keys_admit(Vec.new<TrustedKey>().view_of(), "ci", 1500)) == "unknown_signer:ci"
+}
+
+test "the head of the key list wins, so a revoked entry retires the id" {
+    // Both entries claim "ci"; admission consults the first, exactly as Gleam's
+    // list.find does. Ordering a rotation list is therefore part of the policy.
+    let order = key_pair(revoked(new_signer("ci", "k")), active(new_signer("ci", "k"), 0, never))
+    assert key_text(keys_admit(order.view_of(), "ci", 1500)) == "key_revoked:ci"
+    let reverse = key_pair(active(new_signer("ci", "k"), 0, never), revoked(new_signer("ci", "k")))
+    assert key_text(keys_admit(reverse.view_of(), "ci", 1500)) == "admitted"
+}
+
+test "admit recomputes the signature against the key it admitted" {
+    let signed = passing(1700000000)
+    // Right id, right secret, open window: admitted, and the same record back.
+    assert admit_text(admit_at(policy(open_key()), passing(1700000000), 1700000010)) == "admitted"
+    assert signed.signature.len() == 64
+    // Right id, wrong key: the signature was not made by who it claims.
+    let impostor = key_vec(active(new_signer("ci", "other"), 0, never))
+    assert admit_text(admit_at(policy(impostor), passing(1700000000), 1700000010)) == "signature_mismatch:ci"
+    // The window is judged on the record's ts, never on `now`.
+    let later = key_vec(active(new_signer("ci", "k"), 1700000001, never))
+    assert admit_text(admit_at(policy(later), passing(1700000000), 1700000010)) == "key_not_yet_valid:ci"
+    let expired = key_vec(active(new_signer("ci", "k"), 0, 1700000000))
+    assert admit_text(admit_at(policy(expired), passing(1700000000), 1700000010)) == "key_expired:ci"
+    // No entry for the signer at all.
+    let nobody = key_vec(active(new_signer("bot", "k"), 0, never))
+    assert admit_text(admit_at(policy(nobody), passing(1700000000), 1700000010)) == "unknown_signer:ci"
+    assert admit_text(admit_at(policy(Vec.new<TrustedKey>()), passing(1700000000), 1700000010)) == "unknown_signer:ci"
+}
+
+test "a record with no signature or no signer is refused, never trusted" {
+    let blank = Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000000
+        signer: "ci"
+        signature: ""
+    }
+    assert admit_text(admit_at(policy(open_key()), blank, 1700000010)) == "unsigned_record"
+    // A signature with no signer is equally unattributable.
+    let anon = Evidence {
+        subject: "abc"
+        kind: Kind.Test
+        verdict: "pass"
+        payload: "ok"
+        ts: 1700000000
+        signer: ""
+        signature: "ff"
+    }
+    assert admit_text(admit_at(policy(open_key()), anon.clone(), 1700000010)) == "unsigned_record"
+    // Well-formedness is checked before the age limit and before the key list,
+    // so an unsigned record cannot be laundered by an empty policy.
+    assert admit_text(admit_at(require_keys(Vec.new<TrustedKey>(), 0), anon, 1700009999)) == "unsigned_record"
+}
+
+test "max_age_secs bounds the attestation's age and 0 removes the bound" {
+    // 0 is the Gleam `policy/1` default: an old store keeps verifying.
+    assert admit_text(admit_at(policy(open_key()), passing(1000), 999999999)) == "admitted"
+    let bounded = require_keys(open_key(), 100)
+    assert admit_text(admit_at(bounded, passing(1000), 1100)) == "admitted"
+    assert admit_text(admit_at(bounded, passing(1000), 1101)) == "attestation_too_old:test"
+    // The label carries the kind, which is the half an operator acts on.
+    let io = record(new_signer("ci", "k"), "abc", Kind.Io, "pass", 1000)
+    assert admit_text(admit_at(bounded, io, 1101)) == "attestation_too_old:io"
+    // Freshness is judged before the key list, so an old record under a revoked
+    // key reports the age: rotating the key would not have saved it either.
+    let dead = require_keys(key_vec(revoked(new_signer("ci", "k"))), 10)
+    assert admit_text(admit_at(dead, passing(1000), 2000)) == "attestation_too_old:test"
+    assert admit_text(admit_at(dead, passing(1000), 1001)) == "key_revoked:ci"
+    // `now` before `ts` is not "too old": age is now - ts, never its absolute.
+    assert admit_text(admit_at(bounded, passing(1000), 900)) == "admitted"
+}
+
+test "policy leaves the age limit open and require_keys sets it" {
+    let p = policy(open_key())
+    assert p.max_age_secs == 0
+    assert p.keys.len() == 1
+    assert p.keys[0].state == KeyState.Active(0, never)
+    assert p.keys[0].signer.id == "ci"
+    let q = require_keys(open_key(), 60)
+    assert q.max_age_secs == 60
+    assert q.keys.len() == 1
+    // Revocation is a state, not a window: no timestamp makes it Active again.
+    let r = revoked(new_signer("bot", "k"))
+    assert r.state == KeyState.Revoked
+    assert r.signer.id == "bot"
+}
+
+test "select_passing filters by subject, kind and verdict, newest first" {
+    let corpus = Vec.new<Evidence>()
+    corpus.push(passing(1000))
+    corpus.push(record(new_signer("ci", "k"), "abc", Kind.Test, "fail", 1010))
+    corpus.push(record(new_signer("ci", "k"), "abc", Kind.Io, "approved", 1020))
+    corpus.push(record(new_signer("ci", "k"), "other", Kind.Test, "pass", 1030))
+    corpus.push(record(new_signer("ci", "k"), "abc", Kind.Review, "approved", 999))
+    corpus.push(record(new_signer("ci", "k"), "abc", Kind.Test, "unknown", 1040))
+    let tests = select_passing(corpus.view_of(), "abc", Kind.Test, default_verdicts())
+    assert tests.len() == 1
+    assert tests[0].ts == 1000
+    assert tests[0].subject == "abc"
+    // The other two axes constrain the same way.
+    assert select_passing(corpus.view_of(), "abc", Kind.Io, default_verdicts())[0].ts == 1020
+    assert select_passing(corpus.view_of(), "other", Kind.Test, default_verdicts())[0].ts == 1030
+    assert select_passing(corpus.view_of(), "abc", Kind.Review, default_verdicts())[0].ts == 999
+    // A verdict outside the accepted set is excluded however recent it is.
+    assert select_passing(corpus.view_of(), "abc", Kind.Test, Vec.new<str>()).len() == 0
+    assert passing_records(corpus.view_of(), "abc", Kind.Test)[0].ts == 1000
+    // Newest first, so a rotation fallback walks oldest-ward deliberately.
+    let unordered = pair(passing(1000), passing(2000))
+    let ordered = select_passing(unordered.view_of(), "abc", Kind.Test, default_verdicts())
+    assert ordered.len() == 2
+    assert ordered[0].ts == 2000
+    assert ordered[1].ts == 1000
+}
+
+test "a rotation overlap admits an older record the head key cannot" {
+    // Records newest first: @2500 and @1000. The key list is old(0..2000) then
+    // new(2000..never), both the same signer and secret. The head key expired
+    // for @2500, so the decision falls through to @1000, which it admits.
+    let corpus = pair(passing(2500), passing(1000))
+    let overlap = key_pair(
+        active(new_signer("ci", "k"), 0, 2000),
+        active(new_signer("ci", "k"), 2000, never)
+    )
+    assert verified_text(verified_at(corpus.view_of(), "abc", Kind.Test, policy(overlap), 2600)) == "admitted"
+    assert admits_at(corpus.view_of(), "abc", Kind.Test, policy(open_key()), 2600)
+    // With only the new key the older record is not yet valid: that gap is
+    // exactly what the overlap entry exists to close.
+    let older = single(passing(1000))
+    let new_only = key_vec(active(new_signer("ci", "k"), 2000, never))
+    assert verified_text(verified_at(older.view_of(), "abc", Kind.Test, policy(new_only.clone()), 2600)) == "key_not_yet_valid:ci"
+    assert admits_at(older.view_of(), "abc", Kind.Test, policy(new_only), 2600) == false
+}
+
+test "when nothing is admitted the newest refusal is the one reported" {
+    // Both records fall outside the only key's window; the newest one decides
+    // what the operator reads.
+    let corpus = pair(passing(3000), passing(1000))
+    let closed = key_vec(active(new_signer("ci", "k"), 1500, 2000))
+    assert verified_text(verified_at(corpus.view_of(), "abc", Kind.Test, policy(closed), 4000)) == "key_expired:ci"
+    // Signed by another key: a mismatch, and it is reported even though the
+    // window and the age are both fine.
+    let forged = single(record(new_signer("ci", "wrong"), "abc", Kind.Test, "pass", 1000))
+    assert verified_text(verified_at(forged.view_of(), "abc", Kind.Test, policy(open_key()), 1001)) == "signature_mismatch:ci"
+    // One good record among refused ones is enough: the kind is covered.
+    let mixed = Vec.new<Evidence>()
+    mixed.push(record(new_signer("ci", "wrong"), "abc", Kind.Test, "pass", 1500))
+    mixed.push(passing(1000))
+    assert verified_text(verified_at(mixed.view_of(), "abc", Kind.Test, policy(open_key()), 1600)) == "admitted"
+}
+
+test "an empty candidate set admits, so existence is asked separately" {
+    // The adapter lane used to answer "never attested" with its own refusal.
+    // With no snapshot to read, `verified_at` admits vacuously and
+    // `passing_records` is the existence question. Both halves are pinned so
+    // the split is deliberate instead of a silent widening.
+    let corpus = single(passing(1000))
+    let pol = policy(open_key())
+    assert verified_text(verified_at(corpus.view_of(), "abc", Kind.PropertyCheck, pol, 1001)) == "admitted"
+    assert passing_records(corpus.view_of(), "abc", Kind.PropertyCheck).len() == 0
+    assert verified_text(verified_at(corpus.view_of(), "other", Kind.Test, pol, 1001)) == "admitted"
+    assert passing_records(corpus.view_of(), "other", Kind.Test).len() == 0
+    assert verified_at(Vec.new<Evidence>().view_of(), "abc", Kind.Test, pol, 1001).is_none()
+    // The pair is what a gate needs: attested AND believed.
+    assert passing_records(corpus.view_of(), "abc", Kind.Test).len() > 0
+    assert admits_at(corpus.view_of(), "abc", Kind.Test, pol, 1001)
+}
+
+test "trust_refusal_name labels and trust_refusal_code pin every decision" {
+    assert trust_refusal_name(TrustRefusal.UnknownSigner("ci")) == "unknown_signer:ci"
+    assert trust_refusal_name(TrustRefusal.KeyRevoked("ci")) == "key_revoked:ci"
+    assert trust_refusal_name(TrustRefusal.KeyNotYetValid("ci", 1000)) == "key_not_yet_valid:ci"
+    assert trust_refusal_name(TrustRefusal.KeyExpired("ci", 2000)) == "key_expired:ci"
+    assert trust_refusal_name(TrustRefusal.SignatureMismatch("ci")) == "signature_mismatch:ci"
+    assert trust_refusal_name(TrustRefusal.UnsignedRecord) == "unsigned_record"
+    assert trust_refusal_name(TrustRefusal.AttestationTooOld("io", 1, 2)) == "attestation_too_old:io"
+    // Codes are frozen for this build, 0 reserved for admitted.
+    assert trust_refusal_code(TrustRefusal.UnknownSigner("ci")) == 1
+    assert trust_refusal_code(TrustRefusal.KeyRevoked("ci")) == 2
+    assert trust_refusal_code(TrustRefusal.KeyNotYetValid("ci", 1000)) == 3
+    assert trust_refusal_code(TrustRefusal.KeyExpired("ci", 2000)) == 4
+    assert trust_refusal_code(TrustRefusal.SignatureMismatch("ci")) == 5
+    assert trust_refusal_code(TrustRefusal.UnsignedRecord) == 6
+    assert trust_refusal_code(TrustRefusal.AttestationTooOld("io", 1, 2)) == 7
+    // Distinct labels and distinct codes, because the name feeds a report and
+    // the number feeds a script: neither may collapse two decisions into one.
+    let names = Vec.new<str>()
+    names.push(trust_refusal_name(TrustRefusal.UnknownSigner("ci")))
+    names.push(trust_refusal_name(TrustRefusal.KeyRevoked("ci")))
+    names.push(trust_refusal_name(TrustRefusal.KeyNotYetValid("ci", 1)))
+    names.push(trust_refusal_name(TrustRefusal.KeyExpired("ci", 1)))
+    names.push(trust_refusal_name(TrustRefusal.SignatureMismatch("ci")))
+    names.push(trust_refusal_name(TrustRefusal.UnsignedRecord))
+    names.push(trust_refusal_name(TrustRefusal.AttestationTooOld("test", 1, 2)))
+    assert names.len() == 7
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < names.len() {
+        j = i + 1
+        while j < names.len() {
+            assert names[i] != names[j]
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "describe reports windows and limits, never a secret" {
+    let keys = key_pair(
+        active(new_signer("ci", "s3cr3t"), 1000, never),
+        revoked(new_signer("bot", "k2"))
+    )
+    let pol = require_keys(keys, 0)
+    assert describe_policy(pol) == "ci: active since 1000, no expiry; bot: revoked; no attestation age limit"
+    let bounded = require_keys(key_vec(active(new_signer("ci", "s3cr3t"), 1000, 2000)), 90)
+    assert describe_policy(bounded) == "ci: active 1000..2000; max attestation age 90s"
+    assert describe_policy(bounded).contains("s3cr3t") == false
+    assert describe_policy(bounded).contains("k2") == false
+    // The empty policy is what every record is refused by; the report says so.
+    assert describe_policy(policy(Vec.new<TrustedKey>())) == "; no attestation age limit"
+    assert admit_text(admit_at(policy(Vec.new<TrustedKey>()), passing(1000), 1001)) == "unknown_signer:ci"
+}
+
+/// A store decision as text, so an assertion names the refusal rather than
+/// depending on Option<TrustRefusal> being comparable.
+priv fn verified_text(r: Option<TrustRefusal>) -> str {
+    match r {
+        .None => "admitted",
+        .Some(refusal) => trust_refusal_name(refusal)
+    }
+}

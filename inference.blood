@@ -1,0 +1,404 @@
+namespace bloodunison
+
+/// Hindley-Milner type inference, ability argument checking, and requirement
+/// collection ported from gleamunison/{inference,ability_inference,types}.gleam.
+@derive(Eq)
+pub struct OperationType {
+    pub inputs: Vec<Type>
+    pub output: Type
+}
+
+@derive(Eq)
+pub enum ComputedType {
+    CTTerm(Type)
+    CTAbility(Vec<OperationType>)
+}
+
+@derive(Eq)
+pub struct CacheEntry {
+    pub def_ref: DefinitionRef
+    pub computed: ComputedType
+}
+
+@derive(Eq)
+pub struct TypeCache {
+    pub entries: Vec<CacheEntry>
+}
+
+pub fn empty_type_cache() -> TypeCache {
+    TypeCache { entries: Vec.new<CacheEntry>() }
+}
+
+pub fn TypeCache.put_term(mut cache: TypeCache, r: DefinitionRef, typ: Type) {
+    cache.entries.push(CacheEntry { def_ref: r, computed: ComputedType.CTTerm(typ.clone()) })
+}
+
+pub fn TypeCache.put_ability(mut cache: TypeCache, r: DefinitionRef, ops: Vec<OperationType>) {
+    cache.entries.push(CacheEntry { def_ref: r, computed: ComputedType.CTAbility(ops.clone()) })
+}
+
+pub fn TypeCache.lookup(cache: TypeCache, r: DefinitionRef) -> Option<ComputedType> {
+    let i = cache.entries.len()
+    while i > 0 {
+        i -= 1
+        if cache.entries[i].def_ref == r {
+            return .Some(cache.entries[i].computed.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub enum InferenceError {
+    TypeMismatch { expected: Type, actual: Type, message: str, term: Option<Term> }
+    AbilityArityMismatch { expected_count: u64, actual_count: u64 }
+    OpIndexOutOfBounds { ability: DefinitionRef, op_index: i64 }
+}
+
+pub fn describe_inference_error(err: InferenceError) -> str {
+    match err {
+        InferenceError.TypeMismatch { expected, actual, message, .. } => {
+            let exp_s = pretty_print(expected)
+            let act_s = pretty_print(actual)
+            "$message: expected $exp_s, got $act_s"
+        }
+        InferenceError.AbilityArityMismatch { expected_count, actual_count } => {
+            "ability argument arity mismatch: expected $expected_count, got $actual_count"
+        }
+        InferenceError.OpIndexOutOfBounds { ability, op_index } => {
+            let hex = short_ref_hex(ability)
+            "op index $op_index out of bounds for ability #$hex"
+        }
+    }
+}
+
+priv fn infer_host_value() -> Type {
+    Type.App { name: name_ref("HostValue"), args: Vec.new<Type>() }
+}
+
+pub fn check_ability_args(args: Vec<Term>, inputs: Vec<Type>, cache: TypeCache) fails { InferenceError } {
+    if args.len() != inputs.len() {
+        fail InferenceError.AbilityArityMismatch {
+            expected_count: inputs.len()
+            actual_count: args.len()
+        }
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let actual = infer_term(args[i], cache)?
+        let ok = try {
+            let _ = unify(inputs[i], actual)?
+            true
+        } catch {
+            UnifyMismatch { .. } => false
+        }
+        if !ok {
+            fail InferenceError.TypeMismatch {
+                expected: inputs[i].clone()
+                actual: actual
+                message: "ability argument type mismatch"
+                term: .Some(args[i].clone())
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn infer_term(term: Term, cache: TypeCache) -> Type fails { InferenceError } {
+    match term {
+        Term.Located { inner, .. } => infer_term(inner, cache)?
+        Term.Int(_) => Type.Builtin(BuiltinType.IntType)
+        Term.Float(_) => Type.Builtin(BuiltinType.FloatType)
+        Term.Text(_) => Type.Builtin(BuiltinType.TextType)
+        Term.List(ts) => {
+            if ts.len() == 0 {
+                return Type.Builtin(BuiltinType.ListType)
+            }
+            let first_t = infer_term(ts[0], cache)?
+            let i: u64 = 1
+            while i < ts.len() {
+                let elem_t = infer_term(ts[i], cache)?
+                let ok = try {
+                    let _ = unify(first_t, elem_t)?
+                    true
+                } catch {
+                    UnifyMismatch { .. } => false
+                }
+                if !ok {
+                    fail InferenceError.TypeMismatch {
+                        expected: first_t
+                        actual: elem_t
+                        message: "element mismatch"
+                        term: .Some(ts[i].clone())
+                    }
+                }
+                i += 1
+            }
+            Type.Builtin(BuiltinType.ListType)
+        }
+        Term.LocalVarRef(lv) => Type.TypeVar(lv.index)
+        Term.Lambda { binder, body } => {
+            let ret = infer_term(body, cache)?
+            let params = Vec.new<Type>()
+            params.push(Type.TypeVar(binder.index))
+            let reqs = Requirement { abilities: collect_requirements(body, cache) }
+            Type.Fn { params: params, result: ret, reqs: reqs }
+        }
+        Term.Apply { function, arg } => {
+            let ft = infer_term(function, cache)?
+            match ft {
+                Type.Fn { params, result, reqs } => {
+                    if params.len() == 0 {
+                        fail InferenceError.TypeMismatch {
+                            expected: Type.Fn { params: Vec.new<Type>(), result: Type.TypeVar(0), reqs: Requirement { abilities: Vec.new<ReqElement>() } }
+                            actual: ft.clone()
+                            message: "not a function"
+                            term: .Some(function.clone())
+                        }
+                    }
+                    let arg_typ = infer_term(arg, cache)?
+                    let bindings = try {
+                        unify(params[0], arg_typ)?
+                    } catch {
+                        UnifyMismatch { .. } => {
+                            fail InferenceError.TypeMismatch {
+                                expected: params[0].clone()
+                                actual: arg_typ
+                                message: "argument type mismatch"
+                                term: .Some(arg.clone())
+                            }
+                        }
+                    }
+                    let ret2 = substitute_all(result, bindings)
+                    if params.len() == 1 {
+                        ret2
+                    } else {
+                        let rest = Vec.new<Type>()
+                        let i: u64 = 1
+                        while i < params.len() {
+                            rest.push(substitute_all(params[i], bindings))
+                            i += 1
+                        }
+                        Type.Fn { params: rest, result: ret2, reqs: reqs.clone() }
+                    }
+                }
+                Type.TypeVar(_) => Type.TypeVar(-1)
+                other => {
+                    if other == infer_host_value() {
+                        infer_host_value()
+                    } else {
+                        fail InferenceError.TypeMismatch {
+                            expected: Type.Fn {
+                                params: Vec.new<Type>()
+                                result: Type.TypeVar(0)
+                                reqs: Requirement { abilities: Vec.new<ReqElement>() }
+                            }
+                            actual: other.clone()
+                            message: "not a function"
+                            term: .Some(function.clone())
+                        }
+                    }
+                }
+            }
+        }
+        Term.Let { value, body, .. } => {
+            let _ = infer_term(value, cache)?
+            infer_term(body, cache)?
+        }
+        Term.RefTo(r) => {
+            if cache.lookup(r) is .Some(ComputedType.CTTerm(t)) {
+                t
+            } else {
+                Type.TypeVar(-1)
+            }
+        }
+        Term.Do { ability, operation, args } => {
+            if cache.lookup(ability) is .Some(ComputedType.CTAbility(ops)) {
+                if operation.index < 0 || operation.index.to_u64() >= ops.len() {
+                    fail InferenceError.OpIndexOutOfBounds { ability: ability, op_index: operation.index }
+                }
+                let op_typ = ops[operation.index.to_u64()]
+                check_ability_args(args, op_typ.inputs, cache)?
+                op_typ.output.clone()
+            } else {
+                Type.TypeVar(-1)
+            }
+        }
+        Term.Handle { computation, .. } => infer_term(computation, cache)?
+        Term.Match { cases, .. } => {
+            if cases.len() == 0 {
+                Type.TypeVar(-1)
+            } else {
+                infer_term(cases[0].body, cache)?
+            }
+        }
+        Term.Construct { ctor_ref, .. } => {
+            if cache.lookup(ctor_ref) is .Some(ComputedType.CTTerm(t)) {
+                t
+            } else {
+                Type.TypeVar(-1)
+            }
+        }
+        Term.Hole => Type.TypeVar(-1)
+        Term.Use { body, .. } => infer_term(body, cache)?
+    }
+}
+
+priv fn push_unique_req(mut out: Vec<ReqElement>, el: ReqElement) {
+    if !out.contains(el) {
+        out.push(el)
+    }
+}
+
+priv fn collect_reqs_into(term: Term, cache: TypeCache, bound: Vec<DefinitionRef>, mut out: Vec<ReqElement>) {
+    match term {
+        Term.Int(_) => ()
+        Term.Float(_) => ()
+        Term.Text(_) => ()
+        Term.Hole => ()
+        Term.LocalVarRef(_) => ()
+        Term.Lambda { .. } => ()
+        Term.Located { inner, .. } => collect_reqs_into(inner, cache, bound, mut out)
+        Term.RefTo(r) => {
+            if cache.lookup(r) is .Some(ComputedType.CTTerm(Type.Fn { reqs, .. })) {
+                let i: u64 = 0
+                while i < reqs.abilities.len() {
+                    push_unique_req(mut out, reqs.abilities[i])
+                    i += 1
+                }
+            }
+        }
+        Term.List(ts) => {
+            let i: u64 = 0
+            while i < ts.len() {
+                collect_reqs_into(ts[i], cache, bound, mut out)
+                i += 1
+            }
+        }
+        Term.Apply { function, arg } => {
+            collect_reqs_into(function, cache, bound, mut out)
+            collect_reqs_into(arg, cache, bound, mut out)
+        }
+        Term.Let { value, body, .. } => {
+            collect_reqs_into(value, cache, bound, mut out)
+            collect_reqs_into(body, cache, bound, mut out)
+        }
+        Term.Use { call, body, .. } => {
+            collect_reqs_into(call, cache, bound, mut out)
+            collect_reqs_into(body, cache, bound, mut out)
+        }
+        Term.Match { scrutinee, cases } => {
+            collect_reqs_into(scrutinee, cache, bound, mut out)
+            let i: u64 = 0
+            while i < cases.len() {
+                if cases[i].guard is .Some(g) {
+                    collect_reqs_into(g, cache, bound, mut out)
+                }
+                collect_reqs_into(cases[i].body, cache, bound, mut out)
+                i += 1
+            }
+        }
+        Term.Do { ability, args, .. } => {
+            if !bound.contains(ability) {
+                push_unique_req(mut out, ReqElement.Concrete(AbilityRef { decl: ability }))
+            }
+            let i: u64 = 0
+            while i < args.len() {
+                collect_reqs_into(args[i], cache, bound, mut out)
+                i += 1
+            }
+        }
+        Term.Handle { computation, handler, ability } => {
+            let next_bound = bound.clone()
+            next_bound.push(ability)
+            collect_reqs_into(computation, cache, next_bound, mut out)
+            collect_reqs_into(handler, cache, bound, mut out)
+        }
+        Term.Construct { args, .. } => {
+            let i: u64 = 0
+            while i < args.len() {
+                collect_reqs_into(args[i], cache, bound, mut out)
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn collect_requirements(term: Term, cache: TypeCache) -> Vec<ReqElement> {
+    let out = Vec.new<ReqElement>()
+    collect_reqs_into(term, cache, Vec.new<DefinitionRef>(), mut out)
+    out
+}
+
+pub fn default_type_cache() -> TypeCache {
+    let cache = empty_type_cache()
+    let int_t = Type.Builtin(BuiltinType.IntType)
+    let text_t = Type.Builtin(BuiltinType.TextType)
+    let empty_req = Requirement { abilities: Vec.new<ReqElement>() }
+    let bin_int = Vec.new<Type>()
+    bin_int.push(int_t.clone())
+    bin_int.push(int_t.clone())
+    let int2_fn = Type.Fn { params: bin_int, result: int_t.clone(), reqs: empty_req.clone() }
+    cache.put_term(name_ref("+"), int2_fn.clone())
+    cache.put_term(name_ref("-"), int2_fn.clone())
+    cache.put_term(name_ref("*"), int2_fn.clone())
+    cache.put_term(name_ref("/"), int2_fn.clone())
+    cache.put_term(name_ref("<"), int2_fn.clone())
+    cache.put_term(name_ref(">"), int2_fn)
+
+    let bin_txt = Vec.new<Type>()
+    bin_txt.push(text_t.clone())
+    bin_txt.push(text_t.clone())
+    cache.put_term(name_ref("concat"), Type.Fn { params: bin_txt, result: text_t, reqs: empty_req })
+    cache
+}
+
+test "inference solves curried application, rejects type mismatch, and tracks handled abilities" {
+    let cache = default_type_cache()
+    let ctx = default_eval_ctx()
+
+    // 1. (+ 1 2) -> Int
+    let t_add = try { parse_and_elaborate("(+ 1 2)", ctx)? } catch { _ => Term.Hole }
+    let ty_add = try { infer_term(t_add, cache)? } catch { _ => Type.TypeVar(-99) }
+    assert ty_add == Type.Builtin(BuiltinType.IntType)
+
+    // 2. (+ 1 "oops") -> argument type mismatch
+    let t_bad = try { parse_and_elaborate("(+ 1 \"oops\")", ctx)? } catch { _ => Term.Hole }
+    let err_msg = try {
+        let _ = infer_term(t_bad, cache)?
+        ""
+    } catch {
+        e => describe_inference_error(e)
+    }
+    assert err_msg == "argument type mismatch: expected Int, got Text"
+
+    // 3. Ability requirement collection: unhandled Do stays in reqs, Handle removes it
+    let state_ref = name_ref("State")
+    let put_inputs = Vec.new<Type>()
+    put_inputs.push(Type.Builtin(BuiltinType.IntType))
+    let ops = Vec.new<OperationType>()
+    ops.push(OperationType { inputs: put_inputs, output: Type.Builtin(BuiltinType.IntType) })
+    cache.put_ability(state_ref, ops)
+
+    let args_ok = Vec.new<Term>()
+    args_ok.push(Term.Int(7))
+    let do_term = Term.Do { ability: state_ref, operation: LocalVar { index: 0 }, args: args_ok }
+    let reqs_open = collect_requirements(do_term, cache)
+    assert reqs_open.len() == 1
+
+    let handled = Term.Handle { computation: do_term.clone(), handler: Term.Int(0), ability: state_ref }
+    let reqs_closed = collect_requirements(handled, cache)
+    assert reqs_closed.len() == 0
+
+    // 4. Ability argument type mismatch is caught statically
+    let args_bad = Vec.new<Term>()
+    args_bad.push(Term.Text("wrong"))
+    let do_bad = Term.Do { ability: state_ref, operation: LocalVar { index: 0 }, args: args_bad }
+    let ab_err = try {
+        let _ = infer_term(do_bad, cache)?
+        ""
+    } catch {
+        e => describe_inference_error(e)
+    }
+    assert ab_err == "ability argument type mismatch: expected Int, got Text"
+}

@@ -1,0 +1,566 @@
+namespace bloodunison
+
+/// S-expression AST + surface parser ported from gleamunison/parser.gleam.
+@derive(Eq)
+pub enum SExpr {
+    SAtom { token: Token, span: Span }
+    SListExpr { items: Vec<SExpr>, span: Span }
+}
+
+priv struct ParseSExprOut {
+    pub expr: SExpr
+    pub next_pos: u64
+}
+
+priv struct BindingPair {
+    pub name: str
+    pub value: SurfaceTerm
+}
+
+priv fn sexpr_span(s: SExpr) -> Span {
+    match s {
+        SExpr.SAtom { span, .. } => span
+        SExpr.SListExpr { span, .. } => span
+    }
+}
+
+priv fn quoted_inner(name: str) -> Option<str> {
+    let n = name.len()
+    if n >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        let mid = name[1..(n - 1)]
+        .Some("$mid")
+    } else {
+        .None
+    }
+}
+
+priv fn parse_sexpr_at(tokens: Vec<TokenInfo>, start: u64) -> ParseSExprOut fails { ParseError } {
+    let i = start
+    let n = tokens.len()
+    while i < n {
+        if tokens[i].token is .Comment(_) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n {
+        fail ParseError { message: "Unexpected EOF", span: Span { line: 1, col: 1 } }
+    }
+    let span = tokens[i].span
+    let tok = tokens[i].token.clone()
+    match tok {
+        Token.LParen => {
+            let items = Vec.new<SExpr>()
+            let pos = i + 1
+            while true {
+                while pos < n {
+                    if tokens[pos].token is .Comment(_) {
+                        pos += 1
+                    } else {
+                        break
+                    }
+                }
+                if pos >= n {
+                    fail ParseError { message: "Unclosed (", span: Span { line: 1, col: 1 } }
+                }
+                if tokens[pos].token is .RParen {
+                    return ParseSExprOut {
+                        expr: SExpr.SListExpr { items: items, span: span }
+                        next_pos: pos + 1
+                    }
+                }
+                let sub = parse_sexpr_at(tokens, pos)?
+                items.push(sub.expr)
+                pos = sub.next_pos
+            }
+            fail ParseError { message: "Unclosed (", span: Span { line: 1, col: 1 } }
+        }
+        Token.RParen => {
+            fail ParseError { message: "Unexpected )", span: span }
+        }
+        Token.Quote => {
+            let sub = parse_sexpr_at(tokens, i + 1)?
+            let quoted = Vec.new<SExpr>()
+            quoted.push(SExpr.SAtom { token: Token.Symbol("quote"), span: span })
+            quoted.push(sub.expr)
+            ParseSExprOut {
+                expr: SExpr.SListExpr { items: quoted, span: span }
+                next_pos: sub.next_pos
+            }
+        }
+        Token.AdmissionRefused(reason) => {
+            fail ParseError { message: reason.clone(), span: span }
+        }
+        Token.UnterminatedString(_) => {
+            fail ParseError { message: "Unterminated string literal", span: span }
+        }
+        other => {
+            ParseSExprOut {
+                expr: SExpr.SAtom { token: other.clone(), span: span }
+                next_pos: i + 1
+            }
+        }
+    }
+}
+
+priv fn atom_symbol(s: SExpr) -> Option<str> {
+    match s {
+        SExpr.SAtom { token, .. } => {
+            match token {
+                Token.Symbol(name) => .Some(name.clone())
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn param_names(params: Vec<SExpr>, span: Span) -> Vec<str> fails { ParseError } {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < params.len() {
+        if atom_symbol(params[i]) is .Some(name) {
+            out.push(name)
+        } else {
+            fail ParseError { message: "lambda parameters must be symbols", span: span }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn curry_lams(names: Vec<str>, body: SurfaceTerm, span: Span) -> SurfaceTerm {
+    let acc = body.clone()
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        acc = SurfaceTerm.SLoc {
+            inner: SurfaceTerm.SLambda { param: names[i].clone(), body: acc }
+            span: span
+        }
+    }
+    acc
+}
+
+priv fn parse_binding_pairs(bindings: Vec<SExpr>, form: str) -> Vec<BindingPair> fails { ParseError } {
+    let out = Vec.new<BindingPair>()
+    let i: u64 = 0
+    while i < bindings.len() {
+        let b = bindings[i]
+        match b {
+            SExpr.SListExpr { items, .. } => {
+                if items.len() == 2 {
+                    if atom_symbol(items[0]) is .Some(name) {
+                        let val_t = sexpr_to_term(items[1])?
+                        out.push(BindingPair { name: name, value: val_t })
+                    } else {
+                        fail ParseError {
+                            message: "Invalid $form binding: expected (name value)"
+                            span: sexpr_span(b)
+                        }
+                    }
+                } else {
+                    fail ParseError {
+                        message: "Invalid $form binding: expected (name value)"
+                        span: sexpr_span(b)
+                    }
+                }
+            }
+            _ => {
+                fail ParseError {
+                    message: "Invalid $form binding: expected (name value)"
+                    span: sexpr_span(b)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_labeled_params(sexpr: SExpr) -> Vec<LabeledParam> fails { ParseError } {
+    match sexpr {
+        SExpr.SListExpr { items, .. } => {
+            let out = Vec.new<LabeledParam>()
+            let i: u64 = 0
+            while i < items.len() {
+                let p = items[i]
+                match p {
+                    SExpr.SListExpr { items: pair, .. } => {
+                        if pair.len() == 2 {
+                            if atom_symbol(pair[0]) is .Some(name) {
+                                let def_t = sexpr_to_term(pair[1])?
+                                out.push(LabeledParam { name: name, term: def_t })
+                            } else {
+                                fail ParseError { message: "Invalid labeled parameter", span: sexpr_span(p) }
+                            }
+                        } else {
+                            fail ParseError { message: "Invalid labeled parameter", span: sexpr_span(p) }
+                        }
+                    }
+                    _ => fail ParseError { message: "Invalid labeled parameter", span: sexpr_span(p) }
+                }
+                i += 1
+            }
+            out
+        }
+        _ => fail ParseError { message: "Expected parameter list for fn*", span: sexpr_span(sexpr) }
+    }
+}
+
+pub fn sexpr_to_pattern(sexpr: SExpr) -> SPattern fails { ParseError } {
+    match sexpr {
+        SExpr.SAtom { token, span } => {
+            match token {
+                Token.IntVal(n) => SPattern.SPInt(n)
+                Token.Symbol(name) => {
+                    if quoted_inner(name) is .Some(inner) {
+                        SPattern.SPText(inner)
+                    } else {
+                        SPattern.SPVar(name.clone())
+                    }
+                }
+                _ => fail ParseError { message: "Invalid pattern", span: span }
+            }
+        }
+        SExpr.SListExpr { items, span } => {
+            if items.len() >= 1 {
+                if atom_symbol(items[0]) is .Some(ctor_name) {
+                    let args = Vec.new<SPattern>()
+                    let i: u64 = 1
+                    while i < items.len() {
+                        args.push(sexpr_to_pattern(items[i])?)
+                        i += 1
+                    }
+                    SPattern.SPConstructor { name: ctor_name, args: args }
+                } else {
+                    fail ParseError { message: "Invalid pattern", span: span }
+                }
+            } else {
+                fail ParseError { message: "Invalid pattern", span: span }
+            }
+        }
+    }
+}
+
+pub fn sexpr_to_term(sexpr: SExpr) -> SurfaceTerm fails { ParseError } {
+    match sexpr {
+        SExpr.SAtom { token, span } => {
+            match token {
+                Token.IntVal(n) => SurfaceTerm.SInt(n)
+                Token.FloatVal(f) => SurfaceTerm.SFloat(f.clone())
+                Token.Symbol(name) => {
+                    if name == "?" {
+                        SurfaceTerm.SHole
+                    } else if quoted_inner(name) is .Some(inner) {
+                        SurfaceTerm.SText(inner)
+                    } else {
+                        SurfaceTerm.SLoc { inner: SurfaceTerm.SVar(name.clone()), span: span }
+                    }
+                }
+                Token.UnterminatedString(_) => {
+                    fail ParseError { message: "Unterminated string literal", span: span }
+                }
+                _ => fail ParseError { message: "Invalid atom", span: span }
+            }
+        }
+        SExpr.SListExpr { items, span } => {
+            let n = items.len()
+            if n == 0 {
+                return SurfaceTerm.SList(Vec.new<SurfaceTerm>())
+            }
+            if atom_symbol(items[0]) is .Some(head) {
+                if head == "let" && n == 4 {
+                    if atom_symbol(items[1]) is .Some(name) {
+                        let val_t = sexpr_to_term(items[2])?
+                        let body_t = sexpr_to_term(items[3])?
+                        return SurfaceTerm.SLoc {
+                            inner: SurfaceTerm.SLet { name: name, value: val_t, body: body_t }
+                            span: span
+                        }
+                    }
+                } else if head == "lam" && n == 3 {
+                    if atom_symbol(items[1]) is .Some(name) {
+                        let body_t = sexpr_to_term(items[2])?
+                        return SurfaceTerm.SLoc {
+                            inner: SurfaceTerm.SLambda { param: name, body: body_t }
+                            span: span
+                        }
+                    }
+                    if items[1] is SExpr.SListExpr { items: params, .. } {
+                        let names = param_names(params, span)?
+                        let body_t = sexpr_to_term(items[2])?
+                        return curry_lams(names, body_t, span)
+                    }
+                } else if head == "fn*" && n == 3 {
+                    let params = parse_labeled_params(items[1])?
+                    let body_t = sexpr_to_term(items[2])?
+                    return SurfaceTerm.SLoc {
+                        inner: SurfaceTerm.SLabeledFn { params: params, body: body_t }
+                        span: span
+                    }
+                } else if head == "define" && n == 3 {
+                    if atom_symbol(items[1]) is .Some(name) {
+                        let val_t = sexpr_to_term(items[2])?
+                        let out = Vec.new<SurfaceTerm>()
+                        out.push(SurfaceTerm.SVar("define"))
+                        out.push(SurfaceTerm.SVar(name))
+                        out.push(val_t)
+                        return SurfaceTerm.SList(out)
+                    }
+                    if items[1] is SExpr.SListExpr { items: sig, .. } {
+                        if sig.len() >= 1 {
+                            if atom_symbol(sig[0]) is .Some(name) {
+                                let p_exprs = Vec.new<SExpr>()
+                                let pi: u64 = 1
+                                while pi < sig.len() {
+                                    p_exprs.push(sig[pi].clone())
+                                    pi += 1
+                                }
+                                let names = param_names(p_exprs, span)?
+                                let body_t = sexpr_to_term(items[2])?
+                                let out = Vec.new<SurfaceTerm>()
+                                out.push(SurfaceTerm.SVar("define"))
+                                out.push(SurfaceTerm.SVar(name))
+                                out.push(curry_lams(names, body_t, span))
+                                return SurfaceTerm.SList(out)
+                            }
+                        }
+                    }
+                } else if head == "if" && n == 4 {
+                    let cond_t = sexpr_to_term(items[1])?
+                    let then_t = sexpr_to_term(items[2])?
+                    let else_t = sexpr_to_term(items[3])?
+                    let cases = Vec.new<SCase>()
+                    cases.push(SCase { pattern: SPattern.SPInt(1), guard: .None, body: then_t })
+                    cases.push(SCase { pattern: SPattern.SPVar("_"), guard: .None, body: else_t })
+                    return SurfaceTerm.SLoc {
+                        inner: SurfaceTerm.SMatch { scrutinee: cond_t, cases: cases }
+                        span: span
+                    }
+                } else if head == "do" && n >= 3 {
+                    if atom_symbol(items[1]) is .Some(ab) {
+                        if atom_symbol(items[2]) is .Some(op) {
+                            let args = Vec.new<SurfaceTerm>()
+                            let ai: u64 = 3
+                            while ai < n {
+                                args.push(sexpr_to_term(items[ai])?)
+                                ai += 1
+                            }
+                            return SurfaceTerm.SLoc {
+                                inner: SurfaceTerm.SDo { ability: ab, operation: op, args: args }
+                                span: span
+                            }
+                        }
+                    }
+                } else if head == "handle" && n == 4 {
+                    if atom_symbol(items[3]) is .Some(ab) {
+                        let comp_t = sexpr_to_term(items[1])?
+                        let handler_t = sexpr_to_term(items[2])?
+                        return SurfaceTerm.SLoc {
+                            inner: SurfaceTerm.SHandle { computation: comp_t, handler: handler_t, ability: ab }
+                            span: span
+                        }
+                    }
+                } else if head == "type" && n >= 2 {
+                    if atom_symbol(items[1]) is .Some(type_name) {
+                        let out = Vec.new<SurfaceTerm>()
+                        out.push(SurfaceTerm.SVar("type"))
+                        out.push(SurfaceTerm.SVar(type_name))
+                        let ci: u64 = 2
+                        while ci < n {
+                            out.push(sexpr_to_term(items[ci])?)
+                            ci += 1
+                        }
+                        return SurfaceTerm.SList(out)
+                    }
+                } else if head == "list" {
+                    let out = Vec.new<SurfaceTerm>()
+                    let li: u64 = 1
+                    while li < n {
+                        out.push(sexpr_to_term(items[li])?)
+                        li += 1
+                    }
+                    return SurfaceTerm.SList(out)
+                } else if head == "match" && n >= 2 {
+                    let scrutinee_t = sexpr_to_term(items[1])?
+                    let cases = Vec.new<SCase>()
+                    let ci: u64 = 2
+                    while ci < n {
+                        let ce = items[ci]
+                        match ce {
+                            SExpr.SListExpr { items: citems, .. } => {
+                                if citems.len() == 2 {
+                                    let pat = sexpr_to_pattern(citems[0])?
+                                    let body = sexpr_to_term(citems[1])?
+                                    cases.push(SCase { pattern: pat, guard: .None, body: body })
+                                } else if citems.len() == 3 {
+                                    let pat = sexpr_to_pattern(citems[0])?
+                                    let guard_t = sexpr_to_term(citems[1])?
+                                    let body = sexpr_to_term(citems[2])?
+                                    cases.push(SCase { pattern: pat, guard: .Some(guard_t), body: body })
+                                } else {
+                                    fail ParseError { message: "Invalid match case", span: sexpr_span(ce) }
+                                }
+                            }
+                            _ => fail ParseError { message: "Invalid match case", span: sexpr_span(ce) }
+                        }
+                        ci += 1
+                    }
+                    return SurfaceTerm.SLoc {
+                        inner: SurfaceTerm.SMatch { scrutinee: scrutinee_t, cases: cases }
+                        span: span
+                    }
+                } else if head == "use" && n == 4 {
+                    let binder = items[1]
+                    if atom_symbol(binder) is .Some(name) {
+                        let call_t = sexpr_to_term(items[2])?
+                        let body_t = sexpr_to_term(items[3])?
+                        return SurfaceTerm.SLoc {
+                            inner: SurfaceTerm.SUse { binder: name, call: call_t, body: body_t }
+                            span: span
+                        }
+                    }
+                    if binder is SExpr.SListExpr { items: bitems, .. } {
+                        if bitems.len() == 2 {
+                            if atom_symbol(bitems[0]) is .Some(name) {
+                                let call_t = sexpr_to_term(items[2])?
+                                let body_t = sexpr_to_term(items[3])?
+                                let rest_t = sexpr_to_term(bitems[1])?
+                                return SurfaceTerm.SLoc {
+                                    inner: SurfaceTerm.SLet {
+                                        name: name.clone()
+                                        value: rest_t
+                                        body: SurfaceTerm.SUse { binder: name, call: call_t, body: body_t }
+                                    }
+                                    span: span
+                                }
+                            }
+                        }
+                    }
+                    fail ParseError { message: "Invalid use binder", span: sexpr_span(binder) }
+                } else if head == "let*" {
+                    if n == 3 {
+                        if items[1] is SExpr.SListExpr { items: bindings, .. } {
+                            let pairs = parse_binding_pairs(bindings, "let*")?
+                            let acc = sexpr_to_term(items[2])?
+                            let pi = pairs.len()
+                            while pi > 0 {
+                                pi -= 1
+                                acc = SurfaceTerm.SLet {
+                                    name: pairs[pi].name.clone()
+                                    value: pairs[pi].value.clone()
+                                    body: acc
+                                }
+                            }
+                            return acc
+                        }
+                    }
+                    fail ParseError {
+                        message: "let* expects (let* ((name value) ...) body)"
+                        span: sexpr_span(items[0])
+                    }
+                } else if head == "chain" {
+                    if n == 3 {
+                        if items[1] is SExpr.SListExpr { items: bindings, .. } {
+                            let pairs = parse_binding_pairs(bindings, "chain")?
+                            let acc = sexpr_to_term(items[2])?
+                            let pi = pairs.len()
+                            while pi > 0 {
+                                pi -= 1
+                                acc = SurfaceTerm.SUse {
+                                    binder: pairs[pi].name.clone()
+                                    call: pairs[pi].value.clone()
+                                    body: acc
+                                }
+                            }
+                            return acc
+                        }
+                    }
+                    fail ParseError {
+                        message: "chain expects (chain ((name computation) ...) body)"
+                        span: sexpr_span(items[0])
+                    }
+                }
+            }
+            // Default: curried left-associative function application
+            let acc = sexpr_to_term(items[0])?
+            let ai: u64 = 1
+            while ai < n {
+                let arg_t = sexpr_to_term(items[ai])?
+                acc = SurfaceTerm.SApply { function: acc, arg: arg_t }
+                ai += 1
+            }
+            SurfaceTerm.SLoc { inner: acc, span: span }
+        }
+    }
+}
+
+pub fn drop_comments(tokens: Vec<TokenInfo>) -> Vec<TokenInfo> {
+    let out = Vec.new<TokenInfo>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].token is .Comment(_) {
+            // skip
+        } else {
+            out.push(tokens[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn parse_string(input: str) -> SurfaceTerm fails { ParseError } {
+    let tokens = drop_comments(tokenize(input))
+    if tokens.len() == 0 {
+        fail ParseError { message: "Empty input", span: Span { line: 0, col: 0 } }
+    }
+    let res = parse_sexpr_at(tokens, 0)?
+    if res.next_pos < tokens.len() {
+        let extra = tokens[res.next_pos]
+        fail ParseError { message: "Extra tokens after expression", span: extra.span }
+    }
+    sexpr_to_term(res.expr)?
+}
+
+priv fn parse_err_msg(input: str) -> str {
+    try {
+        let _ = parse_string(input)?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+    }
+}
+
+test "parser parses atoms, holes, strings, and skips comments" {
+    let n = try { parse_string("; comment\n42")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert n == SurfaceTerm.SInt(42)
+    let h = try { parse_string("?")? } catch { ParseError { .. } => SurfaceTerm.SInt(0) }
+    assert h == SurfaceTerm.SHole
+    let s = try { parse_string("\"hello\"")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert s == SurfaceTerm.SText("hello")
+    assert parse_err_msg("; only comment") == "Empty input"
+    assert parse_err_msg("1 2") == "Extra tokens after expression"
+    assert parse_err_msg("(1 2") == "Unclosed ("
+    assert parse_err_msg(")") == "Unexpected )"
+}
+
+test "parser desugars curried lam, let*, chain, if, and match with guards" {
+    let l = try { parse_string("(lam (x y) (+ x y))")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert l is SurfaceTerm.SLoc { inner: SurfaceTerm.SLambda { param: "x", .. }, .. }
+
+    let ls = try { parse_string("(let* ((a 1) (b 2)) a)")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert ls is SurfaceTerm.SLet { name: "a", .. }
+    assert parse_err_msg("(let* x)") == "let* expects (let* ((name value) ...) body)"
+
+    let ch = try { parse_string("(chain ((x (do State get))) x)")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert ch is SurfaceTerm.SUse { binder: "x", .. }
+    assert parse_err_msg("(chain x)") == "chain expects (chain ((name computation) ...) body)"
+
+    let iff = try { parse_string("(if 1 10 20)")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert iff is SurfaceTerm.SLoc { inner: SurfaceTerm.SMatch { .. }, .. }
+
+    let m = try { parse_string("(match x (1 10) ((Pair a b) ok a))")? } catch { ParseError { .. } => SurfaceTerm.SHole }
+    assert m is SurfaceTerm.SLoc { inner: SurfaceTerm.SMatch { .. }, .. }
+}

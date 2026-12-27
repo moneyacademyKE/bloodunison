@@ -1,0 +1,277 @@
+namespace bloodunison
+
+// Read-only questions that span branches: which branches this store knows, and
+// which of them bind a given piece of content.
+//
+// The name layer answers branch-local questions (`namespace.blood` owns the
+// bindings and the names); this module is the read model over all of them. It
+// exists because content is shared and names are not: a retraction scoped to
+// one branch cannot see that another branch still resolves to the ref, so it
+// would delete bytes a different branch still loads.
+//
+// `store.blood` is the registry here: a branch is one `<root>/refs/<branch>.ns`
+// file whose filename *is* the branch name, so one directory listing recovers
+// the set without a second index to keep in sync. A `.ns` file is a branch only
+// if its bytes read back as refs — the name is taken from the filesystem, and
+// the content is read, never assumed from the key shape.
+
+/// One (branch, name) pair that binds a content ref.
+pub struct BranchBinding {
+    pub branch: str
+    pub name: str
+}
+
+/// Every branch this store knows about, plus the `refs/` files that name a
+/// branch but cannot be read back as refs.
+pub struct BranchSurvey {
+    pub branches: Vec<str>
+    pub unreadable: Vec<str>
+}
+
+/// The branch name a refs filename names, or `.None` when the entry is not a
+/// branch namespace file: `<branch>.ns` with a non-empty branch in front of it.
+fn branch_of_filename(name: str) -> Option<str> {
+    if !name.ends_with(".ns") {
+        return .None
+    }
+    let stem_len = name.len() - 3
+    if stem_len == 0 {
+        return .None
+    }
+    let stem = name[0..stem_len]
+    .Some("$stem")
+}
+
+/// Every branch this store knows about, sorted, plus the branch files the store
+/// lists that cannot be read back as refs.
+///
+/// An unreadable branch file is a naming-layer gap, not a directory failure: the
+/// caller that must report damage (`fsck`) gets it as data, so one bad branch
+/// does not hide every other finding. It is reported rather than dropped because
+/// a branch whose bindings cannot be read cannot prove that it does *not* bind
+/// the content, so dropping it would let a retraction delete bytes it still
+/// loads. Only a genuine listing failure is an error, and a store with no
+/// `refs/` directory yet simply has no branches.
+pub fn survey_branches(root: str) -> BranchSurvey needs { std.sys.Fs } fails { std.sys.IoError } {
+    let refs_dir = std.path.join(root, "refs")
+    let found = Vec.new<str>()
+    let unreadable = Vec.new<str>()
+    if std.sys.Fs.exists(refs_dir)? {
+        let entries = std.sys.Fs.list(refs_dir)?
+        let i: u64 = 0
+        while i < entries.len() {
+            let entry = entries[i]
+            if entry.kind is .File {
+                match branch_of_filename(entry.name) {
+                    .Some(branch) => {
+                        let readable = try {
+                            let _ = list_refs(root, branch)?
+                            true
+                        } catch {
+                            _ => false
+                        }
+                        if readable {
+                            found.push(move branch)
+                        } else {
+                            unreadable.push(move branch)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            i += 1
+        }
+    }
+    found.sort()
+    unreadable.sort()
+    BranchSurvey { branches: found, unreadable: unreadable }
+}
+
+/// Every branch this store knows about whose refs read back, sorted.
+///
+/// An unreadable branch file is skipped: without its bindings the branch cannot
+/// be shown to bind anything. A caller that must report the gap uses
+/// `survey_branches`.
+pub fn branches(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let survey = survey_branches(root)?
+    survey.branches
+}
+
+/// Every name a namespace binds to this content ref, sorted.
+fn names_for_ref(ns: Namespace, r: DefinitionRef) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < ns.entries.len() {
+        let e = ns.entries[i]
+        if e.def_ref == r {
+            out.push(e.path.clone())
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+/// The namespace a branch currently holds, read off its `<branch>.ns` file.
+fn load_branch_namespace(root: str, branch: str) -> Namespace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let entries = list_refs(root, branch)?
+    let ns = empty_namespace()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        ns = ns.bind(e.name, e.def_ref)
+        i += 1
+    }
+    ns
+}
+
+/// Every (branch, name) pair that binds this content, across all branches.
+pub fn branches_binding(root: str, r: DefinitionRef) -> Vec<BranchBinding> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let known = branches(root)?
+    branches_binding_in(root, known, r)?
+}
+
+/// The same question against an already-discovered branch set.
+///
+/// A caller that asks it about many refs at once (a purge removal set)
+/// discovers `branches` once and reuses it: the branch set cannot change inside
+/// that decision, and discovery is a directory listing.
+pub fn branches_binding_in(root: str, known: Vec<str>, r: DefinitionRef) -> Vec<BranchBinding> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let out = Vec.new<BranchBinding>()
+    let i: u64 = 0
+    while i < known.len() {
+        let branch = known[i]
+        let ns = load_branch_namespace(root, branch)?
+        let hits = names_for_ref(ns, r)
+        let j: u64 = 0
+        while j < hits.len() {
+            out.push(BranchBinding { branch: branch.clone(), name: hits[j].clone() })
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+test "branch_scope lists readable branches sorted and ignores non-branch files" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/branch-scope-list"
+            let r = put_object(root, "(lam x x)")?
+            let refs_dir = std.path.join(root, "refs")
+            put_ref(root, "zeta", "id", r)?
+            put_ref(root, "alpha", "id", r)?
+            // A stray file in refs/ is not a branch.
+            std.sys.write_text(std.path.join(refs_dir, "notes.txt"), "hi")?
+            // A bare `.ns` names nothing, so it is not a branch either.
+            std.sys.write_text(std.path.join(refs_dir, ".ns"), "")?
+            let found = branches(root)?
+            assert found.len() == 2
+            assert found[0] == "alpha"
+            assert found[1] == "zeta"
+            let survey = survey_branches(root)?
+            assert survey.unreadable.len() == 0
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "branch_scope on a store with no refs directory has no branches" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let found = branches("/mem/branch-scope-nothing")?
+            assert found.len() == 0
+            let r = name_ref("anything")
+            let hits = branches_binding("/mem/branch-scope-nothing", r)?
+            assert hits.len() == 0
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "branch_scope reports every branch that binds a content ref" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/branch-scope-binding"
+            let shared = put_object(root, "(lam x x)")?
+            let other = put_object(root, "(lam x 2)")?
+            put_ref(root, "main", "id", shared)?
+            put_ref(root, "main", "identity", shared)?
+            put_ref(root, "feature", "id", shared)?
+            put_ref(root, "stale", "gone", other)?
+            let hits = branches_binding(root, shared)?
+            assert hits.len() == 3
+            assert hits[0].branch == "feature"
+            assert hits[0].name == "id"
+            assert hits[1].branch == "main"
+            assert hits[1].name == "id"
+            assert hits[2].branch == "main"
+            assert hits[2].name == "identity"
+            // Content no branch binds reports nothing, not a stale hit.
+            let orphan = put_object(root, "(lam x 3)")?
+            assert branches_binding(root, orphan)?.len() == 0
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "branch_scope searches only the branch set it is handed" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/branch-scope-in"
+            let shared = put_object(root, "(lam x x)")?
+            put_ref(root, "main", "id", shared)?
+            put_ref(root, "feature", "id", shared)?
+            put_ref(root, "feature", "alias", shared)?
+            let known = Vec.new<str>()
+            known.push("main")
+            let hits = branches_binding_in(root, known, shared)?
+            assert hits.len() == 1
+            assert hits[0].branch == "main"
+            let none = Vec.new<str>()
+            assert branches_binding_in(root, none, shared)?.len() == 0
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
+
+test "branch_scope reports an unreadable branch file instead of hiding it" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/branch-scope-corrupt"
+            let r = put_object(root, "(lam x x)")?
+            put_ref(root, "main", "id", r)?
+            std.sys.write_text(std.path.join(std.path.join(root, "refs"), "broken.ns"), "id=nothex\n")?
+            let survey = survey_branches(root)?
+            assert survey.branches.len() == 1
+            assert survey.branches[0] == "main"
+            assert survey.unreadable.len() == 1
+            assert survey.unreadable[0] == "broken"
+            // The gap is visible; the readable branch still answers.
+            let hits = branches_binding_in(root, survey.branches, r)?
+            assert hits.len() == 1
+            // `branches_binding` skips the gap like a vanished pointer: without
+            // its bindings the broken branch cannot be shown to bind anything,
+            // and reporting the gap is `survey_branches`'s job.
+            let whole = branches_binding(root, r)?
+            assert whole.len() == 1
+            assert whole[0].branch == "main"
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}

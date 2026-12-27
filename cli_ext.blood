@@ -1,0 +1,647 @@
+namespace bloodunison
+
+// The remaining bloodunison subsystems behind one CLI dispatcher.
+//
+// `main.blood` owns the expression verbs (`eval`, `type`, `hash`, `format`) and
+// the server verbs (`repl`, `mcp`, `version`). Everything else the package can
+// answer for itself lives here: the LSP diagnostics lane, the store audit, the
+// package manifest, end-to-end verification, BM25 ranking, the metrics
+// registry, and the configuration reader.
+//
+// One rule of ownership: a verb this dispatcher does not own returns `.None`.
+// It never guesses, never shadows `main.blood`, and never silently swallows an
+// argument it did not understand — an unknown verb is `.None` so the caller
+// falls through to its own table, and a known verb with a bad argument is an
+// `.Err` the caller prints.
+//
+// Blood's package namespace is FLAT, so every top-level item here carries the
+// `ucli_` prefix: `ucli_dispatch`, `ucli_usage`, and the per-verb helpers.
+
+/// The verbs `main.blood` owns. This dispatcher answers `.None` for them so
+/// the caller can hand them back rather than run them twice.
+pub const ucli_main_verbs: str = "eval|type|hash|format|repl|mcp|version"
+
+/// The verbs this dispatcher owns.
+pub const ucli_verbs: str = "lsp-diag|store-report|pkg-manifest|verify|rank|metrics|config"
+
+/// The marker an unreadable object leaves behind, so the store lane can tell
+/// "the index names content the store cannot produce" from real damage.
+priv const ucli_absent: str = "absent"
+
+/// The usage text, naming both owners so `bloodunison help` is honest about
+/// where a verb lives.
+pub fn ucli_usage() -> str {
+    let lines = Vec.new<str>()
+    lines.push("bloodunison 0.1.0")
+    lines.push("")
+    lines.push("usage: bloodunison <verb> [args]")
+    lines.push("")
+    lines.push("this dispatcher:")
+    lines.push("  lsp-diag <file>                    diagnose a bloodunison source file")
+    lines.push("  store-report <root> [branch]       audit a content-addressed store")
+    lines.push("  pkg-manifest <name> <version> [dep@version=<hex>...]")
+    lines.push("                                    print a manifest's canonical text")
+    lines.push("  verify <name> <source>             verify a definition, print its receipt")
+    lines.push("  rank <query> <file>...             BM25-rank files against a query")
+    lines.push("  metrics [name] [value]             record a metric and print the snapshot")
+    lines.push("  config [file] [key]                parse a TOML config file")
+    lines.push("  help                               print this text")
+    lines.push("")
+    lines.push("main.blood owns: $ucli_main_verbs")
+    lines.push("this file owns:  $ucli_verbs")
+    std.text.join(lines, "\n")
+}
+
+/// The verb of an argument list, or "" when there is none.
+priv fn ucli_verb_of(args: Vec<str>) -> str {
+    if args.len() == 0 {
+        return ""
+    }
+    args[0].clone()
+}
+
+/// The argument list without its verb.
+priv fn ucli_rest(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Is this verb owned by `main.blood`? Those return `.None` from the
+/// dispatcher: the caller already has an owner for them.
+pub fn ucli_is_main_verb(verb: str) -> bool {
+    verb == "eval"
+    || verb == "type"
+    || verb == "hash"
+    || verb == "format"
+    || verb == "repl"
+    || verb == "mcp"
+    || verb == "version"
+    || verb == "--version"
+}
+
+/// Is this verb owned by this dispatcher?
+pub fn ucli_is_own_verb(verb: str) -> bool {
+    verb == "lsp-diag"
+    || verb == "store-report"
+    || verb == "pkg-manifest"
+    || verb == "verify"
+    || verb == "rank"
+    || verb == "metrics"
+    || verb == "config"
+    || verb == "help"
+    || verb == "--help"
+}
+
+/// The diagnostics lane: parse, elaborate and infer one source, and render the
+/// findings as one line per diagnostic. A clean document says so plainly.
+priv fn ucli_run_lsp_diag(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let source = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("$path: cannot read file")
+        std.Malformed { .. } => return .Err("$path: file is not valid UTF-8")
+    }
+    let diags = lsp_diagnose(source)
+    if diags.len() == 0 {
+        return .Ok("$path: no diagnostics")
+    }
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < diags.len() {
+        let d = diags[i]
+        lines.push("$path:${d.line}:${d.col}: ${d.message}")
+        i += 1
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+/// One stored object's body, or the reason it could not be read.
+///
+/// `absent` is the index-naming-content-the-store-cannot-produce case;
+/// anything else is damage the operator must see, so it keeps its own words.
+priv fn ucli_object_body(root: str, r: DefinitionRef) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(get_object(root, r)?)
+    } catch {
+        StoreError.Corrupt { expected, actual } => .Err("corrupt object $expected (digest $actual)"),
+        _ => .Err(ucli_absent)
+    }
+}
+
+/// The store audit: read the blobs the branch holds, analyse them, and render
+/// the report. The report names what is damaged and what is unreachable.
+priv fn ucli_run_store_report(root: str, branch: str) -> Result<str, str> needs { std.sys.Fs } {
+    let entries = try {
+        list_refs(root.clone(), branch.clone())?
+    } catch {
+        StoreError.InvalidRefEntry { line } => return .Err("$root: invalid ref entry $line"),
+        _ => return .Err("$root: cannot read branch $branch")
+    }
+    let blobs = Vec.new<Blob>()
+    let scopes = Vec.new<Scope>()
+    scopes.push(Scope { entries: entries.clone() })
+    let absent = Vec.new<DefinitionRef>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        let r = e.def_ref
+        match ucli_object_body(root.clone(), r) {
+            .Err(reason) => {
+                if reason == ucli_absent {
+                    absent.push(r)
+                } else {
+                    return .Err("$root: $reason")
+                }
+            }
+            .Ok(body) => {
+                blobs.push(Blob { def_ref: r, body: body })
+            }
+        }
+        i += 1
+    }
+    let report = analyse(blobs, absent, scopes, pointer_branches([branch.clone()]))
+    .Ok(render_report(report))
+}
+
+/// One dependency line of a `pkg-manifest` argument: `name@version=<hex>`.
+priv fn ucli_parse_dep(spec: str) -> Result<ManifestDep, str> {
+    let at = try {
+        spec.find("@")?
+    } catch {
+        std.NotFound { .. } => return .Err("pkg: dependency '$spec' has no version")
+    }
+    let name = spec[0..at].clone()
+    let rest = spec[(at + 1)..spec.len()].clone()
+    let eq = try {
+        rest.find("=")?
+    } catch {
+        std.NotFound { .. } => return .Err("pkg: dependency '$spec' has no ref")
+    }
+    let version = rest[0..eq].clone()
+    let hex = rest[(eq + 1)..rest.len()].clone()
+    let r = try {
+        parse_ref_hex(hex)?
+    } catch {
+        RefParseError { message } => return .Err("pkg: dependency '$spec': $message")
+    }
+    .Ok(ManifestDep { name: name, version: version, content_ref: r })
+}
+
+/// The manifest lane: build a manifest from its arguments and print the
+/// canonical text — the very text whose SHA-256 is the manifest's own address.
+priv fn ucli_run_pkg_manifest(args: Vec<str>) -> Result<str, str> {
+    if args.len() < 2 {
+        return .Err("pkg-manifest: usage: pkg-manifest <name> <version> [dep@version=<hex>...]")
+    }
+    let name = args[0].clone()
+    let version = args[1].clone()
+    let deps = Vec.new<ManifestDep>()
+    let i: u64 = 2
+    while i < args.len() {
+        let d = ucli_parse_dep(args[i].clone())?
+        deps.push(d)
+        i += 1
+    }
+    let m = Manifest { name: name, version: version, deps: deps }
+    let invalid = try {
+        validate_manifest(m)?
+        ""
+    } catch {
+        e => describe_manifest_error(e)
+    }
+    if invalid != "" {
+        return .Err(invalid)
+    }
+    .Ok(pkg_manifest_text(m))
+}
+
+/// The verification lane: parse, elaborate and infer one definition, and print
+/// the receipt — its inferred type and the evidence that signs it.
+priv fn ucli_run_verify(args: Vec<str>) -> Result<str, str> {
+    if args.len() < 2 {
+        return .Err("verify: usage: verify <name> <source>")
+    }
+    let name = args[0].clone()
+    let source = args[1].clone()
+    let signer = new_signer("cli", "bloodunison-cli")
+    let receipt = try {
+        verify_definition_source(
+            name,
+            source,
+            default_eval_ctx(),
+            default_type_cache(),
+            signer,
+            0,
+        )?
+    } catch {
+        VerifyError.ParseFailed(msg) => return .Err("verify: parse failed: $msg")
+        VerifyError.ElaborateFailed(msg) => return .Err("verify: elaborate failed: $msg")
+        VerifyError.TypeFailed(msg) => return .Err("verify: type failed: $msg")
+    }
+    let lines = Vec.new<str>()
+    lines.push("verified: ${receipt.name}")
+    lines.push("type: ${receipt.inferred_type}")
+    lines.push("ref: ${ref_hex(receipt.content_ref)}")
+    lines.push("evidence: ${receipt.evidence.subject}")
+    .Ok(std.text.join(lines, "\n"))
+}
+
+/// The ranking lane: BM25-rank files against a query, one line per hit.
+priv fn ucli_run_rank(args: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    if args.len() < 2 {
+        return .Err("rank: usage: rank <query> <file>...")
+    }
+    let query = args[0].clone()
+    let docs = Vec.new<Bm25Doc<str>>()
+    let i: u64 = 1
+    while i < args.len() {
+        let path = args[i].clone()
+        let text = try {
+            std.sys.Fs.read_text(path.clone())?
+        } catch {
+            std.sys.IoError { .. } => return .Err("$path: cannot read file")
+            std.Malformed { .. } => return .Err("$path: file is not valid UTF-8")
+        }
+        docs.push(bm25_doc(path, text))
+        i += 1
+    }
+    let hits = bm25_rank(query, docs)
+    if hits.len() == 0 {
+        return .Ok("rank: no hits")
+    }
+    let lines = Vec.new<str>()
+    let j: u64 = 0
+    while j < hits.len() {
+        let hit = hits[j]
+        lines.push("${ucli_f64_text(hit.score)} ${hit.id}")
+        j += 1
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+/// A score as text: integral values print without a fraction, fractional
+/// values keep up to three decimals.
+pub fn ucli_f64_text(value: f64) -> str {
+    let neg = value < 0.0
+    let magnitude = if neg { 0.0 - value } else { value }
+    let scaled = (magnitude * 1000.0).to_i64()
+    let whole = scaled / 1000
+    let frac = scaled - whole * 1000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 {
+        "$sign$whole"
+    } else {
+        let frac_text = ucli_frac_text(frac)
+        "$sign$whole.$frac_text"
+    }
+}
+
+/// The decimal part of a scaled value, without trailing zeros.
+priv fn ucli_frac_text(frac: i64) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    let hundreds = frac / 100
+    let rest = frac - hundreds * 100
+    let tens = rest / 10
+    let ones = rest - tens * 10
+    if ones == 0 {
+        "${digits[hundreds.to_u64()]}${digits[tens.to_u64()]}"
+    } else {
+        "${digits[hundreds.to_u64()]}${digits[tens.to_u64()]}${digits[ones.to_u64()]}"
+    }
+}
+
+/// The metrics lane: record one sample into a fresh registry and print the
+/// snapshot. With no arguments the registry is empty and the snapshot says so.
+priv fn ucli_run_metrics(args: Vec<str>) -> Result<str, str> {
+    let reg = met_new()
+    if args.len() >= 1 {
+        let name = args[0].clone()
+        if args.len() >= 2 {
+            let raw = args[1].clone()
+            let value = try {
+                std.num.parse_f64(raw.clone())?
+            } catch {
+                std.Malformed { .. } => return .Err("metrics: '$raw' is not a number")
+            }
+            reg = met_gauge(reg, name, value)
+        } else {
+            reg = met_counter(reg, name, 1)
+        }
+    }
+    let rows = met_snapshot_rows(reg)
+    if rows.len() == 0 {
+        return .Ok("metrics: no rows")
+    }
+    .Ok(std.text.join(rows, "\n"))
+}
+
+/// The configuration lane: parse a TOML file and print its entries, or the
+/// value of one key. With no file named, the path comes from the environment.
+priv fn ucli_run_config(args: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let path = if args.len() >= 1 {
+        args[0].clone()
+    } else {
+        cfg_path(env_process_lookup)
+    }
+    let text = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("$path: cannot read file")
+        std.Malformed { .. } => return .Err("$path: file is not valid UTF-8")
+    }
+    let entries = cfg_parse(text)?
+    if args.len() >= 2 {
+        let key = args[1].clone()
+        let cfg = CfgConfig { entries: entries }
+        return match cfg_lookup(cfg, key) {
+            .None => .Err("$path: no such key: $key"),
+            .Some(value) => .Ok(ucli_cfg_value_text(value))
+        }
+    }
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        let key = entry.key
+        let text = ucli_cfg_value_text(entry.value)
+        lines.push("$key = $text")
+        i += 1
+    }
+    if lines.len() == 0 {
+        return .Ok("$path: no entries")
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+/// One parsed TOML leaf as text. The type name is kept so a reader can see
+/// what the file actually held.
+priv fn ucli_cfg_value_text(value: CfgTomlValue) -> str {
+    match value {
+        CfgTomlValue.Text(v) => "\"$v\"",
+        CfgTomlValue.Integer(v) => "$v",
+        CfgTomlValue.Flag(v) => if v { "true" } else { "false" },
+        CfgTomlValue.Decimal => "<float>",
+        CfgTomlValue.Other(kind, raw) => "<$kind> $raw"
+    }
+}
+
+/// Dispatch one verb.
+///
+/// `.None` means "not mine": the verb belongs to `main.blood` (or is not a
+/// verb at all), and the caller should try its own table. `.Ok(text)` is a
+/// successful answer; `.Err(message)` is a refusal the caller should print.
+pub fn ucli_dispatch(args: Vec<str>) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env } {
+    let verb = ucli_verb_of(args)
+    if verb == "" {
+        return .None
+    }
+    if ucli_is_main_verb(verb) {
+        return .None
+    }
+    if verb == "help" || verb == "--help" {
+        return .Some(.Ok(ucli_usage()))
+    }
+    let rest = ucli_rest(args)
+    if verb == "lsp-diag" {
+        if rest.len() < 1 {
+            return .Some(.Err("lsp-diag: usage: lsp-diag <file>"))
+        }
+        return .Some(ucli_run_lsp_diag(rest[0].clone()))
+    }
+    if verb == "store-report" {
+        if rest.len() < 1 {
+            return .Some(.Err("store-report: usage: store-report <root> [branch]"))
+        }
+        let branch = if rest.len() >= 2 { rest[1].clone() } else { "main" }
+        return .Some(ucli_run_store_report(rest[0].clone(), branch))
+    }
+    if verb == "pkg-manifest" {
+        return .Some(ucli_run_pkg_manifest(rest))
+    }
+    if verb == "verify" {
+        return .Some(ucli_run_verify(rest))
+    }
+    if verb == "rank" {
+        return .Some(ucli_run_rank(rest))
+    }
+    if verb == "metrics" {
+        return .Some(ucli_run_metrics(rest))
+    }
+    if verb == "config" {
+        return .Some(ucli_run_config(rest))
+    }
+    .None
+}
+
+// -------------------------------------------------------------------- tests
+
+test "ucli_dispatch returns None for the verbs main.blood owns" {
+    provide { std.sys.Host } {
+        let owned = ["eval", "type", "hash", "format", "repl", "mcp", "version", "--version"]
+        let i: u64 = 0
+        while i < owned.len() {
+            assert ucli_dispatch([owned[i].clone()]) == .None
+            i += 1
+        }
+        assert ucli_dispatch([]) == .None
+        assert ucli_dispatch(["not-a-verb"]) == .None
+    }
+}
+
+test "ucli_dispatch answers the verbs it owns and refuses a missing argument" {
+    provide { std.sys.Host } {
+        match ucli_dispatch(["metrics"]) {
+            .None => assert false
+            .Some(result) => assert result == .Ok("metrics: no rows")
+        }
+        match ucli_dispatch(["metrics", "requests", "3"]) {
+            .None => assert false
+            .Some(result) => assert result == .Ok("gauge requests = 3")
+        }
+        match ucli_dispatch(["pkg-manifest"]) {
+            .None => assert false
+            .Some(result) => match result {
+                .Ok(_) => assert false
+                .Err(msg) => assert msg.contains("usage")
+            }
+        }
+    }
+}
+
+test "ucli_usage names both owners and every verb" {
+    provide { std.sys.Host } {
+        let usage = ucli_usage()
+        assert usage.contains("lsp-diag")
+        assert usage.contains("store-report")
+        assert usage.contains("pkg-manifest")
+        assert usage.contains("verify")
+        assert usage.contains("rank")
+        assert usage.contains("metrics")
+        assert usage.contains("config")
+        assert usage.contains("eval|type|hash|format|repl|mcp|version")
+        match ucli_dispatch(["help"]) {
+            .None => assert false
+            .Some(result) => assert result == .Ok(ucli_usage())
+        }
+    }
+}
+
+test "ucli_dispatch verifies a definition and names its inferred type" {
+    provide { std.sys.Host } {
+        match ucli_dispatch(["verify", "inc", "(+ 20 22)"]) {
+            .None => assert false
+            .Some(answer) => match answer {
+                .Ok(text) => {
+                    assert text.contains("verified: inc")
+                    assert text.contains("type: Int")
+                    assert text.contains("ref: ")
+                }
+                .Err(_) => assert false
+            }
+        }
+        match ucli_dispatch(["verify", "bad", "(+ 1 \"nope\")"]) {
+            .None => assert false
+            .Some(answer) => match answer {
+                .Ok(_) => assert false
+                .Err(msg) => assert msg.contains("verify:")
+            }
+        }
+    }
+}
+
+test "ucli_dispatch prints a manifest's canonical text" {
+    provide { std.sys.Host } {
+        let hex = ref_hex(name_ref("core"))
+        match ucli_dispatch(["pkg-manifest", "app", "0.1.0", "core@1.0.0=$hex"]) {
+            .None => assert false
+            .Some(answer) => assert answer == .Ok("manifest:app@0.1.0\ncore@1.0.0=$hex")
+        }
+        match ucli_dispatch(["pkg-manifest", "app", "0.1.0", "core@1.0.0=nope"]) {
+            .None => assert false
+            .Some(answer) => match answer {
+                .Ok(_) => assert false
+                .Err(msg) => assert msg.contains("pkg:")
+            }
+        }
+    }
+}
+
+test "ucli_dispatch parses a config file and reads one key" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            let path = "/mem/ucli-config/live.toml"
+            std.sys.Fs.make_dir_all("/mem/ucli-config")?
+            std.sys.write_text(path, "name = \"unison\"\n[server]\nport = 9100\n")?
+            match ucli_dispatch(["config", path.clone()]) {
+                .None => assert false
+                .Some(answer) => match answer {
+                    .Ok(text) => {
+                        assert text.contains("name = \"unison\"")
+                        assert text.contains("server.port = 9100")
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            match ucli_dispatch(["config", path.clone(), "server.port"]) {
+                .None => assert false
+                .Some(answer) => assert answer == .Ok("9100")
+            }
+            match ucli_dispatch(["config", path.clone(), "nope"]) {
+                .None => assert false
+                .Some(answer) => match answer {
+                    .Ok(_) => assert false
+                    .Err(msg) => assert msg.contains("no such key")
+                }
+            }
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
+}
+
+test "ucli_dispatch diagnoses a source file through the LSP lane" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            let path = "/mem/ucli-lsp/good.blood"
+            std.sys.Fs.make_dir_all("/mem/ucli-lsp")?
+            std.sys.write_text(path, "(+ 20 22)")?
+            match ucli_dispatch(["lsp-diag", path.clone()]) {
+                .None => assert false
+                .Some(answer) => assert answer == .Ok("$path: no diagnostics")
+            }
+            let bad_path = "/mem/ucli-lsp/bad.blood"
+            std.sys.write_text(bad_path, "(let x")?
+            match ucli_dispatch(["lsp-diag", bad_path]) {
+                .None => assert false
+                .Some(answer) => match answer {
+                    .Ok(text) => assert text.contains("Unclosed"),
+                    .Err(_) => assert false
+                }
+            }
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
+}
+
+test "ucli_dispatch audits a store and reports a healthy one as intact" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/ucli-store"
+            let body = definition_body(Definition.TermDef {
+                term: Term.Int(42),
+                typ: Type.Builtin(BuiltinType.IntType),
+            })?
+            let r = put_object(root, body)?
+            put_ref(root, "main", "answer", r)?
+            match ucli_dispatch(["store-report", root]) {
+                .None => assert false
+                .Some(answer) => match answer {
+                    .Ok(text) => {
+                        assert text.contains("store: intact")
+                        assert text.contains("reachable refs: 1")
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
+}
+
+test "ucli_dispatch ranks files against a query" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            let path = "/mem/ucli-rank/doc.blood"
+            std.sys.Fs.make_dir_all("/mem/ucli-rank")?
+            std.sys.write_text(path, "retry with exponential backoff")?
+            match ucli_dispatch(["rank", "retry", path.clone()]) {
+                .None => assert false
+                .Some(answer) => match answer {
+                    .Ok(text) => assert text.contains(path),
+                    .Err(_) => assert false
+                }
+            }
+            match ucli_dispatch(["rank", "zebra", path]) {
+                .None => assert false
+                .Some(answer) => assert answer == .Ok("rank: no hits")
+            }
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
+}

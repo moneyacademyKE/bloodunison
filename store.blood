@@ -1,0 +1,164 @@
+namespace bloodunison
+
+/// Capability-safe persistent content-addressed object & branch namespace store.
+/// Uses Blood's native `needs { std.sys.Fs }` effect (zero external deps,
+/// hermetically testable via `provide { std.sys.MemFs }`, real disk under `Host`).
+@derive(Eq)
+pub enum StoreError {
+    NotFound { key: str }
+    Corrupt { expected: str, actual: str }
+    InvalidRefEntry { line: str }
+}
+
+@derive(Eq)
+pub struct NamedRef {
+    pub name: str
+    pub def_ref: DefinitionRef
+}
+
+priv fn object_dir(root: str, hex: str) -> str {
+    let prefix = hex[0..2]
+    std.path.join(std.path.join(root, "objects"), "$prefix")
+}
+
+priv fn object_path(root: str, hex: str) -> str {
+    let rest = hex[2..64]
+    std.path.join(object_dir(root, hex), "$rest.obj")
+}
+
+priv fn branch_refs_path(root: str, branch: str) -> str {
+    std.path.join(std.path.join(root, "refs"), "$branch.ns")
+}
+
+/// Store a content-addressed object under `<root>/objects/<2hex>/<62hex>.obj`.
+pub fn put_object(root: str, text: str) -> DefinitionRef needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = hash_str(text)
+    let r = DefinitionRef { hash: h }
+    let hex = ref_hex(r)
+    let dir = object_dir(root, hex)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(object_path(root, hex), text)?
+    r
+}
+
+/// Read a content-addressed object and verify its SHA-256 digest on every read.
+pub fn get_object(root: str, r: DefinitionRef) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let expected = ref_hex(r)
+    let p = object_path(root, expected)
+    if !std.sys.Fs.exists(p)? {
+        fail StoreError.NotFound { key: expected }
+    }
+    let body = std.sys.Fs.read_text(p)?
+    let actual = hash_to_hex(hash_str(body))
+    if actual != expected {
+        fail StoreError.Corrupt { expected: expected, actual: actual }
+    }
+    body
+}
+
+/// List all `(name, DefinitionRef)` bindings stored in `<root>/refs/<branch>.ns`.
+pub fn list_refs(root: str, branch: str) -> Vec<NamedRef> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let p = branch_refs_path(root, branch)
+    let out = Vec.new<NamedRef>()
+    if !std.sys.Fs.exists(p)? {
+        return out
+    }
+    let raw = std.sys.Fs.read_text(p)?
+    let lines = raw.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let eq_pos = try {
+                line.find("=")?
+            } catch {
+                std.NotFound { .. } => fail StoreError.InvalidRefEntry { line: line.clone() }
+            }
+            let nm = line[0..eq_pos]
+            let hx = line[(eq_pos + 1)..line.len()]
+            let parsed = try {
+                parse_ref_hex("$hx")?
+            } catch {
+                RefParseError { .. } => fail StoreError.InvalidRefEntry { line: line.clone() }
+            }
+            out.push(NamedRef { name: "$nm", def_ref: parsed })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Bind `name -> r` in `<root>/refs/<branch>.ns` (upserting existing name).
+pub fn put_ref(root: str, branch: str, name: str, r: DefinitionRef) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let refs_dir = std.path.join(root, "refs")
+    std.sys.Fs.make_dir_all(refs_dir)?
+    let existing = list_refs(root, branch)?
+    let buf = std.bytes.Bytes.new()
+    let replaced = false
+    let i: u64 = 0
+    while i < existing.len() {
+        let entry = existing[i]
+        if entry.name == name {
+            buf.push_str("$name=${ref_hex(r)}\n")
+            replaced = true
+        } else {
+            buf.push_str("${entry.name}=${ref_hex(entry.def_ref)}\n")
+        }
+        i += 1
+    }
+    if !replaced {
+        buf.push_str("$name=${ref_hex(r)}\n")
+    }
+    let text = buf.to_str()?
+    std.sys.write_text(branch_refs_path(root, branch), text)?
+}
+
+/// Look up `name` in `<root>/refs/<branch>.ns`.
+pub fn get_ref(root: str, branch: str, name: str) -> Option<DefinitionRef> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StoreError } {
+    let entries = list_refs(root, branch)?
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name {
+            return .Some(entries[i].def_ref)
+        }
+        i += 1
+    }
+    .None
+}
+
+test "store roundtrips objects, detects bitrot corruption, and isolates branch refs in MemFs" {
+    let ok = provide { std.sys.MemFs } {
+        try {
+            let root = "/mem/bloodunison-store"
+            let r1 = put_object(root, "(lam x (+ x 1))")?
+            let body = get_object(root, r1)?
+            assert body == "(lam x (+ x 1))"
+
+            // Tamper with stored object bytes -> get_object must fail StoreError.Corrupt
+            let bad_path = object_path(root, ref_hex(r1))
+            std.sys.write_text(bad_path, "(lam x (+ x 999))")?
+            let caught_corrupt = try {
+                let _ = get_object(root, r1)?
+                false
+            } catch {
+                StoreError.Corrupt { .. } => true
+                _ => false
+            }
+            assert caught_corrupt
+
+            // Branch-scoped refs
+            put_ref(root, "main", "inc", r1)?
+            let r2 = put_object(root, "(lam x (* x 2))")?
+            put_ref(root, "feature", "inc", r2)?
+
+            assert get_ref(root, "main", "inc")? == .Some(r1)
+            assert get_ref(root, "feature", "inc")? == .Some(r2)
+            assert get_ref(root, "main", "missing")? == .None
+            assert list_refs(root, "main")?.len() == 1
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert ok
+}
