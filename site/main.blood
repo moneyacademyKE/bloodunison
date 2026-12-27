@@ -1,0 +1,263 @@
+/// Pure-Blood website for `bloodunison` built with `anomalyco/blood-web`.
+namespace bloodunison_site
+
+priv fn brand_mark(mut v: web.View<web.NoMsg>) {
+    v.svg("0 0 32 32") { v =>
+        v.class("wordmark__icon")
+        v.aria_hidden()
+        v.svg_rect { v =>
+            v.attr("x", "3"); v.attr("y", "3"); v.attr("width", "26"); v.attr("height", "26")
+            v.attr("rx", "4"); v.attr("fill", "none"); v.attr("stroke", "currentColor"); v.attr("stroke-width", "2.6")
+        }
+        v.svg_rect { v =>
+            v.attr("x", "11"); v.attr("y", "11"); v.attr("width", "10"); v.attr("height", "10")
+            v.attr("rx", "2"); v.attr("fill", "#22d3ee")
+        }
+    }
+}
+
+priv fn draw_cmd(cmd: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("cmd")
+        v.code { v => v.text(cmd.clone()) }
+        v.button { v =>
+            v.type_attr("button")
+            v.class("cmd__btn")
+            v.client_copy(cmd, "Copied")
+            v.text("Copy")
+        }
+    }
+}
+
+priv fn draw_stat(val: str, lbl: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("stat")
+        v.div { v => v.class("stat__val"); v.text(val) }
+        v.div { v => v.class("stat__lbl"); v.text(lbl) }
+    }
+}
+
+priv fn draw_card(title: str, body: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("card")
+        v.h3 { v => v.text(title) }
+        v.p { v => v.text(body) }
+    }
+}
+
+priv fn draw_gap_row(dim: str, bu: str, gu: str, uc: str, mut v: web.View<web.NoMsg>) {
+    v.tr { v =>
+        v.td { v => v.strong { v => v.text(dim) } }
+        v.td { v => v.text(bu) }
+        v.td { v => v.text(gu) }
+        v.td { v => v.text(uc) }
+    }
+}
+
+priv fn draw_header(base: str, mut v: web.View<web.NoMsg>) {
+    v.header { v =>
+        v.class("header")
+        v.a("${base}/") { v =>
+            v.class("wordmark")
+            brand_mark(mut v)
+            v.span { v => v.text("bloodunison") }
+        }
+        v.nav { v =>
+            v.class("nav")
+            v.a("https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.0") { v => v.text("v0.1.0 Release") }
+            v.a("https://github.com/moneyacademyKE/bloodunison") { v => v.text("GitHub") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("nav__btn")
+                v.client_theme_toggle()
+                v.text("Theme")
+            }
+        }
+    }
+}
+
+priv fn home_page(base: str, css_url: str, canonical: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page")
+        draw_header(base.clone(), mut v)
+
+        v.section { v =>
+            v.class("hero")
+            v.div { v => v.class("eyebrow"); v.text("v0.1.0 · Blood v0.0.23 · zero external deps") }
+            v.h1 { v => v.text("Content-addressed runtime & trust kernel, compiled native.") }
+            v.p { v =>
+                v.class("hero__lead")
+                v.text("bloodunison ports gleamunison to native Blood — a 684 KB arm64 binary combining a Hindley-Milner compiler pipeline, immutable content-addressed store, cryptographic evidence/trust kernel, LSP diagnostics, BM25 ranking, and a stdio MCP server.")
+            }
+            v.div { v =>
+                v.class("cta-row")
+                v.a("https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.0") { v =>
+                    v.class("btn btn--primary")
+                    v.text("Download v0.1.0 (darwin-arm64)")
+                }
+                v.a("https://github.com/moneyacademyKE/bloodunison") { v =>
+                    v.class("btn")
+                    v.text("View Source")
+                }
+            }
+        }
+
+        v.section { v =>
+            v.class("stats")
+            draw_stat("684 KB", "Native Mach-O arm64 binary", mut v)
+            draw_stat("65 files", "32,307 LOC in Blood", mut v)
+            draw_stat("497 / 497", "Tests passing (0 failed)", mut v)
+            draw_stat("0 deps", "Pure Blood stdlib", mut v)
+        }
+
+        v.div { v =>
+            v.class("tabs")
+            v.attr("role", "tablist")
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bu", "overview", true); v.text("Overview") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bu", "arch", false); v.text("Architecture") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bu", "gap", false); v.text("Gap Analysis") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bu", "cli", false); v.text("CLI & Build") }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bu", "overview", true)
+            v.h2 { v => v.text("Why bloodunison") }
+            v.div { v =>
+                v.class("grid-2")
+                draw_card("Single native binary", "Sub-5ms startup with zero Erlang/OTP VM, zero SQLite runtime, and zero external dependencies.", mut v)
+                draw_card("Built-in trust & evidence", "First-class trust policies, signers, turnstile admission checks, sandbox policy, and evidence verification.", mut v)
+                draw_card("Full compiler pipeline", "Lexer, parser, AST, formatter, elaborator, unification, type inference, effects, lowering, eval, and REPL.", mut v)
+                draw_card("Bankai parity surface", "Ships BM25 ranking, LLM wire/budget controls, metrics, TOML config parser, LSP diagnostics, and MCP stdio.", mut v)
+            }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bu", "arch", false)
+            v.h2 { v => v.text("Subsystem map (65 .blood files)") }
+            v.div { v =>
+                v.class("table-wrap")
+                v.table { v =>
+                    v.thead { v => v.tr { v => v.th { v => v.text("Layer") }; v.th { v => v.text("Modules") } } }
+                    v.tbody { v =>
+                        v.tr { v => v.td { v => v.strong { v => v.text("Syntax & Format") } }; v.td { v => v.text("lexer, parser, ast, formatter, source_budget") } }
+                        v.tr { v => v.td { v => v.strong { v => v.text("Types & Effects") } }; v.td { v => v.text("elab_types, elaborate, unify, inference, typecheck, type_pretty, effects, effect_evidence, evidence") } }
+                        v.tr { v => v.td { v => v.strong { v => v.text("Execution") } }; v.td { v => v.text("lower, eval, pipeline, repl, test_runner, cancellation") } }
+                        v.tr { v => v.td { v => v.strong { v => v.text("Identity & Store") } }; v.td { v => v.text("identity, definition_refs, namespace, codebase, store, store_deps, store_log, store_report, branch_scope, patch, pkg, sync, verify, genesis") } }
+                        v.tr { v => v.td { v => v.strong { v => v.text("Trust & Security") } }; v.td { v => v.text("trust, turnstile, sandbox_policy") } }
+                        v.tr { v => v.td { v => v.strong { v => v.text("Agent / MCP / LSP") } }; v.td { v => v.text("agent_surface, generation_loop, mcp_session, mcp_tools, lsp, sap, codecs, transcript, transcript_json, run_ref") } }
+                        v.tr { v => v.td { v => v.strong { v => v.text("Search / LLM / CLI") } }; v.td { v => v.text("rank, rank_bm25, llm, llm_budget, llm_controls, llm_wire, metrics, config, main, cli_ext") } }
+                    }
+                }
+            }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bu", "gap", false)
+            v.h2 { v => v.text("Gap analysis vs. main competitors") }
+            v.p { v => v.text("Pick bloodunison for a tiny, zero-dependency native content-addressed runtime with built-in trust/evidence/MCP primitives. Pick Unison 1.0 for a larger general-purpose ecosystem and managed cloud execution.") }
+            v.div { v =>
+                v.class("table-wrap")
+                v.table { v =>
+                    v.thead { v =>
+                        v.tr { v =>
+                            v.th { v => v.text("Capability") }
+                            v.th { v => v.text("bloodunison (v0.1.0)") }
+                            v.th { v => v.text("gleamunison (BEAM)") }
+                            v.th { v => v.text("Unison (ucm 1.0)") }
+                        }
+                    }
+                    v.tbody { v =>
+                        draw_gap_row("Binary / Footprint", "684 KB native arm64, 0 deps", "Erlang/OTP BEAM + packages", "Haskell ucm + SQLite", mut v)
+                        draw_gap_row("Startup Latency", "Sub-5ms native", "BEAM VM boot", "ucm + SQLite init", mut v)
+                        draw_gap_row("Content-Addressed AST", "Yes (immutable refs/patches)", "Yes", "Yes (reference impl)", mut v)
+                        draw_gap_row("Trust / Evidence Kernel", "Built-in", "Built-in", "Abilities only", mut v)
+                        draw_gap_row("Agent / MCP / LSP", "Built-in stdio", "Built-in stdio", "External tooling", mut v)
+                        draw_gap_row("Cloud Execution", "Local store + verify", "Local", "Unison Cloud (paid)", mut v)
+                        draw_gap_row("Ecosystem Maturity", "Small (Bankai parity)", "Small", "Large (Unison Share)", mut v)
+                    }
+                }
+            }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bu", "cli", false)
+            v.h2 { v => v.text("CLI & build from source") }
+            draw_cmd("blood check && blood test && blood build bloodunison.main -o ~/.local/bin/bloodunison", mut v)
+            draw_cmd("bloodunison eval '(+ 1 2)'", mut v)
+            draw_cmd("bloodunison lsp-diag", mut v)
+            draw_cmd("bloodunison mcp", mut v)
+        }
+
+        v.footer { v =>
+            v.class("footer")
+            v.span { v => v.text("Built with Blood v0.0.23 + blood-web (0 KB WASM, ~3.3 KiB JS).") }
+            v.a("https://github.com/moneyacademyKE/bloodunison") { v => v.text("github.com/moneyacademyKE/bloodunison") }
+        }
+    }
+
+    let h = web.Head.new("bloodunison — native content-addressed runtime in Blood")
+    h.description = "Zero-dependency native Blood port of gleamunison with trust/evidence kernel, LSP, BM25, LLM controls, and MCP server."
+    h.canonical = canonical.clone()
+    h.theme_init = true
+    h.stylesheet(css_url)
+    h.favicon_svg("${base}/favicon.svg")
+    web.Document.from_view(move h, v)
+}
+
+priv fn not_found_page(base: str, css_url: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page")
+        draw_header(base.clone(), mut v)
+        v.section { v =>
+            v.class("hero")
+            v.h1 { v => v.text("404") }
+            v.p { v => v.class("hero__lead"); v.text("That page does not exist.") }
+            v.a("${base}/") { v => v.class("btn btn--primary"); v.text("Back home") }
+        }
+    }
+    let h = web.Head.new("Not found — bloodunison")
+    h.robots = "noindex"
+    h.stylesheet(css_url)
+    let d = web.Document.from_view(move h, v)
+    d.in_sitemap = false
+    d
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "dist" }
+    let base = "/bloodunison"
+
+    let site = web_build.Site.for_subpath(out_dir, base)
+    site.origin = "https://moneyacademyke.github.io"
+    site.public_dir = "public"
+    site.runtime_file = "/tmp/blood-web/js/blood-dom.min.js"
+
+    let css_url = site.add_asset("styles.css", "styles.css")?
+    site.add_page("/", home_page(base, css_url, site.canonical("/")))
+    site.add_page("/404.html", not_found_page(base, css_url))
+    site.add_raw(".nojekyll", "")
+    site.add_raw("llms.txt", "# bloodunison\n\nZero-dependency native Blood port of gleamunison (684 KB arm64, 497/497 tests passing).\n")
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodunison site build failed: $e")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}
