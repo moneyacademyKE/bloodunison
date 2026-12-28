@@ -1,0 +1,290 @@
+namespace bloodunison
+
+// Interactive-surface normalization for the eval, type and hash lanes (CLI and
+// REPL). Two spellings the prefix grammar rejected are the two people type
+// first: infix arithmetic (`2 + 3`) and dot-qualified stdlib names
+// (`json.encode`). Both fold into the prefix form the elaborator already
+// knows, over the token stream, before any term is built.
+//
+// The scope is deliberate. `parse_string` stays the raw prefix grammar and
+// still serves the source lanes (format, lsp, verify, pipeline, mcp_session),
+// where rewriting text would move content addresses and reformat code nobody
+// asked to have reformatted. Inside parentheses the surface stays prefix: the
+// fold happens at the head of one expression, and a reserved form head is
+// never reassociated. Helpers are `surf_`-prefixed because every file here
+// shares one namespace.
+
+/// An expression, the index just past it, and whether this pass built it. The
+/// flag tells the head driver it holds one assembled expression rather than a
+/// term still waiting for arguments.
+priv struct SurfOut {
+    pub expr: SExpr
+    pub next: u64
+    pub folded: bool
+}
+
+/// Precedence of an infix operator symbol; 0 means "not an infix operator".
+/// Symbolic names only, so a word builtin can never read as an operator and
+/// `(concat a b)` keeps the shape it has always had.
+priv fn surf_prec(name: str) -> u64 {
+    if name == "*" || name == "/" { return 2 }
+    if name == "+" || name == "-" { return 1 }
+    if name == "==" || name == "<" || name == ">" { return 1 }
+    0
+}
+
+priv fn surf_symbol(tokens: Vec<TokenInfo>, i: u64) -> Option<str> {
+    if i < tokens.len() {
+        if tokens[i].token is Token.Symbol(name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// The forms whose head symbol is syntax rather than a function: reassociating
+/// `(lam (x) x)` into an application would break the language.
+priv fn surf_reserved(tokens: Vec<TokenInfo>) -> bool {
+    if surf_symbol(tokens, 0) is .Some(name) {
+        if name == "lam" || name == "let" || name == "let*" || name == "fn*" || name == "if" || name == "do" || name == "handle" || name == "match" || name == "use" || name == "chain" || name == "def" || name == "define" || name == "quote" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn surf_list(move items: Vec<SExpr>, span: Span) -> SExpr {
+    SExpr.SListExpr { items: items, span: span }
+}
+
+/// One atom, read through the parser's own walker so quotation, admission
+/// refusal and unterminated strings keep the exact behaviour of the raw
+/// grammar instead of a second copy of those rules.
+priv fn surf_atom(tokens: Vec<TokenInfo>, i: u64) -> SurfOut fails { ParseError } {
+    let res = parse_sexpr_at(tokens, i)?
+    SurfOut { expr: res.expr, next: res.next_pos, folded: false }
+}
+
+priv fn surf_operand(tokens: Vec<TokenInfo>, i: u64) -> SurfOut fails { ParseError } {
+    if i >= tokens.len() {
+        fail ParseError { message: "Unexpected EOF", span: Span { line: 1, col: 1 } }
+    }
+    if tokens[i].token is Token.LParen {
+        return surf_group(tokens, i)?
+    }
+    surf_atom(tokens, i)?
+}
+
+/// A balanced group: each element is normalized on its own and the list keeps
+/// its shape. A one-element list is already transparent to `sexpr_to_term`, so
+/// `(2 + 3)` needs no unwrap to act as a single operand.
+priv fn surf_group(tokens: Vec<TokenInfo>, i: u64) -> SurfOut fails { ParseError } {
+    let open_span = tokens[i].span
+    let items = Vec.new<SExpr>()
+    let pos = i + 1
+    let closed = false
+    while !closed && pos < tokens.len() {
+        if tokens[pos].token is Token.RParen {
+            closed = true
+        } else {
+            let e = surf_expr(tokens, pos, 1)?
+            items.push(move e.expr)
+            pos = e.next
+        }
+    }
+    if !closed {
+        fail ParseError { message: "Unclosed (", span: open_span }
+    }
+    SurfOut { expr: surf_list(move items, open_span), next: pos + 1, folded: false }
+}
+
+/// Precedence climbing, left-associative: the right side of an operator only
+/// absorbs operators that bind tighter, so `10 - 3 - 2` folds to
+/// `(- (- 10 3) 2)` and `2 + 3 * 4` to `(+ 2 (* 3 4))`.
+priv fn surf_expr(tokens: Vec<TokenInfo>, i: u64, min: u64) -> SurfOut fails { ParseError } {
+    let lhs = surf_operand(tokens, i)?
+    let start_span = tokens[i].span
+    let acc = lhs.expr
+    let pos = lhs.next
+    let folded = lhs.folded
+    let more = true
+    while more && pos < tokens.len() {
+        if surf_symbol(tokens, pos) is .Some(op) {
+            let lvl = surf_prec(op)
+            if lvl > 0 && lvl >= min {
+                if pos + 1 >= tokens.len() {
+                    fail ParseError { message: "Unexpected EOF", span: tokens[pos].span }
+                }
+                let op_span = tokens[pos].span
+                let rhs = surf_expr(tokens, pos + 1, lvl + 1)?
+                let rhs_val = rhs.expr
+                let rhs_next = rhs.next
+                let parts = Vec.new<SExpr>()
+                parts.push(SExpr.SAtom { token: Token.Symbol(move op), span: op_span })
+                parts.push(move acc)
+                parts.push(move rhs_val)
+                acc = surf_list(move parts, start_span)
+                folded = true
+                pos = rhs_next
+            } else {
+                more = false
+            }
+        } else {
+            more = false
+        }
+    }
+    SurfOut { expr: acc, next: pos, folded: folded }
+}
+
+/// The head of one interactive expression: an infix fold, or a named term
+/// followed by juxtaposed arguments (`json.encode 1`, `f a b`) - never both.
+/// Only a bare name may take juxtaposed arguments, so `1 2` stays the
+/// two-expressions-in-one-form mistake it has always been reported as.
+priv fn surf_head(tokens: Vec<TokenInfo>) -> SurfOut fails { ParseError } {
+    let first = surf_expr(tokens, 0, 1)?
+    let head_span = tokens[0].span
+    let folded = first.folded
+    let term = first.expr
+    let cur = first.next
+    if folded || surf_reserved(tokens) {
+        return SurfOut { expr: term, next: cur, folded: folded }
+    }
+    if surf_symbol(tokens, 0) is .None {
+        return SurfOut { expr: term, next: cur, folded: folded }
+    }
+    let more = true
+    while more && cur < tokens.len() {
+        if tokens[cur].token is Token.RParen {
+            more = false
+        } else {
+            let arg = surf_expr(tokens, cur, 1)?
+            let arg_val = arg.expr
+            let arg_next = arg.next
+            let parts = Vec.new<SExpr>()
+            parts.push(move term)
+            parts.push(move arg_val)
+            term = surf_list(move parts, head_span)
+            folded = true
+            cur = arg_next
+        }
+    }
+    SurfOut { expr: term, next: cur, folded: folded }
+}
+
+/// `json.encode` -> `json-encode`, `str.upper` -> `str-upper`. Every defined
+/// name in the language is hyphenated and none contains a dot, so a dotted
+/// symbol could not resolve before this pass and rewriting one cannot shadow
+/// anything. String literals (the lexer carries them as quoted symbols) and
+/// names with an empty segment (`json.`) are left alone: a malformed qualifier
+/// keeps reporting the elaborator's unknown-name error rather than being
+/// guessed at.
+priv fn surf_unqualify(name: str) -> str {
+    if !name.contains(".") {
+        return name.clone()
+    }
+    if name.starts_with("\"") || name.ends_with("\"") {
+        return name.clone()
+    }
+    let segs = name.split(".")
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < segs.len() {
+        if segs[i].len() == 0 {
+            return name.clone()
+        }
+        out.push(segs[i].clone())
+        i += 1
+    }
+    std.text.join(out, "-")
+}
+
+priv fn surf_qualifiers(tokens: Vec<TokenInfo>) -> Vec<TokenInfo> {
+    let out = Vec.new<TokenInfo>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].token is Token.Symbol(name) {
+            let here = tokens[i].span
+            out.push(TokenInfo { token: Token.Symbol(surf_unqualify(name)), span: here })
+        } else {
+            out.push(tokens[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parse one interactive expression. Prefix S-expressions pass through
+/// unchanged; infix arithmetic, juxtaposed application and dot-qualified names
+/// fold into that form.
+pub fn parse_surface_expr(input: str) -> SurfaceTerm fails { ParseError } {
+    let tokens = surf_qualifiers(drop_comments(tokenize(input)))
+    if tokens.len() == 0 {
+        fail ParseError { message: "Empty input", span: Span { line: 0, col: 0 } }
+    }
+    let res = surf_head(tokens)?
+    if res.next < tokens.len() {
+        fail ParseError { message: "Extra tokens after expression", span: tokens[res.next].span }
+    }
+    sexpr_to_term(res.expr)?
+}
+
+priv fn surf_text(input: str) -> str {
+    eval_expr_text(input).text
+}
+
+priv fn surf_raw_fails(input: str) -> bool {
+    try {
+        let _ = parse_string(input)?
+        false
+    } catch {
+        ParseError { .. } => true
+    }
+}
+
+test "infix folds to prefix application with precedence and left associativity" {
+    assert surf_text("2 + 3") == "5"
+    assert surf_text("2 + 3 * 4") == "14"
+    assert surf_text("2 * 3 + 4") == "10"
+    assert surf_text("10 - 3 - 2") == "5"
+    assert surf_text("100 / 5 / 2") == "10"
+    assert surf_text("(2 + 3) * 4") == "20"
+    assert surf_text("(+ 2 3) + 4") == "9"
+    assert surf_text("1 + 2 == 3") == surf_text("(== (+ 1 2) 3)")
+}
+
+test "dot-qualified and juxtaposed stdlib calls resolve to hyphenated names" {
+    assert surf_text("json.encode 1") == "1"
+    assert surf_text("json.encode (2 + 3)") == "5"
+    assert surf_text("(json.encode 42)") == "42"
+    assert surf_text("str.upper \"ab\"") == "AB"
+    assert surf_text("len (list 1 2 3)") == "3"
+    assert surf_text("list-map (lam (x) (* x 2)) (list 1 2)") == "(list 2 4)"
+}
+
+test "prefix structure survives the surface pass untouched" {
+    assert surf_text("(+ 2 3)") == "5"
+    assert surf_text("(len (list 1 2 3))") == "3"
+    assert surf_text("(list-map (lam (x) (* x 2)) (list 1 2 3))") == "(list 2 4 6)"
+    assert surf_text("(let* ((a 2) (b 3)) (+ a b))") == "5"
+    assert surf_text("(lam (x) x)") == "<closure>"
+    assert surf_text("(if 1 10 20)") == "10"
+}
+
+/// Absence gate for the scope decision: this is an interactive convenience,
+/// not a new source grammar. The raw parser must still refuse both new
+/// spellings, and a name that cannot be qualified must still be reported
+/// rather than silently rewritten.
+test "the raw prefix grammar is untouched by the surface pass" {
+    assert surf_raw_fails("2 + 3")
+    assert surf_raw_fails("json.encode 1")
+    assert surf_raw_fails("1 2")
+    assert !surf_raw_fails("(+ 2 3)")
+    assert surf_text("(json. 1)").contains("json.")
+}
+
+test "an unfinished expression reports a position instead of a crash" {
+    assert !eval_expr_text("2 +").ok
+    assert surf_text("2 +").starts_with("parse error at 1:3")
+    assert surf_text("(2 + 3").contains("Unclosed (")
+    assert surf_text("1 2").contains("one expression per form")
+}

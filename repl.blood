@@ -153,7 +153,7 @@ priv struct DefineForm {
 /// `:type <expr>` — infer and pretty-print a type without touching state.
 priv fn repl_type_line(state: ReplState, expr: str) -> str {
     let surf = try {
-        parse_string(expr)?
+        parse_surface_expr(expr)?
     } catch {
         ParseError { message, span } => return parse_error_text(message, span)
     }
@@ -172,7 +172,7 @@ priv fn repl_type_line(state: ReplState, expr: str) -> str {
 /// `:hash <expr>` — the content address of the elaborated, typed definition.
 priv fn repl_hash_line(state: ReplState, expr: str) -> str {
     let surf = try {
-        parse_string(expr)?
+        parse_surface_expr(expr)?
     } catch {
         ParseError { message, span } => return parse_error_text(message, span)
     }
@@ -358,7 +358,7 @@ pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs
         return ok_outcome("hash", out.clone(), "", out)
     }
     let surf = try {
-        parse_string(trimmed)?
+        parse_surface_expr(trimmed)?
     } catch {
         ParseError { message, span } => return err_outcome("eval", parse_error_text(message, span))
     }
@@ -438,7 +438,7 @@ pub fn repl_eval_line(mut state: ReplState, line: str) -> str {
         return repl_hash_line(state, trimmed.replace(":hash ", ""))
     }
     let surf = try {
-        parse_string(trimmed)?
+        parse_surface_expr(trimmed)?
     } catch {
         ParseError { message, span } => return parse_error_text(message, span)
     }

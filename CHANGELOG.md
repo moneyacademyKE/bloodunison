@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.2.0 - 2026-12-29
+
+### Added
+
+- **The eval lanes accept the two spellings people type first.** `2 + 3` now folds to
+  `(+ 2 3)`, with precedence (`*` and `/` bind tighter than `+`, `-`, `==`, `<`,
+  `>`) and left associativity (`10 - 3 - 2` is `(10 - 3) - 2`), and `json.encode`
+  resolves to the hyphenated definition `json-encode`. Juxtaposed application
+  works at the head of an expression too, so `json.encode 1` is `(json-encode 1)`
+  and `2 + 3 * 4` is `(+ 2 (* 3 4))`. `eval_surface.blood`
+  (`parse_surface_expr`) does the fold over the token stream, so quotation,
+  string atoms and admission refusals keep the lexer's existing behaviour
+  instead of gaining a second copy of those rules.
+- **A bare text result prints as itself.** `eval "json.encode 1"` emits `1`,
+  pipeable into `jq`, rather than the quoted echo `"1"`. Text nested in a list or
+  map still prints quoted, which is where the two renderings have to agree.
+- CLI `eval`/`type`/`hash`, REPL plain lines and REPL `--json` lines all route
+  through the surface pass.
+
+### Scope
+
+- `parse_string` stays the raw prefix grammar, and the source lanes (format, lsp,
+  verify, pipeline, mcp_session) keep using it. Rewriting text in a lane that
+  stores, hashes or reformats programs would move content addresses and reformat
+  code nobody asked to have reformatted. Inside parentheses the surface stays
+  prefix; a reserved form head (`lam`, `let`, `let*`, `fn*`, `if`, `do`,
+  `handle`, `match`, `use`, `chain`, `def`, `define`, `quote`) is never
+  reassociated.
+- Infix folds only for symbolic operators, so a word builtin can never be read
+  as an operator and `(concat a b)` keeps its shape.
+
 ## v0.1.1 - 2026-12-29
 
 ### Added

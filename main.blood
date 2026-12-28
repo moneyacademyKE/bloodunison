@@ -35,6 +35,17 @@ pub struct Verdict {
     pub text: str
 }
 
+/// Text printed for a whole expression's value. A bare text value prints as
+/// itself, so `eval "json.encode 1"` emits valid JSON instead of the quoted
+/// echo `"1"` that broke `| jq`; text nested in a list or map keeps the quoted
+/// rendering from `format_value`, which is where the two forms stay consistent.
+priv fn cli_value_text(v: Value) -> str {
+    match v {
+        Value.VText(s) => s.clone()
+        _ => format_value(v)
+    }
+}
+
 priv fn ok_v(text: str) -> Verdict {
     Verdict { ok: true, text: text.clone() }
 }
@@ -44,7 +55,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.1.1"
+    "0.2.0"
 }
 
 priv fn cli_verbs() -> str {
@@ -52,7 +63,7 @@ priv fn cli_verbs() -> str {
 }
 
 priv fn cli_usage() -> str {
-    "bloodunison ${bu_version()} - usage: bloodunison <eval|type|hash|format> '<expr>' | bloodunison <repl|mcp> | grammar: one prefix S-expression, e.g. (+ 2 3) - no infix operators, stdlib names are hyphenated (json-encode, str-upper) | exit status: 0 accepted, 1 failed, 2 stdout write failed"
+    "bloodunison ${bu_version()} - usage: bloodunison <eval|type|hash|format> '<expr>' | bloodunison <repl|mcp> | grammar: prefix S-expressions ((+ 2 3)) plus infix sugar (2 + 3, json.encode 1; * and / bind tighter, left-associative, dotted names fold to the hyphenated ones) | exit status: 0 accepted, 1 failed, 2 stdout write failed"
 }
 
 pub fn eval_expr_host_text(expr: str) -> Verdict needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -60,7 +71,7 @@ pub fn eval_expr_host_text(expr: str) -> Verdict needs { std.sys.Fs, std.sys.Env
     let tc = default_type_cache()
     let cb = empty_codebase()
     let surf = try {
-        parse_string(expr)?
+        parse_surface_expr(expr)?
     } catch {
         ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
@@ -75,7 +86,7 @@ pub fn eval_expr_host_text(expr: str) -> Verdict needs { std.sys.Fs, std.sys.Env
         e => return err_v("type error: ${describe_inference_error(e)}")
     }
     try {
-        ok_v(format_value(eval_term_host(elab.term, empty_env(), cb)?))
+        ok_v(cli_value_text(eval_term_host(elab.term, empty_env(), cb)?))
     } catch {
         EvalError { message } => err_v("eval error: $message")
     }
@@ -86,7 +97,7 @@ pub fn eval_expr_text(expr: str) -> Verdict {
     let tc = default_type_cache()
     let cb = empty_codebase()
     let surf = try {
-        parse_string(expr)?
+        parse_surface_expr(expr)?
     } catch {
         ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
@@ -101,7 +112,7 @@ pub fn eval_expr_text(expr: str) -> Verdict {
         e => return err_v("type error: ${describe_inference_error(e)}")
     }
     try {
-        ok_v(format_value(eval_term(elab.term, empty_env(), cb)?))
+        ok_v(cli_value_text(eval_term(elab.term, empty_env(), cb)?))
     } catch {
         EvalError { message } => err_v("eval error: $message")
     }
@@ -111,7 +122,7 @@ pub fn type_expr_text(expr: str) -> Verdict {
     let ctx = default_eval_ctx()
     let tc = default_type_cache()
     let surf = try {
-        parse_string(expr)?
+        parse_surface_expr(expr)?
     } catch {
         ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
@@ -131,7 +142,7 @@ pub fn hash_expr_text(expr: str) -> Verdict {
     let ctx = default_eval_ctx()
     let tc = default_type_cache()
     let surf = try {
-        parse_string(expr)?
+        parse_surface_expr(expr)?
     } catch {
         ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
@@ -460,7 +471,7 @@ test "every CLI failure path reports a failed verdict" {
     cases.push("(bogus 1)")
     cases.push("(+ 1 \"s\")")
     cases.push("(+ 1")
-    cases.push("2 + 3")
+    cases.push("2 +")
     let i: u64 = 0
     while i < cases.len() {
         let one = Vec.new<str>()
@@ -487,20 +498,50 @@ test "every CLI failure path reports a failed verdict" {
 test "stdlib calls reach the CLI lanes with an accepted verdict" {
     let r1 = eval_expr_text("(json-encode 42)")
     assert r1.ok
-    assert r1.text == "\"42\""
+    assert r1.text == "42"
     let r2 = eval_expr_text("(str-upper \"a\")")
     assert r2.ok
-    assert r2.text == "\"A\""
+    assert r2.text == "A"
     let r3 = eval_expr_text("(+ 2 3)")
     assert r3.ok
     assert r3.text == "5"
 }
 
-test "parse failures render once and name the prefix grammar" {
+test "the eval lanes accept infix, juxtaposition and dotted stdlib names" {
+    let e1 = Vec.new<str>()
+    e1.push("eval")
+    e1.push("2 + 3")
+    let r1 = handle_cli(e1)
+    assert r1.ok
+    assert r1.text == "5"
+    let e2 = Vec.new<str>()
+    e2.push("eval")
+    e2.push("json.encode 1")
+    let r2 = handle_cli(e2)
+    assert r2.ok
+    assert r2.text == "1"
+    let tv = Vec.new<str>()
+    tv.push("type")
+    tv.push("2 * 3 + 4")
+    let tr0 = handle_cli(tv)
+    assert tr0.ok
+    assert tr0.text == "Int"
+    let tr = type_expr_text("2 + 3")
+    assert tr.ok
+    assert tr.text == "Int"
+    let hs = hash_expr_text("2 + 3")
+    assert hs.ok
+    assert hs.text == hash_expr_text("(+ 2 3)").text
+}
+
+test "parse failures render once and name both accepted spellings" {
     let res = eval_expr_text("2 + 3")
-    assert !res.ok
-    assert res.text.starts_with("parse error at ")
-    assert res.text.contains("prefix S-expressions")
+    assert res.ok
+    assert res.text == "5"
+    let bad = eval_expr_text("1 2")
+    assert !bad.ok
+    assert bad.text.starts_with("parse error at ")
+    assert bad.text.contains("one expression per form")
     let plain = parse_error_text("Unclosed (", Span { line: 1, col: 4 })
     assert plain == "parse error at 1:4: Unclosed ("
 }

@@ -31,9 +31,14 @@ bloodunison <repl|mcp|version>
 
 Grammar and exit contract:
 
-- Expressions are **prefix S-expressions only**: write `(+ 2 3)`, not `2 + 3`.
-  There are no infix operators, and stdlib names are hyphenated (`json-encode`,
-  `str-upper`, `range`) rather than dotted (`json.encode`).
+- An expression is **prefix** (`(+ 2 3)`) or **infix** (`2 + 3`), which folds to
+  prefix before elaboration: `*` and `/` bind tighter than `+`, `-`, `==`, `<`,
+  `>`, chains are left-associative (`10 - 3 - 2` is `(- (- 10 3) 2)`), and
+  parentheses group. At the head of an expression a bare name also takes
+  juxtaposed arguments, so `json.encode 1` is `(json-encode 1)`. Defined names
+  are hyphenated; a dotted spelling folds to its hyphenated form, and the fold
+  applies to the interactive lanes only -- `format`, `verify` and the lsp read
+  the raw prefix grammar.
 - Exit status comes from the expression's **verdict**, not from whether stdout
   took the bytes: `0` accepted, `1` the expression or command failed (parse,
   elaborate, type, or eval), `2` the write itself failed. `type`/`hash`/`format`

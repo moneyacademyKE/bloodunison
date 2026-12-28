@@ -7,7 +7,8 @@ pub enum SExpr {
     SListExpr { items: Vec<SExpr>, span: Span }
 }
 
-priv struct ParseSExprOut {
+/// `parse_sexpr_at` result: the expression and the index just past it.
+pub struct ParseSExprOut {
     pub expr: SExpr
     pub next_pos: u64
 }
@@ -34,7 +35,10 @@ priv fn quoted_inner(name: str) -> Option<str> {
     }
 }
 
-priv fn parse_sexpr_at(tokens: Vec<TokenInfo>, start: u64) -> ParseSExprOut fails { ParseError } {
+/// One atom or one balanced group at `start`, plus the index just past it.
+/// Public so `eval_surface.blood` reads its atoms through this walker instead of
+/// carrying a second copy of the paren, quotation and refusal rules.
+pub fn parse_sexpr_at(tokens: Vec<TokenInfo>, start: u64) -> ParseSExprOut fails { ParseError } {
     let i = start
     let n = tokens.len()
     while i < n {
@@ -524,13 +528,13 @@ pub fn parse_string(input: str) -> SurfaceTerm fails { ParseError } {
     sexpr_to_term(res.expr)?
 }
 
-/// Render a parse failure as one line of CLI/REPL text. The extra hint earns
-/// its place: an infix mistake (2 + 3) halts on the operator, and the bare
-/// "Extra tokens after expression" never said the surface grammar is prefix-only.
+/// Render a parse failure as one line of CLI/REPL text. The hint earns its
+/// place: the bare "Extra tokens after expression" never said that one form
+/// carries one expression, in either spelling.
 pub fn parse_error_text(message: str, span: Span) -> str {
     let base = "parse error at ${span.line}:${span.col}: $message"
     if message == "Extra tokens after expression" {
-        "$base (prefix S-expressions only: write (+ 2 3), not 2 + 3)"
+        "$base (one expression per form: prefix (+ 2 3) or infix 2 + 3)"
     } else {
         base
     }
