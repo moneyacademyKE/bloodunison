@@ -1,0 +1,352 @@
+namespace bloodunison
+
+/// Module-loader form parser (`require`, `:load`, `:reload`), multi-line
+/// balanced-paren reader, and NDJSON REPL wire formatter.
+@derive(Eq)
+pub struct RequireForm {
+    pub path: str
+    pub reload: bool
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn slice_owned(s: str, start: u64, end: u64) -> str {
+    let view_part = s[start..end]
+    "$view_part"
+}
+
+/// Net parenthesis depth change across `line`: `(` adds 1, `)` subtracts 1.
+/// Ignores parentheses inside `"..."` string literals (respecting `\"` and
+/// `\\` escapes) and `;` line comments.
+pub fn paren_depth_delta(line: str) -> i64 {
+    let n = line.len()
+    let i: u64 = 0
+    let depth: i64 = 0
+    let in_string = false
+    let escaped = false
+    let in_comment = false
+    while i < n {
+        let b = line.byte(i)
+        if in_comment {
+            if b == 10 {
+                in_comment = false
+            }
+        } else if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_string = false
+            }
+        } else {
+            if b == 59 {
+                in_comment = true
+            } else if b == 34 {
+                in_string = true
+            } else if b == 40 {
+                depth += 1
+            } else if b == 41 {
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    depth
+}
+
+/// Split a multi-form `.bu` source string (with `;` comments, blank lines,
+/// multi-line `(define ...)` forms, colon commands, and atoms) into individual
+/// complete top-level form strings ready for `repl_eval_line`.
+pub fn split_top_level_forms(src: str) -> Vec<str> {
+    let forms = Vec.new<str>()
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = src.byte(i)
+            if is_ascii_ws(b) {
+                i += 1
+            } else if b == 59 {
+                while i < n && src.byte(i) != 10 {
+                    i += 1
+                }
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let b = src.byte(i)
+        if b == 40 {
+            let start = i
+            let depth: i64 = 1
+            let in_string = false
+            let escaped = false
+            let in_comment = false
+            i += 1
+            while i < n && depth > 0 {
+                let c = src.byte(i)
+                if in_comment {
+                    if c == 10 {
+                        in_comment = false
+                    }
+                } else if in_string {
+                    if escaped {
+                        escaped = false
+                    } else if c == 92 {
+                        escaped = true
+                    } else if c == 34 {
+                        in_string = false
+                    }
+                } else {
+                    if c == 59 {
+                        in_comment = true
+                    } else if c == 34 {
+                        in_string = true
+                    } else if c == 40 {
+                        depth += 1
+                    } else if c == 41 {
+                        depth -= 1
+                    }
+                }
+                i += 1
+            }
+            let form = slice_owned(src, start, i).trim()
+            if !form.is_empty() {
+                forms.push(form)
+            }
+        } else if b == 58 {
+            let start = i
+            while i < n && src.byte(i) != 10 {
+                i += 1
+            }
+            let form = slice_owned(src, start, i).trim()
+            if !form.is_empty() {
+                forms.push(form)
+            }
+        } else if b == 34 {
+            let start = i
+            let escaped = false
+            i += 1
+            while i < n {
+                let c = src.byte(i)
+                i += 1
+                if escaped {
+                    escaped = false
+                } else if c == 92 {
+                    escaped = true
+                } else if c == 34 {
+                    break
+                }
+            }
+            let form = slice_owned(src, start, i)
+            forms.push(form)
+        } else {
+            let start = i
+            if b == 41 {
+                i += 1
+            } else {
+                while i < n {
+                    let c = src.byte(i)
+                    if is_ascii_ws(c) || c == 40 || c == 41 || c == 59 {
+                        break
+                    }
+                    i += 1
+                }
+            }
+            let form = slice_owned(src, start, i).trim()
+            if !form.is_empty() {
+                forms.push(form)
+            }
+        }
+    }
+    forms
+}
+
+/// Recognize module-load directives:
+/// - `(require "path/to/mod.bu")`
+/// - `(require "path/to/mod.bu" :reload)`
+/// - `:load path/to/mod.bu`
+/// - `:reload path/to/mod.bu`
+pub fn parse_require_line(line: str) -> Option<RequireForm> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with(":load ") {
+        let rest = slice_owned(trimmed, 6, trimmed.len()).trim()
+        if rest.is_empty() {
+            return .None
+        }
+        return .Some(RequireForm { path: rest, reload: false })
+    }
+    if trimmed.starts_with(":reload ") {
+        let rest = slice_owned(trimmed, 8, trimmed.len()).trim()
+        if rest.is_empty() {
+            return .None
+        }
+        return .Some(RequireForm { path: rest, reload: true })
+    }
+    if trimmed.starts_with("(") && trimmed.ends_with(")") && trimmed.len() >= 2 {
+        let inner = slice_owned(trimmed, 1, trimmed.len() - 1).trim()
+        if !inner.starts_with("require") || inner.len() <= 7 {
+            return .None
+        }
+        if !is_ascii_ws(inner.byte(7)) {
+            return .None
+        }
+        let i: u64 = 7
+        let n = inner.len()
+        while i < n && is_ascii_ws(inner.byte(i)) {
+            i += 1
+        }
+        if i >= n || inner.byte(i) != 34 {
+            return .None
+        }
+        i += 1
+        let buf = std.bytes.Bytes.new()
+        let closed = false
+        while i < n {
+            let c = inner.byte(i)
+            if c == 92 && i + 1 < n {
+                buf.push_byte(inner.byte(i + 1))
+                i += 2
+            } else if c == 34 {
+                closed = true
+                i += 1
+                break
+            } else {
+                buf.push_byte(c)
+                i += 1
+            }
+        }
+        if !closed {
+            return .None
+        }
+        let path = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        if path.is_empty() {
+            return .None
+        }
+        let tail = slice_owned(inner, i, n).trim()
+        if tail.is_empty() {
+            return .Some(RequireForm { path: path, reload: false })
+        }
+        if tail == ":reload" {
+            return .Some(RequireForm { path: path, reload: true })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Encode a string as a JSON string literal (quoted and escaped per RFC 8259).
+pub fn json_escape_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// Emit a compact single-line NDJSON REPL response object.
+pub fn format_repl_json(
+    ok: bool,
+    kind: str,
+    output: str,
+    typ: str,
+    hash: str,
+    err: str
+) -> str {
+    let ok_s = if ok { "true" } else { "false" }
+    let k = json_escape_str(kind)
+    let o = json_escape_str(output)
+    let t = json_escape_str(typ)
+    let h = json_escape_str(hash)
+    let e = json_escape_str(err)
+    "{\"ok\":$ok_s,\"kind\":$k,\"output\":$o,\"type\":$t,\"hash\":$h,\"error\":$e}"
+}
+
+test "paren_depth_delta counts parens while ignoring strings, escapes, and comments" {
+    assert paren_depth_delta("(define (double x)") == 1
+    assert paren_depth_delta("  (* x 2))") == -1
+    assert paren_depth_delta("(define x 42)") == 0
+    assert paren_depth_delta("(define s \"(((\")") == 0
+    assert paren_depth_delta("(define s \"a\\\"((b\")") == 0
+    assert paren_depth_delta("(define s \"trail\\\\\")") == 0
+    assert paren_depth_delta("(+ 1 2) ; (((") == 0
+    assert paren_depth_delta("; ) ) )") == 0
+    assert paren_depth_delta("(let ((x \"; not a comment (\"))") == 1
+}
+
+test "split_top_level_forms handles multi-line defines, comments, and blank lines" {
+    let src = "; module header\n\n(define (add x y)\n  ; body comment (\n  (+ x y))\n\n(define greeting \"hello (world)\")\n(add 20 22) ; trailing comment\n"
+    let forms = split_top_level_forms(src)
+    assert forms.len() == 3
+    assert forms[0] == "(define (add x y)\n  ; body comment (\n  (+ x y))"
+    assert forms[1] == "(define greeting \"hello (world)\")"
+    assert forms[2] == "(add 20 22)"
+}
+
+test "split_top_level_forms handles multiple forms per line, commands, and atoms" {
+    let src = ":load lib/math.bu\n(define a 1) (define b 2)\n42\n\"hi\"\n"
+    let forms = split_top_level_forms(src)
+    assert forms.len() == 5
+    assert forms[0] == ":load lib/math.bu"
+    assert forms[1] == "(define a 1)"
+    assert forms[2] == "(define b 2)"
+    assert forms[3] == "42"
+    assert forms[4] == "\"hi\""
+}
+
+test "split_top_level_forms handles nested parens, escaped quotes, and unclosed forms" {
+    let src = "(define (msg x)\n  (concat \"a\\\"(b)\\\\\" x))\n(+ 1"
+    let forms = split_top_level_forms(src)
+    assert forms.len() == 2
+    assert forms[0] == "(define (msg x)\n  (concat \"a\\\"(b)\\\\\" x))"
+    assert forms[1] == "(+ 1"
+}
+
+test "parse_require_line recognizes all four require and load forms" {
+    let r1 = parse_require_line("(require \"path/to/mod.bu\")")
+    assert r1 == .Some(RequireForm { path: "path/to/mod.bu", reload: false })
+    let r2 = parse_require_line("  (require \"path/to/mod.bu\" :reload)  ")
+    assert r2 == .Some(RequireForm { path: "path/to/mod.bu", reload: true })
+    let r3 = parse_require_line(":load path/to/mod.bu")
+    assert r3 == .Some(RequireForm { path: "path/to/mod.bu", reload: false })
+    let r4 = parse_require_line("  :reload   path/to/mod.bu  ")
+    assert r4 == .Some(RequireForm { path: "path/to/mod.bu", reload: true })
+}
+
+test "parse_require_line rejects non-require and malformed lines" {
+    assert parse_require_line("") == .None
+    assert parse_require_line("(define x 1)") == .None
+    assert parse_require_line("(+ 1 2)") == .None
+    assert parse_require_line(":type 42") == .None
+    assert parse_require_line(":load   ") == .None
+    assert parse_require_line(":reload") == .None
+    assert parse_require_line("(require)") == .None
+    assert parse_require_line("(require \"\")") == .None
+    assert parse_require_line("(require \"a.bu\" :unknown)") == .None
+    assert parse_require_line("(require 123)") == .None
+    assert parse_require_line("(require \"unterminated)") == .None
+}
+
+test "json_escape_str and format_repl_json emit compact valid NDJSON" {
+    assert json_escape_str("hi") == "\"hi\""
+    assert json_escape_str("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+    let line_ok = format_repl_json(true, "eval", "42", "Int", "abc123", "")
+    assert line_ok == "{\"ok\":true,\"kind\":\"eval\",\"output\":\"42\",\"type\":\"Int\",\"hash\":\"abc123\",\"error\":\"\"}"
+    let line_err = format_repl_json(false, "error", "", "", "", "parse error: \"bad\"\nline 2")
+    assert line_err == "{\"ok\":false,\"kind\":\"error\",\"output\":\"\",\"type\":\"\",\"hash\":\"\",\"error\":\"parse error: \\\"bad\\\"\\nline 2\"}"
+    // Must be single-line and parseable by std.json.Value.parse.
+    assert !line_err.contains("\n")
+    let parsed_ok = std.json.Value.parse(line_ok) catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.from_i64(0)
+        }
+    }
+    let _ = parsed_ok
+}

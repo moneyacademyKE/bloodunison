@@ -17,6 +17,7 @@ priv fn format_value(v: Value) -> str {
             let inner = std.text.join(parts, " ")
             "(list $inner)"
         }
+        Value.VMap(es) => format_map_value(es)
         Value.VClosure { .. } => "<closure>"
         Value.VBuiltin { name, .. } => "<builtin:$name>"
         Value.VConstruct { ctor_ref, args } => {
@@ -226,21 +227,79 @@ priv fn run_mcp_stdio() needs { std.sys.Stdio } fails { std.sys.IoError, std.Mal
     }
 }
 
-priv fn run_repl_stdio() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let all = std.sys.Stdio.read_all_bytes(16777216)?
-    let text = all.to_str()?
-    let lines = text.lines()
-    let state = new_repl()
-    let i: u64 = 0
-    while i < lines.len() {
-        let trimmed = lines[i].trim()
-        if !trimmed.is_empty() {
-            let res = repl_eval_line(mut state, trimmed)
-            let line_out = "$res\n"
-            let out_bytes = std.bytes.of_str(line_out)
-            std.sys.Stdio.write_out(out_bytes.view_of())?
+priv fn emit_repl_outcome(outcome: ReplOutcome, json_mode: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if outcome.kind == "empty" {
+        return
+    }
+    let line_out = if json_mode {
+        let j = format_repl_json(outcome.ok, outcome.kind, outcome.output, outcome.typ, outcome.hash, outcome.err)
+        "$j\n"
+    } else if outcome.ok {
+        "${outcome.output}\n"
+    } else {
+        "${outcome.err}\n"
+    }
+    let out_bytes = std.bytes.of_str(line_out)
+    std.sys.Stdio.write_out(out_bytes.view_of())?
+}
+
+priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let state = new_host_repl()
+    let pending = ""
+    let depth: i64 = 0
+    let carry = ""
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let done = false
+    while !done {
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf, 4096)?
+        if n == 0 {
+            if !carry.trim().is_empty() {
+                let form = if pending.is_empty() { carry.clone() } else { "$pending\n$carry" }
+                let outcome = repl_eval_line_host(mut state, form)
+                emit_repl_outcome(outcome, json_mode)?
+            } else if !pending.trim().is_empty() {
+                let outcome = repl_eval_line_host(mut state, pending)
+                emit_repl_outcome(outcome, json_mode)?
+            }
+            done = true
+        } else {
+            let chunk = buf.to_str()?
+            let combined = "$carry$chunk"
+            let lines = combined.lines()
+            let ends_nl = combined.ends_with("\n")
+            let count = lines.len()
+            let limit = if ends_nl { count } else if count > 0 { count - 1 } else { 0 }
+            carry = if !ends_nl && count > 0 { lines[count - 1].clone() } else { "" }
+            let i: u64 = 0
+            while i < limit && !done {
+                let ln = lines[i]
+                if pending.is_empty() {
+                    if !ln.trim().is_empty() {
+                        depth = paren_depth_delta(ln)
+                        if depth <= 0 {
+                            let outcome = repl_eval_line_host(mut state, ln)
+                            emit_repl_outcome(outcome, json_mode)?
+                            if outcome.quit { done = true }
+                            depth = 0
+                        } else {
+                            pending = ln.clone()
+                        }
+                    }
+                } else {
+                    pending = "$pending\n$ln"
+                    depth = depth + paren_depth_delta(ln)
+                    if depth <= 0 {
+                        let outcome = repl_eval_line_host(mut state, pending)
+                        emit_repl_outcome(outcome, json_mode)?
+                        if outcome.quit { done = true }
+                        pending = ""
+                        depth = 0
+                    }
+                }
+                i += 1
+            }
         }
-        i += 1
     }
 }
 
@@ -255,8 +314,9 @@ pub fn main() -> u8 {
                 _ => 1u8
             }
         } else if args.len() >= 1 && args[0] == "repl" {
+            let json_mode = args.len() >= 2 && args[1] == "--json"
             try {
-                run_repl_stdio()?
+                run_repl_stdio(json_mode)?
                 0u8
             } catch {
                 _ => 1u8

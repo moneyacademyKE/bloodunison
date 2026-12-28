@@ -4,10 +4,33 @@ namespace bloodunison
 /// type cache, and codebase in one value. Every accepted `define` extends all
 /// three, so a later line can refer to an earlier name by its content address.
 @derive(Eq)
+pub struct ReplSnapshot {
+    pub ctx: ElabCtx
+    pub cache: TypeCache
+    pub codebase: Codebase
+    pub defined_names: Vec<str>
+    pub loaded_modules: Vec<str>
+}
+
+@derive(Eq)
 pub struct ReplState {
     pub ctx: ElabCtx
     pub cache: TypeCache
     pub codebase: Codebase
+    pub defined_names: Vec<str>
+    pub loaded_modules: Vec<str>
+    pub undo_stack: Vec<ReplSnapshot>
+}
+
+@derive(Eq)
+pub struct ReplOutcome {
+    pub ok: bool
+    pub kind: str
+    pub output: str
+    pub typ: str
+    pub hash: str
+    pub err: str
+    pub quit: bool
 }
 
 pub fn new_repl() -> ReplState {
@@ -15,11 +38,63 @@ pub fn new_repl() -> ReplState {
         ctx: default_eval_ctx()
         cache: default_type_cache()
         codebase: empty_codebase()
+        defined_names: Vec.new<str>()
+        loaded_modules: Vec.new<str>()
+        undo_stack: Vec.new<ReplSnapshot>()
+    }
+}
+
+pub fn new_host_repl() -> ReplState {
+    ReplState {
+        ctx: default_host_eval_ctx()
+        cache: default_type_cache()
+        codebase: empty_codebase()
+        defined_names: Vec.new<str>()
+        loaded_modules: Vec.new<str>()
+        undo_stack: Vec.new<ReplSnapshot>()
+    }
+}
+
+priv fn push_undo(mut state: ReplState) {
+    state.undo_stack.push(ReplSnapshot {
+        ctx: state.ctx.clone()
+        cache: state.cache.clone()
+        codebase: state.codebase.clone()
+        defined_names: state.defined_names.clone()
+        loaded_modules: state.loaded_modules.clone()
+    })
+}
+
+priv fn record_defined_name(mut state: ReplState, name: str) {
+    let i: u64 = 0
+    while i < state.defined_names.len() {
+        if state.defined_names[i] == name {
+            return
+        }
+        i += 1
+    }
+    state.defined_names.push(name.clone())
+}
+
+priv fn has_loaded_module(state: ReplState, path: str) -> bool {
+    let i: u64 = 0
+    while i < state.loaded_modules.len() {
+        if state.loaded_modules[i] == path {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn record_loaded_module(mut state: ReplState, path: str) {
+    if !has_loaded_module(state, path.clone()) {
+        state.loaded_modules.push(path.clone())
     }
 }
 
 /// Render a value the way the REPL prints it: text is quoted, lists are
-/// parenthesized, closures and builtins are named.
+/// parenthesized, maps are `{k v}`, closures and builtins are named.
 pub fn format_repl_value(v: Value) -> str {
     match v {
         Value.VInt(n) => "$n"
@@ -35,6 +110,7 @@ pub fn format_repl_value(v: Value) -> str {
             let inner = std.text.join(parts, " ")
             "(list $inner)"
         }
+        Value.VMap(es) => format_map_value(es)
         Value.VClosure { .. } => "<closure>"
         Value.VBuiltin { name, .. } => "<builtin:$name>"
         Value.VConstruct { ctor_ref, args } => {
@@ -123,10 +199,183 @@ priv fn repl_define_line(mut state: ReplState, form: DefineForm) -> str {
         e => return "type error: ${describe_inference_error(e)}"
     }
     let def = Definition.TermDef { term: term, typ: typ.clone() }
+    push_undo(mut state)
     let r = state.codebase.insert(move def)
     state.cache.put_term(r, typ.clone())
     state.ctx = state.ctx.with_name(form.name.clone(), r)
+    record_defined_name(mut state, form.name.clone())
     "defined ${form.name} : ${pretty_print(typ)}"
+}
+
+priv fn repl_vars_line(state: ReplState) -> str {
+    if state.defined_names.len() == 0 {
+        return "(no definitions)"
+    }
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < state.defined_names.len() {
+        let nm = state.defined_names[i].clone()
+        lines.push(nm)
+        i += 1
+    }
+    std.text.join(lines, " ")
+}
+
+priv fn repl_undo_line(mut state: ReplState) -> str {
+    if state.undo_stack.len() == 0 {
+        return "nothing to undo"
+    }
+    let last_idx = state.undo_stack.len() - 1
+    let snap = state.undo_stack[last_idx].clone()
+    let next_stack = Vec.new<ReplSnapshot>()
+    let i: u64 = 0
+    while i < last_idx {
+        next_stack.push(state.undo_stack[i].clone())
+        i += 1
+    }
+    state.ctx = snap.ctx
+    state.cache = snap.cache
+    state.codebase = snap.codebase
+    state.defined_names = snap.defined_names
+    state.loaded_modules = snap.loaded_modules
+    state.undo_stack = next_stack
+    "undone (codebase: ${state.codebase.len()} defs)"
+}
+
+priv fn repl_help_text() -> str {
+    "commands: (define name val), (require \"path.bu\" [:reload]), :load <path>, :reload <path>, :type <expr>, :hash <expr>, :vars, :undo, :reset, :help, :quit | maps: map-empty map-assoc map-get map-get-or map-dissoc map-keys map-vals map-has? map-merge | host: read-file write-file file-exists? list-dir env-get shell"
+}
+
+priv fn ok_outcome(kind: str, output: str, typ: str, hash: str) -> ReplOutcome {
+    ReplOutcome { ok: true, kind: kind.clone(), output: output.clone(), typ: typ.clone(), hash: hash.clone(), err: "", quit: false }
+}
+
+priv fn err_outcome(kind: str, err: str) -> ReplOutcome {
+    ReplOutcome { ok: false, kind: kind.clone(), output: "", typ: "", hash: "", err: err.clone(), quit: false }
+}
+
+priv fn repl_require_host(mut state: ReplState, req: RequireForm) -> ReplOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !req.reload && has_loaded_module(state, req.path.clone()) {
+        return ok_outcome("require", "already loaded ${req.path} (pass :reload to re-read)", "", "")
+    }
+    let src = try {
+        host_read_file(req.path.clone())?
+    } catch {
+        HostIoError { message } => return err_outcome("require", "require error: $message")
+    }
+    let forms = split_top_level_forms(src)
+    let defs_count: u64 = 0
+    let last_out = ""
+    let i: u64 = 0
+    while i < forms.len() {
+        let f = forms[i].trim()
+        if !f.is_empty() {
+            let sub = repl_eval_line_host(mut state, f)
+            if !sub.ok {
+                return err_outcome("require", "in ${req.path} form #${i + 1}: ${sub.err}")
+            }
+            if sub.kind == "define" {
+                defs_count += 1
+            }
+            last_out = sub.output
+        }
+        i += 1
+    }
+    record_loaded_module(mut state, req.path.clone())
+    let verb = if req.reload { "reloaded" } else { "loaded" }
+    let summary = if defs_count > 0 {
+        "$verb ${req.path} ($defs_count defs)"
+    } else if !last_out.is_empty() {
+        "$verb ${req.path} => $last_out"
+    } else {
+        "$verb ${req.path} (0 forms)"
+    }
+    ok_outcome("require", summary, "", "")
+}
+
+/// Host-enabled REPL evaluator supporting maps, host I/O built-ins,
+/// `(require "path.bu" [:reload])`, `:vars`, `:undo`, `:reset`, `:help`, `:quit`.
+pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ok_outcome("empty", "", "", "")
+    }
+    if trimmed == ":quit" || trimmed == ":q" {
+        return ReplOutcome { ok: true, kind: "quit", output: "bye", typ: "", hash: "", err: "", quit: true }
+    }
+    if trimmed == ":help" || trimmed == ":h" {
+        return ok_outcome("help", repl_help_text(), "", "")
+    }
+    if trimmed == ":vars" || trimmed == ":env" {
+        return ok_outcome("vars", repl_vars_line(state), "", "")
+    }
+    if trimmed == ":undo" {
+        return ok_outcome("undo", repl_undo_line(mut state), "", "")
+    }
+    if trimmed == ":reset" {
+        state = new_host_repl()
+        return ok_outcome("reset", "reset", "", "")
+    }
+    if parse_require_line(trimmed) is .Some(req) {
+        return repl_require_host(mut state, req)
+    }
+    if trimmed.starts_with(":type ") {
+        let out = repl_type_line(state, trimmed.replace(":type ", ""))
+        if out.starts_with("parse error") || out.starts_with("elaborate error") || out.starts_with("type error") {
+            return err_outcome("type", out)
+        }
+        return ok_outcome("type", out.clone(), out, "")
+    }
+    if trimmed.starts_with(":hash ") {
+        let out = repl_hash_line(state, trimmed.replace(":hash ", ""))
+        if out.starts_with("parse error") || out.starts_with("elaborate error") || out.starts_with("type error") {
+            return err_outcome("hash", out)
+        }
+        return ok_outcome("hash", out.clone(), "", out)
+    }
+    let surf = try {
+        parse_string(trimmed)?
+    } catch {
+        ParseError { message, span } => return err_outcome("eval", "parse error at ${span.line}:${span.col}: $message")
+    }
+    if as_define(surf.clone()) is .Some(df) {
+        let term = try {
+            elaborate_term(df.value.clone(), state.ctx.clone())?.term
+        } catch {
+            e => return err_outcome("define", "elaborate error: ${describe(e)}")
+        }
+        let typ = try {
+            infer_term(term.clone(), state.cache.clone())?
+        } catch {
+            e => return err_outcome("define", "type error: ${describe_inference_error(e)}")
+        }
+        let t_str = pretty_print(typ.clone())
+        let def = Definition.TermDef { term: term, typ: typ.clone() }
+        let hx = ref_hex(DefinitionRef { hash: hash_of_definition(def.clone()) })
+        push_undo(mut state)
+        let r = state.codebase.insert(move def)
+        state.cache.put_term(r, typ)
+        state.ctx = state.ctx.with_name(df.name.clone(), r)
+        record_defined_name(mut state, df.name.clone())
+        return ok_outcome("define", "defined ${df.name} : $t_str", t_str, hx)
+    }
+    let term = try {
+        elaborate_term(surf, state.ctx.clone())?.term
+    } catch {
+        e => return err_outcome("eval", "elaborate error: ${describe(e)}")
+    }
+    let typ = try {
+        infer_term(term.clone(), state.cache.clone())?
+    } catch {
+        e => return err_outcome("eval", "type error: ${describe_inference_error(e)}")
+    }
+    let t_str = pretty_print(typ)
+    let v = try {
+        eval_term_host(term, empty_env(), state.codebase.clone())?
+    } catch {
+        EvalError { message } => return err_outcome("eval", "eval error: $message")
+    }
+    ok_outcome("eval", format_repl_value(v), t_str, "")
 }
 
 /// A bare expression: parse, elaborate, typecheck, evaluate, render.

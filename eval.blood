@@ -41,6 +41,7 @@ pub enum Value {
     VFloat(str)
     VText(str)
     VList(Vec<Value>)
+    VMap(Vec<MapEntry>)
     VClosure { binder: LocalVar, body: Term, env: EvalEnv }
     VBuiltin { name: str, arity: u64, applied: Vec<Value> }
     VConstruct { ctor_ref: DefinitionRef, args: Vec<Value> }
@@ -56,7 +57,7 @@ pub struct EvalError {
     pub message: str
 }
 
-priv fn default_builtin(r: DefinitionRef) -> Option<Value> {
+pub fn default_builtin(r: DefinitionRef) -> Option<Value> {
     if r == name_ref("+") { return .Some(Value.VBuiltin { name: "+", arity: 2, applied: Vec.new<Value>() }) }
     if r == name_ref("-") { return .Some(Value.VBuiltin { name: "-", arity: 2, applied: Vec.new<Value>() }) }
     if r == name_ref("*") { return .Some(Value.VBuiltin { name: "*", arity: 2, applied: Vec.new<Value>() }) }
@@ -66,18 +67,77 @@ priv fn default_builtin(r: DefinitionRef) -> Option<Value> {
     if r == name_ref(">") { return .Some(Value.VBuiltin { name: ">", arity: 2, applied: Vec.new<Value>() }) }
     if r == name_ref("concat") { return .Some(Value.VBuiltin { name: "concat", arity: 2, applied: Vec.new<Value>() }) }
     if r == name_ref("len") { return .Some(Value.VBuiltin { name: "len", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-empty") { return .Some(Value.VMap(map_empty())) }
+    if r == name_ref("map-assoc") { return .Some(Value.VBuiltin { name: "map-assoc", arity: 3, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-get") { return .Some(Value.VBuiltin { name: "map-get", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-get-or") { return .Some(Value.VBuiltin { name: "map-get-or", arity: 3, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-dissoc") { return .Some(Value.VBuiltin { name: "map-dissoc", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-keys") { return .Some(Value.VBuiltin { name: "map-keys", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-vals") { return .Some(Value.VBuiltin { name: "map-vals", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-has?") { return .Some(Value.VBuiltin { name: "map-has?", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("map-merge") { return .Some(Value.VBuiltin { name: "map-merge", arity: 2, applied: Vec.new<Value>() }) }
     .None
 }
 
-priv fn eval_builtin(name: str, args: Vec<Value>) -> Value fails { EvalError } {
-    if name == "len" && args.len() == 1 {
-        match args[0] {
-            Value.VList(xs) => return Value.VInt(xs.len().to_i64())
-            Value.VText(s) => return Value.VInt(s.len().to_i64())
-            _ => fail EvalError { message: "len expects list or text" }
+pub fn eval_builtin(name: str, args: Vec<Value>) -> Value fails { EvalError } {
+    if args.len() == 1 {
+        if name == "len" {
+            match args[0] {
+                Value.VList(xs) => return Value.VInt(xs.len().to_i64())
+                Value.VText(s) => return Value.VInt(s.len().to_i64())
+                Value.VMap(es) => return Value.VInt(es.len().to_i64())
+                _ => fail EvalError { message: "len expects list, text, or map" }
+            }
+        }
+        if name == "map-keys" {
+            if args[0] is Value.VMap(es) {
+                return Value.VList(map_keys(es))
+            }
+            fail EvalError { message: "map-keys expects a map" }
+        }
+        if name == "map-vals" {
+            if args[0] is Value.VMap(es) {
+                return Value.VList(map_vals(es))
+            }
+            fail EvalError { message: "map-vals expects a map" }
         }
     }
     if args.len() == 2 {
+        if name == "map-get" {
+            if args[0] is Value.VMap(es) {
+                if args[1] is Value.VText(k) {
+                    if map_get(es, k) is .Some(v) {
+                        return v
+                    }
+                    fail EvalError { message: "key not found: $k" }
+                }
+            }
+            fail EvalError { message: "map-get expects a map and a text key" }
+        }
+        if name == "map-dissoc" {
+            if args[0] is Value.VMap(es) {
+                if args[1] is Value.VText(k) {
+                    return Value.VMap(map_dissoc(es, k))
+                }
+            }
+            fail EvalError { message: "map-dissoc expects a map and a text key" }
+        }
+        if name == "map-has?" {
+            if args[0] is Value.VMap(es) {
+                if args[1] is Value.VText(k) {
+                    return if map_has(es, k) { Value.VInt(1) } else { Value.VInt(0) }
+                }
+            }
+            fail EvalError { message: "map-has? expects a map and a text key" }
+        }
+        if name == "map-merge" {
+            if args[0] is Value.VMap(a) {
+                if args[1] is Value.VMap(b) {
+                    return Value.VMap(map_merge(a, b))
+                }
+            }
+            fail EvalError { message: "map-merge expects two maps" }
+        }
         if name == "concat" {
             if args[0] is Value.VText(a) {
                 if args[1] is Value.VText(b) {
@@ -103,10 +163,31 @@ priv fn eval_builtin(name: str, args: Vec<Value>) -> Value fails { EvalError } {
             }
         }
     }
+    if args.len() == 3 {
+        if name == "map-assoc" {
+            if args[0] is Value.VMap(es) {
+                if args[1] is Value.VText(k) {
+                    return Value.VMap(map_assoc(es, k, args[2]))
+                }
+            }
+            fail EvalError { message: "map-assoc expects a map, a text key, and a value" }
+        }
+        if name == "map-get-or" {
+            if args[0] is Value.VMap(es) {
+                if args[1] is Value.VText(k) {
+                    if map_get(es, k) is .Some(v) {
+                        return v
+                    }
+                    return args[2].clone()
+                }
+            }
+            fail EvalError { message: "map-get-or expects a map, a text key, and a default value" }
+        }
+    }
     fail EvalError { message: "unsupported builtin application: $name" }
 }
 
-priv fn match_pattern(pat: Pattern, val: Value, env: EvalEnv) -> Option<EvalEnv> {
+pub fn match_pattern(pat: Pattern, val: Value, env: EvalEnv) -> Option<EvalEnv> {
     match pat {
         Pattern.PatVar(lv) => .Some(env.extend(lv, val.clone()))
         Pattern.PatInt(n) => {
@@ -320,6 +401,15 @@ pub fn default_eval_ctx() -> ElabCtx {
         .with_name(">", name_ref(">"))
         .with_name("concat", name_ref("concat"))
         .with_name("len", name_ref("len"))
+        .with_name("map-empty", name_ref("map-empty"))
+        .with_name("map-assoc", name_ref("map-assoc"))
+        .with_name("map-get", name_ref("map-get"))
+        .with_name("map-get-or", name_ref("map-get-or"))
+        .with_name("map-dissoc", name_ref("map-dissoc"))
+        .with_name("map-keys", name_ref("map-keys"))
+        .with_name("map-vals", name_ref("map-vals"))
+        .with_name("map-has?", name_ref("map-has?"))
+        .with_name("map-merge", name_ref("map-merge"))
 }
 
 pub fn eval_source(input: str, ctx: ElabCtx, cb: Codebase) -> Value fails { ParseError, ElaborateError, EvalError } {

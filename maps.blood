@@ -1,0 +1,265 @@
+namespace bloodunison
+
+/// First-class immutable map entries for bloodunison Values.
+/// Backed by a unique-key, insertion-order-preserving `Vec<MapEntry>` so
+/// every operation is pure, deterministic, and supports structural `Eq`.
+@derive(Eq)
+pub struct MapEntry {
+    pub key: str
+    pub value: Value
+}
+
+pub fn map_empty() -> Vec<MapEntry> {
+    Vec.new<MapEntry>()
+}
+
+/// Associate `k` with `v`, returning a new entry vector. If `k` already
+/// exists, its value is updated in-place on the new vector so keys remain
+/// unique and deterministic in order.
+pub fn map_assoc(entries: Vec<MapEntry>, k: str, v: Value) -> Vec<MapEntry> {
+    let out = Vec.new<MapEntry>()
+    let replaced = false
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == k {
+            out.push(MapEntry { key: k.clone(), value: v.clone() })
+            replaced = true
+        } else {
+            out.push(entries[i].clone())
+        }
+        i += 1
+    }
+    if !replaced {
+        out.push(MapEntry { key: k.clone(), value: v.clone() })
+    }
+    out
+}
+
+pub fn map_get(entries: Vec<MapEntry>, k: str) -> Option<Value> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == k {
+            return .Some(entries[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn map_dissoc(entries: Vec<MapEntry>, k: str) -> Vec<MapEntry> {
+    let out = Vec.new<MapEntry>()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key != k {
+            out.push(entries[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn map_keys(entries: Vec<MapEntry>) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(Value.VText(entries[i].key.clone()))
+        i += 1
+    }
+    out
+}
+
+pub fn map_vals(entries: Vec<MapEntry>) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].value.clone())
+        i += 1
+    }
+    out
+}
+
+pub fn map_has(entries: Vec<MapEntry>, k: str) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == k {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Right-biased merge: entries from `b` overwrite matching keys in `a`,
+/// preserving `a`'s key order for existing keys and appending new keys from `b`.
+pub fn map_merge(a: Vec<MapEntry>, b: Vec<MapEntry>) -> Vec<MapEntry> {
+    let out = a.clone()
+    let i: u64 = 0
+    while i < b.len() {
+        out = map_assoc(out, b[i].key, b[i].value)
+        i += 1
+    }
+    out
+}
+
+priv fn format_map_item(v: Value) -> str {
+    match v {
+        Value.VInt(n) => "$n"
+        Value.VFloat(f) => f.clone()
+        Value.VText(s) => "\"$s\""
+        Value.VList(xs) => {
+            let parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < xs.len() {
+                parts.push(format_map_item(xs[i]))
+                i += 1
+            }
+            let inner = std.text.join(parts, " ")
+            "(list $inner)"
+        }
+        Value.VMap(es) => format_map_value(es)
+        Value.VClosure { .. } => "<closure>"
+        Value.VBuiltin { name, .. } => "<builtin:$name>"
+        Value.VConstruct { ctor_ref, args } => {
+            let hx = short_ref_hex(ctor_ref)
+            "(#$hx ...${args.len()})"
+        }
+    }
+}
+
+pub fn format_map_value(entries: Vec<MapEntry>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let k = entries[i].key
+        let v = format_map_item(entries[i].value)
+        parts.push("\"$k\" $v")
+        i += 1
+    }
+    if parts.len() == 0 {
+        return "(map)"
+    }
+    let inner = std.text.join(parts, " ")
+    "(map $inner)"
+}
+
+test "map-empty, map-assoc, overwrite, map-get, and len end-to-end" {
+    let cb = empty_codebase()
+    let ctx = default_eval_ctx()
+
+    // Empty map has len 0
+    let v_empty_len = try {
+        eval_source("(len map-empty)", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert v_empty_len == Value.VInt(0)
+
+    // Assoc two keys and read them back
+    let v_get_a = try {
+        eval_source("(let* ((m1 (map-assoc map-empty \"a\" 10)) (m2 (map-assoc m1 \"b\" 20))) (+ (map-get m2 \"a\") (map-get m2 \"b\")))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert v_get_a == Value.VInt(30)
+
+    // Overwriting an existing key updates in place without duplicating length and leaves original map immutable
+    let v_overwrite = try {
+        eval_source("(let* ((m1 (map-assoc (map-assoc map-empty \"a\" 1) \"b\" 2)) (m2 (map-assoc m1 \"a\" 99))) (list (map-get m1 \"a\") (map-get m2 \"a\") (len m2)))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let expected_overwrite = Vec.new<Value>()
+    expected_overwrite.push(Value.VInt(1))
+    expected_overwrite.push(Value.VInt(99))
+    expected_overwrite.push(Value.VInt(2))
+    assert v_overwrite == Value.VList(expected_overwrite)
+
+    // Missing key in map-get raises EvalError with "key not found: missing"
+    let err_msg = try {
+        let _ = eval_source("(map-get map-empty \"missing\")", ctx, cb)?
+        "no error"
+    } catch {
+        EvalError { message } => message
+        _ => "other error"
+    }
+    assert err_msg == "key not found: missing"
+}
+
+test "map-get-or, map-dissoc, map-has?, map-keys, map-vals, and map-merge end-to-end" {
+    let cb = empty_codebase()
+    let ctx = default_eval_ctx()
+
+    // map-get-or returns stored value when present, default when absent
+    let v_get_or = try {
+        eval_source("(let* ((m (map-assoc map-empty \"x\" 7))) (list (map-get-or m \"x\" 0) (map-get-or m \"y\" 42)))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let exp_get_or = Vec.new<Value>()
+    exp_get_or.push(Value.VInt(7))
+    exp_get_or.push(Value.VInt(42))
+    assert v_get_or == Value.VList(exp_get_or)
+
+    // map-has? returns 1 for present, 0 for absent
+    let v_has = try {
+        eval_source("(let* ((m (map-assoc map-empty \"k\" \"v\"))) (list (map-has? m \"k\") (map-has? m \"z\")))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let exp_has = Vec.new<Value>()
+    exp_has.push(Value.VInt(1))
+    exp_has.push(Value.VInt(0))
+    assert v_has == Value.VList(exp_has)
+
+    // map-dissoc removes key immutably and adjusts len
+    let v_dissoc = try {
+        eval_source("(let* ((m1 (map-assoc (map-assoc map-empty \"a\" 1) \"b\" 2)) (m2 (map-dissoc m1 \"a\"))) (list (len m1) (len m2) (map-has? m2 \"a\") (map-get m2 \"b\")))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let exp_dissoc = Vec.new<Value>()
+    exp_dissoc.push(Value.VInt(2))
+    exp_dissoc.push(Value.VInt(1))
+    exp_dissoc.push(Value.VInt(0))
+    exp_dissoc.push(Value.VInt(2))
+    assert v_dissoc == Value.VList(exp_dissoc)
+
+    // map-keys and map-vals preserve deterministic insertion order (including across overwrites)
+    let v_keys = try {
+        eval_source("(let* ((m (map-assoc (map-assoc (map-assoc map-empty \"first\" 1) \"second\" 2) \"first\" 10))) (map-keys m))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let exp_keys = Vec.new<Value>()
+    exp_keys.push(Value.VText("first"))
+    exp_keys.push(Value.VText("second"))
+    assert v_keys == Value.VList(exp_keys)
+
+    let v_vals = try {
+        eval_source("(let* ((m (map-assoc (map-assoc (map-assoc map-empty \"first\" 1) \"second\" 2) \"first\" 10))) (map-vals m))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let exp_vals = Vec.new<Value>()
+    exp_vals.push(Value.VInt(10))
+    exp_vals.push(Value.VInt(2))
+    assert v_vals == Value.VList(exp_vals)
+
+    // map-merge combines two maps with right-biased overwrite
+    let v_merge = try {
+        eval_source("(let* ((a (map-assoc (map-assoc map-empty \"x\" 1) \"y\" 2)) (b (map-assoc (map-assoc map-empty \"y\" 20) \"z\" 30)) (m (map-merge a b))) (list (len m) (map-get m \"x\") (map-get m \"y\") (map-get m \"z\") (map-keys m)))", ctx, cb)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    let exp_merge_keys = Vec.new<Value>()
+    exp_merge_keys.push(Value.VText("x"))
+    exp_merge_keys.push(Value.VText("y"))
+    exp_merge_keys.push(Value.VText("z"))
+    let exp_merge = Vec.new<Value>()
+    exp_merge.push(Value.VInt(3))
+    exp_merge.push(Value.VInt(1))
+    exp_merge.push(Value.VInt(20))
+    exp_merge.push(Value.VInt(30))
+    exp_merge.push(Value.VList(exp_merge_keys))
+    assert v_merge == Value.VList(exp_merge)
+}

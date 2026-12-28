@@ -1,0 +1,229 @@
+namespace bloodunison
+
+/// Host-effect evaluator extending `eval.blood` with sandboxed host I/O
+/// built-ins (`read-file`, `write-file`, `file-exists?`, `list-dir`,
+/// `env-get`, `shell`). Pure `eval.blood` stays 100% host-free for VM tests.
+pub fn default_host_eval_ctx() -> ElabCtx {
+    default_eval_ctx()
+        .with_name("read-file", name_ref("read-file"))
+        .with_name("write-file", name_ref("write-file"))
+        .with_name("file-exists?", name_ref("file-exists?"))
+        .with_name("list-dir", name_ref("list-dir"))
+        .with_name("env-get", name_ref("env-get"))
+        .with_name("shell", name_ref("shell"))
+}
+
+pub fn host_builtin(r: DefinitionRef) -> Option<Value> {
+    if r == name_ref("read-file") { return .Some(Value.VBuiltin { name: "read-file", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("write-file") { return .Some(Value.VBuiltin { name: "write-file", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("file-exists?") { return .Some(Value.VBuiltin { name: "file-exists?", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("list-dir") { return .Some(Value.VBuiltin { name: "list-dir", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("env-get") { return .Some(Value.VBuiltin { name: "env-get", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("shell") { return .Some(Value.VBuiltin { name: "shell", arity: 1, applied: Vec.new<Value>() }) }
+    default_builtin(r)
+}
+
+pub fn eval_builtin_host(name: str, args: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { EvalError } {
+    if name == "read-file" && args.len() == 1 {
+        if args[0] is Value.VText(p) {
+            let content = try {
+                host_read_file(p)?
+            } catch {
+                HostIoError { message } => fail EvalError { message: message }
+            }
+            return Value.VText(content)
+        }
+        fail EvalError { message: "read-file expects text path" }
+    }
+    if name == "write-file" && args.len() == 2 {
+        if args[0] is Value.VText(p) {
+            if args[1] is Value.VText(body) {
+                let n = try {
+                    host_write_file(p, body)?
+                } catch {
+                    HostIoError { message } => fail EvalError { message: message }
+                }
+                return Value.VInt(n)
+            }
+        }
+        fail EvalError { message: "write-file expects (write-file path content)" }
+    }
+    if name == "file-exists?" && args.len() == 1 {
+        if args[0] is Value.VText(p) {
+            return if host_file_exists(p) { Value.VInt(1) } else { Value.VInt(0) }
+        }
+        fail EvalError { message: "file-exists? expects text path" }
+    }
+    if name == "list-dir" && args.len() == 1 {
+        if args[0] is Value.VText(p) {
+            let names = try {
+                host_list_dir(p)?
+            } catch {
+                HostIoError { message } => fail EvalError { message: message }
+            }
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < names.len() {
+                out.push(Value.VText(names[i].clone()))
+                i += 1
+            }
+            return Value.VList(out)
+        }
+        fail EvalError { message: "list-dir expects text path" }
+    }
+    if name == "env-get" && args.len() == 1 {
+        if args[0] is Value.VText(k) {
+            return Value.VText(host_env_get(k))
+        }
+        fail EvalError { message: "env-get expects text variable name" }
+    }
+    if name == "shell" && args.len() == 1 {
+        if args[0] is Value.VText(cmd) {
+            let res = try {
+                host_shell_exec(cmd)?
+            } catch {
+                HostIoError { message } => fail EvalError { message: message }
+            }
+            let m = map_empty()
+            let m1 = map_assoc(m, "exit", Value.VInt(res.exit_code))
+            let m2 = map_assoc(m1, "out", Value.VText(res.stdout))
+            let m3 = map_assoc(m2, "err", Value.VText(res.stderr))
+            return Value.VMap(m3)
+        }
+        fail EvalError { message: "shell expects text command" }
+    }
+    eval_builtin(name, args)?
+}
+
+priv fn apply_value_host(fn_val: Value, arg_val: Value, cb: Codebase, handlers: Vec<ActiveHandler>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { EvalError } {
+    match fn_val {
+        Value.VClosure { binder, body, env } => {
+            let next_env = env.extend(binder, arg_val.clone())
+            eval_term_host_with(body, next_env, cb, handlers)?
+        }
+        Value.VBuiltin { name, arity, applied } => {
+            let next_args = applied.clone()
+            next_args.push(arg_val.clone())
+            if next_args.len() == arity {
+                eval_builtin_host(name, next_args)?
+            } else {
+                Value.VBuiltin { name: name.clone(), arity: arity, applied: next_args }
+            }
+        }
+        _ => fail EvalError { message: "attempted to apply a non-function value" }
+    }
+}
+
+priv fn eval_term_host_with(term: Term, env: EvalEnv, cb: Codebase, handlers: Vec<ActiveHandler>) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { EvalError } {
+    match term {
+        Term.Located { inner, .. } => eval_term_host_with(inner, env, cb, handlers)?
+        Term.Int(n) => Value.VInt(n)
+        Term.Float(f) => Value.VFloat(f.clone())
+        Term.Text(s) => Value.VText(s.clone())
+        Term.List(ts) => {
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < ts.len() {
+                out.push(eval_term_host_with(ts[i], env, cb, handlers)?)
+                i += 1
+            }
+            Value.VList(out)
+        }
+        Term.LocalVarRef(lv) => {
+            if env.lookup(lv) is .Some(v) {
+                v
+            } else {
+                fail EvalError { message: "unbound local variable ${lv.index}" }
+            }
+        }
+        Term.RefTo(r) => {
+            if cb.lookup(r) is .Some(def) {
+                match def {
+                    Definition.TermDef { term: body, .. } => eval_term_host_with(body, empty_env(), cb, handlers)?
+                    _ => fail EvalError { message: "ref is not a TermDef" }
+                }
+            } else if host_builtin(r) is .Some(b) {
+                b
+            } else {
+                let hex = short_ref_hex(r)
+                fail EvalError { message: "unknown definition ref #$hex" }
+            }
+        }
+        Term.Lambda { binder, body } => {
+            Value.VClosure { binder: binder, body: body.clone(), env: env.clone() }
+        }
+        Term.Apply { function, arg } => {
+            let fv = eval_term_host_with(function, env, cb, handlers)?
+            let av = eval_term_host_with(arg, env, cb, handlers)?
+            apply_value_host(fv, av, cb, handlers)?
+        }
+        Term.Let { binder, value, body } => {
+            let vv = eval_term_host_with(value, env, cb, handlers)?
+            let next_env = env.extend(binder, vv)
+            eval_term_host_with(body, next_env, cb, handlers)?
+        }
+        Term.Use { binder, call, body } => {
+            let cv = eval_term_host_with(call, env, cb, handlers)?
+            let next_env = env.extend(binder, cv)
+            eval_term_host_with(body, next_env, cb, handlers)?
+        }
+        Term.Construct { ctor_ref, args } => {
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < args.len() {
+                out.push(eval_term_host_with(args[i], env, cb, handlers)?)
+                i += 1
+            }
+            Value.VConstruct { ctor_ref: ctor_ref, args: out }
+        }
+        Term.Match { scrutinee, cases } => {
+            let sv = eval_term_host_with(scrutinee, env, cb, handlers)?
+            let i: u64 = 0
+            while i < cases.len() {
+                let c = cases[i]
+                if match_pattern(c.pattern, sv, env) is .Some(bound_env) {
+                    let guard_ok = if c.guard is .Some(g) {
+                        let gv = eval_term_host_with(g, bound_env, cb, handlers)?
+                        gv == Value.VInt(1)
+                    } else {
+                        true
+                    }
+                    if guard_ok {
+                        return eval_term_host_with(c.body, bound_env, cb, handlers)?
+                    }
+                }
+                i += 1
+            }
+            fail EvalError { message: "non-exhaustive match" }
+        }
+        Term.Handle { computation, handler, ability } => {
+            let hv = eval_term_host_with(handler, env, cb, handlers)?
+            let next_h = handlers.clone()
+            next_h.push(ActiveHandler { ability: ability, handler: hv })
+            eval_term_host_with(computation, env, cb, next_h)?
+        }
+        Term.Do { ability, operation, args } => {
+            let i = handlers.len()
+            while i > 0 {
+                i -= 1
+                if handlers[i].ability == ability {
+                    let arg_vals = Vec.new<Value>()
+                    let ai: u64 = 0
+                    while ai < args.len() {
+                        arg_vals.push(eval_term_host_with(args[ai], env, cb, handlers)?)
+                        ai += 1
+                    }
+                    let step1 = apply_value_host(handlers[i].handler, Value.VInt(operation.index), cb, handlers)?
+                    return apply_value_host(step1, Value.VList(arg_vals), cb, handlers)?
+                }
+            }
+            let key = ability_key(ability)
+            fail EvalError { message: "unhandled ability $key" }
+        }
+        Term.Hole => fail EvalError { message: "cannot evaluate hole (?)" }
+    }
+}
+
+pub fn eval_term_host(term: Term, env: EvalEnv, cb: Codebase) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { EvalError } {
+    eval_term_host_with(term, env, cb, Vec.new<ActiveHandler>())?
+}

@@ -44,11 +44,12 @@ pub fn group(move docs: Vec<Doc>) -> Doc {
 }
 
 pub fn var_name(index: i64) -> str {
-    if index < 26 {
-        alphabet_char(index.to_u64())
+    let safe = if index < 0 { 0 - index } else { index }
+    if safe < 26 {
+        alphabet_char(safe.to_u64())
     } else {
-        let char_idx = (index % 26).to_u64()
-        let suffix = index / 26
+        let char_idx = (safe % 26).to_u64()
+        let suffix = safe / 26
         let letter = alphabet_char(char_idx)
         "$letter$suffix"
     }
@@ -58,7 +59,8 @@ pub fn var_name(index: i64) -> str {
 /// a string slice says the same thing without the walk.
 priv fn alphabet_char(index: u64) -> str {
     let alphabet = "abcdefghijklmnopqrstuvwxyz"
-    alphabet[index..index + 1].clone()
+    let idx = index % 26
+    alphabet[idx..idx + 1].clone()
 }
 
 pub fn builtin_name(bt: BuiltinType) -> str {
