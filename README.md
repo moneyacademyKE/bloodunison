@@ -1,13 +1,13 @@
 # bloodunison
 
-**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.1.0](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.1)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.0](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.0)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
 
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.23`)** with **zero external dependencies**.
 
 ## Highlights
 
-- **Single native binary:** compiles to a `684 KB` Mach-O `arm64` executable with zero external runtime dependencies.
-- **65 `.blood` modules / ~32,307 LOC / 497/497 tests passing.**
+- **Single native binary:** compiles to a `1,140 KB` (1167272-byte) Mach-O `arm64` executable with zero external runtime dependencies.
+- **72 `.blood` modules / ~35,156 LOC / 530/530 tests passing.**
 - **Full compiler & runtime pipeline:** lexer, parser, AST, formatter, elaborator, unification, Hindley-Milner type inference, typechecker, effect/evidence kernel, lowering, evaluator, REPL, and test runner.
 - **Content-addressed store & governance:** immutable definitions/refs, branch scoping, dependency snapshots, append-only store log & reports, patches, publications, trust policies, signers, sandbox policy, and turnstile admission checks.
 - **Agent & Bankai-parity surface:** JSON-RPC 2.0 stdio MCP server & tools, LSP diagnostics, SAP schema parsing, BM25 ranking (`rank_bm25.blood`), LLM wire/budget/controls (`llm.blood`), metrics (`metrics.blood`), TOML config parsing (`config.blood`), and transcript serialization.
@@ -61,10 +61,10 @@ Extended CLI verbs (`cli_ext.blood`):
 
 Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM/Gleam ancestor):
 
-| Capability | `bloodunison` (`v0.1.0`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
+| Capability | `bloodunison` (`v0.2.0`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
 |---|---|---|---|
-| **Binary / Footprint** | `684 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
-| **Startup Latency** | Sub-5ms native startup | BEAM VM boot overhead | `ucm` + SQLite initialization |
+| **Binary / Footprint** | `1,140 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
+| **Startup Latency** | ~7.6ms per process launch (mean of 20 `version` runs, warm) | BEAM VM boot overhead | `ucm` + SQLite initialization |
 | **Content-Addressed AST & Hashing** | Yes (immutable defs, refs, patches, publications) | Yes | Yes (mature reference implementation) |
 | **Effect / Evidence & Trust Kernel** | Built-in (`effects`, `evidence`, `trust`, `turnstile`, `sandbox_policy`) | Built-in | Algebraic abilities; no built-in agent trust/turnstile kernel |
 | **Agent / MCP / LSP Surface** | Built-in stdio MCP, LSP diagnostics, SAP, BM25, LLM controls, metrics | Built-in | External tooling required |
@@ -76,10 +76,11 @@ Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM
 
 ## Package Structure
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map across all 65 `.blood` files and port receipts in [`docs/`](docs/).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map across all 72 `.blood` files and port receipts in [`docs/`](docs/).
 
 ## Release
 
-- **Version:** `v0.1.1`
-- **Binary:** `bloodunison-v0.1.0-darwin-arm64` (`684 KB` native Mach-O `arm64`)
-- **Verification:** `497/497` tests passing (`0` failed, `0` skipped, `0` refused).
+- **Version:** `v0.2.0`
+- **Binary:** `bloodunison-v0.2.0-darwin-arm64` (`1,140 KB` native Mach-O `arm64`, 1167272 bytes)
+- **Checksum:** `sha256:07fd1b21a8875e51e4e1ce9a35f0f7e2c0a63d3af0399c998d03668f3bbde39b`
+- **Verification:** `530/530` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok.
