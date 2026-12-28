@@ -155,7 +155,7 @@ priv fn repl_type_line(state: ReplState, expr: str) -> str {
     let surf = try {
         parse_string(expr)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return parse_error_text(message, span)
     }
     let term = try {
         elaborate_term(surf, state.ctx.clone())?.term
@@ -174,7 +174,7 @@ priv fn repl_hash_line(state: ReplState, expr: str) -> str {
     let surf = try {
         parse_string(expr)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return parse_error_text(message, span)
     }
     let term = try {
         elaborate_term(surf, state.ctx.clone())?.term
@@ -360,7 +360,7 @@ pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs
     let surf = try {
         parse_string(trimmed)?
     } catch {
-        ParseError { message, span } => return err_outcome("eval", "parse error at ${span.line}:${span.col}: $message")
+        ParseError { message, span } => return err_outcome("eval", parse_error_text(message, span))
     }
     if as_define(surf.clone()) is .Some(df) {
         let term = try {
@@ -440,7 +440,7 @@ pub fn repl_eval_line(mut state: ReplState, line: str) -> str {
     let surf = try {
         parse_string(trimmed)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return parse_error_text(message, span)
     }
     if as_define(surf.clone()) is .Some(df) {
         return repl_define_line(mut state, df)

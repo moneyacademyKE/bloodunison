@@ -6,3 +6,7 @@
 *.exp
 *.o
 *.obj
+
+# native build output — produced by `blood build`, never a source
+/bloodunison
+/.beads/

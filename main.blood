@@ -27,130 +27,162 @@ priv fn format_value(v: Value) -> str {
     }
 }
 
-pub fn eval_expr_host_text(expr: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// One expression's verdict: the rendered value when the pipeline accepted it,
+/// the failure message when it did not. `ok` is the machine-readable answer, so
+/// no caller gets to re-derive success from the shape of the prose.
+pub struct Verdict {
+    pub ok: bool
+    pub text: str
+}
+
+priv fn ok_v(text: str) -> Verdict {
+    Verdict { ok: true, text: text.clone() }
+}
+
+priv fn err_v(text: str) -> Verdict {
+    Verdict { ok: false, text: text.clone() }
+}
+
+priv fn bu_version() -> str {
+    "0.1.1"
+}
+
+priv fn cli_verbs() -> str {
+    "eval|type|hash|format|repl|mcp|version"
+}
+
+priv fn cli_usage() -> str {
+    "bloodunison ${bu_version()} - usage: bloodunison <eval|type|hash|format> '<expr>' | bloodunison <repl|mcp> | grammar: one prefix S-expression, e.g. (+ 2 3) - no infix operators, stdlib names are hyphenated (json-encode, str-upper) | exit status: 0 accepted, 1 failed, 2 stdout write failed"
+}
+
+pub fn eval_expr_host_text(expr: str) -> Verdict needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let ctx = default_host_eval_ctx()
     let tc = default_type_cache()
     let cb = empty_codebase()
     let surf = try {
         parse_string(expr)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
     let elab = try {
         elaborate_term(surf, ctx)?
     } catch {
-        e => return "elaborate error: ${describe(e)}"
+        e => return err_v("elaborate error: ${describe(e)}")
     }
     let _ = try {
         infer_term(elab.term, tc)?
     } catch {
-        e => return "type error: ${describe_inference_error(e)}"
+        e => return err_v("type error: ${describe_inference_error(e)}")
     }
     try {
-        format_value(eval_term_host(elab.term, empty_env(), cb)?)
+        ok_v(format_value(eval_term_host(elab.term, empty_env(), cb)?))
     } catch {
-        EvalError { message } => "eval error: $message"
+        EvalError { message } => err_v("eval error: $message")
     }
 }
 
-pub fn eval_expr_text(expr: str) -> str {
+pub fn eval_expr_text(expr: str) -> Verdict {
     let ctx = default_eval_ctx()
     let tc = default_type_cache()
     let cb = empty_codebase()
     let surf = try {
         parse_string(expr)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
     let elab = try {
         elaborate_term(surf, ctx)?
     } catch {
-        e => return "elaborate error: ${describe(e)}"
+        e => return err_v("elaborate error: ${describe(e)}")
     }
     let _ = try {
         infer_term(elab.term, tc)?
     } catch {
-        e => return "type error: ${describe_inference_error(e)}"
+        e => return err_v("type error: ${describe_inference_error(e)}")
     }
     try {
-        format_value(eval_term(elab.term, empty_env(), cb)?)
+        ok_v(format_value(eval_term(elab.term, empty_env(), cb)?))
     } catch {
-        EvalError { message } => "eval error: $message"
+        EvalError { message } => err_v("eval error: $message")
     }
 }
 
-pub fn type_expr_text(expr: str) -> str {
+pub fn type_expr_text(expr: str) -> Verdict {
     let ctx = default_eval_ctx()
     let tc = default_type_cache()
     let surf = try {
         parse_string(expr)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
     let elab = try {
         elaborate_term(surf, ctx)?
     } catch {
-        e => return "elaborate error: ${describe(e)}"
+        e => return err_v("elaborate error: ${describe(e)}")
     }
     try {
-        pretty_print(infer_term(elab.term, tc)?)
+        ok_v(pretty_print(infer_term(elab.term, tc)?))
     } catch {
-        e => "type error: ${describe_inference_error(e)}"
+        e => err_v("type error: ${describe_inference_error(e)}")
     }
 }
 
-pub fn hash_expr_text(expr: str) -> str {
+pub fn hash_expr_text(expr: str) -> Verdict {
     let ctx = default_eval_ctx()
     let tc = default_type_cache()
     let surf = try {
         parse_string(expr)?
     } catch {
-        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => return err_v(parse_error_text(message, span))
     }
     let elab = try {
         elaborate_term(surf, ctx)?
     } catch {
-        e => return "elaborate error: ${describe(e)}"
+        e => return err_v("elaborate error: ${describe(e)}")
     }
     let typ = try {
         infer_term(elab.term, tc)?
     } catch {
-        e => return "type error: ${describe_inference_error(e)}"
+        e => return err_v("type error: ${describe_inference_error(e)}")
     }
     let def = Definition.TermDef { term: elab.term, typ: typ }
     let r = DefinitionRef { hash: hash_of_definition(def) }
-    ref_hex(r)
+    ok_v(ref_hex(r))
 }
 
-pub fn format_expr_text(expr: str) -> str {
+pub fn format_expr_text(expr: str) -> Verdict {
     try {
-        format_source(expr)?
+        ok_v(format_source(expr)?)
     } catch {
-        ParseError { message, span } => "parse error at ${span.line}:${span.col}: $message"
+        ParseError { message, span } => err_v(parse_error_text(message, span))
     }
 }
 
-pub fn handle_cli(args: Vec<str>) -> str {
+pub fn handle_cli(args: Vec<str>) -> Verdict {
     if args.len() == 0 {
-        return "bloodunison 0.1.0 — usage: bloodunison <eval|type|hash|format> <expr> | bloodunison <repl|mcp>"
+        return ok_v(cli_usage())
     }
     let cmd = args[0]
-    if cmd == "eval" && args.len() >= 2 {
+    let needs_operand = cmd == "eval" || cmd == "type" || cmd == "hash" || cmd == "format"
+    if needs_operand && args.len() < 2 {
+        return err_v("error: ${cmd}: usage: bloodunison ${cmd} '<expr>'")
+    }
+    if cmd == "eval" {
         return eval_expr_text(args[1])
     }
-    if cmd == "type" && args.len() >= 2 {
+    if cmd == "type" {
         return type_expr_text(args[1])
     }
-    if cmd == "hash" && args.len() >= 2 {
+    if cmd == "hash" {
         return hash_expr_text(args[1])
     }
-    if cmd == "format" && args.len() >= 2 {
+    if cmd == "format" {
         return format_expr_text(args[1])
     }
     if cmd == "version" || cmd == "--version" {
-        return "bloodunison 0.1.0"
+        return ok_v("bloodunison ${bu_version()}")
     }
-    "unknown command: $cmd (expected eval|type|hash|format|repl|mcp|version)"
+    err_v("error: unknown command: ${cmd} (expected ${cli_verbs()})")
 }
 
 priv fn json_escape(s: str) -> str {
@@ -165,6 +197,16 @@ priv fn mcp_ok_text(id_json: str, text: str) -> str {
 priv fn mcp_error(id_json: str, code: i64, msg: str) -> str {
     let esc = json_escape(msg)
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":$esc}}"
+}
+
+/// A failed verdict becomes a JSON-RPC error object rather than a successful
+/// result whose text merely happens to begin with the word "error".
+priv fn mcp_verdict_text(id_json: str, res: Verdict) -> str {
+    if res.ok {
+        mcp_ok_text(id_json, res.text)
+    } else {
+        mcp_error(id_json, -32603, res.text)
+    }
 }
 
 /// Handle one line-delimited JSON-RPC 2.0 MCP request; returns Option<str> (None for notifications).
@@ -195,7 +237,7 @@ pub fn handle_mcp_line(line: str) -> Option<str> {
         return .None
     }
     if method == "initialize" {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodunison\",\"version\":\"0.1.0\"}}}")
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodunison\",\"version\":\"${bu_version()}\"}}}")
     }
     if method == "tools/list" {
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":[{\"name\":\"eval\",\"description\":\"Typecheck and evaluate a bloodunison S-expression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"type\",\"description\":\"Infer the Hindley-Milner type of a bloodunison expression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"hash\",\"description\":\"Compute canonical Gleamunison-compatible SHA-256 content hash\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"format\",\"description\":\"Format bloodunison S-expression source (72-col, comment-preserving)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"sandbox_admit\",\"description\":\"Validate an execution profile against SandboxPolicy\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"}},\"required\":[\"profile\"]}}]}}")
@@ -208,19 +250,19 @@ pub fn handle_mcp_line(line: str) -> Option<str> {
             if args_opt is .Some(acur) {
                 if tname == "eval" {
                     let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
-                    return .Some(mcp_ok_text(id_json, eval_expr_text(expr)))
+                    return .Some(mcp_verdict_text(id_json, eval_expr_text(expr)))
                 }
                 if tname == "type" {
                     let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
-                    return .Some(mcp_ok_text(id_json, type_expr_text(expr)))
+                    return .Some(mcp_verdict_text(id_json, type_expr_text(expr)))
                 }
                 if tname == "hash" {
                     let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
-                    return .Some(mcp_ok_text(id_json, hash_expr_text(expr)))
+                    return .Some(mcp_verdict_text(id_json, hash_expr_text(expr)))
                 }
                 if tname == "format" {
                     let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
-                    return .Some(mcp_ok_text(id_json, format_expr_text(expr)))
+                    return .Some(mcp_verdict_text(id_json, format_expr_text(expr)))
                 }
                 if tname == "sandbox_admit" {
                     let prof = try { acur.str_or("profile", "")? } catch { _ => "" }
@@ -329,6 +371,22 @@ priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 }
 
+/// Write one verdict to stdout and turn it into a process exit status:
+/// 0 accepted, 1 the expression or command failed, 2 the write itself failed.
+priv fn write_verdict(res: Verdict) -> u8 needs { std.sys.Stdio } {
+    let bs = std.bytes.of_str("${res.text}\n")
+    let wrote = try {
+        std.sys.Stdio.write_out(bs.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        return 2u8
+    }
+    if res.ok { 0u8 } else { 1u8 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -339,16 +397,13 @@ pub fn main() -> u8 {
             } catch {
                 _ => 1u8
             }
-        } else if args.len() >= 2 && args[0] == "eval" {
-            let out = eval_expr_host_text(args[1])
-            let line = "$out\n"
-            let bs = std.bytes.of_str(line)
-            try {
-                std.sys.Stdio.write_out(bs.view_of())?
-                0u8
-            } catch {
-                _ => 1u8
+        } else if args.len() >= 1 && args[0] == "eval" {
+            let res = if args.len() >= 2 {
+                eval_expr_host_text(args[1])
+            } else {
+                err_v("error: eval: usage: bloodunison eval '<expr>'")
             }
+            write_verdict(res)
         } else if args.len() >= 1 && args[0] == "repl" {
             let json_mode = args.len() >= 2 && args[1] == "--json"
             try {
@@ -358,19 +413,12 @@ pub fn main() -> u8 {
                 _ => 1u8
             }
         } else {
-            let out = match ucli_dispatch(args.clone()) {
-                .Some(.Ok(body)) => body
-                .Some(.Err(err)) => "error: $err"
+            let res = match ucli_dispatch(args.clone()) {
+                .Some(.Ok(body)) => ok_v(body)
+                .Some(.Err(err)) => err_v("error: $err")
                 .None => handle_cli(args)
             }
-            let line = "$out\n"
-            let bs = std.bytes.of_str(line)
-            try {
-                std.sys.Stdio.write_out(bs.view_of())?
-                0u8
-            } catch {
-                _ => 1u8
-            }
+            write_verdict(res)
         }
     }
 }
@@ -379,12 +427,16 @@ test "CLI eval, type, and hash subcommands work end-to-end" {
     let a1 = Vec.new<str>()
     a1.push("eval")
     a1.push("(+ 20 22)")
-    assert handle_cli(a1) == "42"
+    let r1 = handle_cli(a1)
+    assert r1.ok
+    assert r1.text == "42"
 
     let a2 = Vec.new<str>()
     a2.push("type")
     a2.push("(+ 20 22)")
-    assert handle_cli(a2) == "Int"
+    let r2 = handle_cli(a2)
+    assert r2.ok
+    assert r2.text == "Int"
 
     let a3 = Vec.new<str>()
     a3.push("hash")
@@ -395,7 +447,72 @@ test "CLI eval, type, and hash subcommands work end-to-end" {
             typ: Type.Builtin(BuiltinType.IntType)
         })
     })
-    assert handle_cli(a3) == expected
+    let r3 = handle_cli(a3)
+    assert r3.ok
+    assert r3.text == expected
+}
+
+/// Absence gate for the 2026-12-29 defect class: every CLI failure printed a
+/// message and still exited 0, because the eval lanes returned prose with no
+/// success bit. A red outcome must be visible in `ok`, not only in the text.
+test "every CLI failure path reports a failed verdict" {
+    let cases = Vec.new<str>()
+    cases.push("(bogus 1)")
+    cases.push("(+ 1 \"s\")")
+    cases.push("(+ 1")
+    cases.push("2 + 3")
+    let i: u64 = 0
+    while i < cases.len() {
+        let one = Vec.new<str>()
+        one.push("eval")
+        one.push(cases[i].clone())
+        let res = handle_cli(one)
+        assert !res.ok
+        assert !res.text.is_empty()
+        i += 1
+    }
+    let v = Vec.new<str>()
+    v.push("version")
+    assert handle_cli(v).ok
+    let bad = Vec.new<str>()
+    bad.push("nope-verb")
+    assert !handle_cli(bad).ok
+    let bare = Vec.new<str>()
+    bare.push("eval")
+    let b = handle_cli(bare)
+    assert !b.ok
+    assert b.text.starts_with("error: eval: usage:")
+}
+
+test "stdlib calls reach the CLI lanes with an accepted verdict" {
+    let r1 = eval_expr_text("(json-encode 42)")
+    assert r1.ok
+    assert r1.text == "\"42\""
+    let r2 = eval_expr_text("(str-upper \"a\")")
+    assert r2.ok
+    assert r2.text == "\"A\""
+    let r3 = eval_expr_text("(+ 2 3)")
+    assert r3.ok
+    assert r3.text == "5"
+}
+
+test "parse failures render once and name the prefix grammar" {
+    let res = eval_expr_text("2 + 3")
+    assert !res.ok
+    assert res.text.starts_with("parse error at ")
+    assert res.text.contains("prefix S-expressions")
+    let plain = parse_error_text("Unclosed (", Span { line: 1, col: 4 })
+    assert plain == "parse error at 1:4: Unclosed ("
+}
+
+test "MCP tools/call reports a failed verdict as a JSON-RPC error" {
+    if handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"expr\":\"(bogus 1)\"}}}") is .Some(r) {
+        assert r.contains("\"error\"")
+        assert r.contains("-32603")
+        assert !r.contains("\"result\"")
+    } else {
+        assert false
+    }
 }
 
 test "MCP stdio JSON-RPC handles initialize, tools/list, and tools/call" {

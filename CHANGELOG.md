@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.1.1 - 2026-12-29
+
+### Added
+
+- Host-enabled `eval` CLI lane, JSON/str/list stdlib (`json-encode`,
+  `str-upper`, `range`, …), `list-map`/`list-filter`/`list-fold` higher-order
+  built-ins, immutable maps, host I/O built-ins, `(require :reload)`, and REPL
+  `:save`/`:open`/`:test`/`:undo` with a streaming `--json` NDJSON mode.
+
+### Fixed
+
+- **The CLI reported failures as success.** `eval`, `type`, `hash` and
+  `format` returned prose with no success bit, so the process exited `0` on a
+  parse, elaboration, type, or evaluation error and anything gating on `$?`
+  saw green. They return a `Verdict { ok, text }` now, mapped to an exit
+  status by the CLI: `0` accepted, `1` expression or command failed, `2` the
+  stdout write failed. An `eval` with no operand stopped being reported as an
+  unknown verb.
+- **Parse errors were rendered in five places and never named the grammar.**
+  `parse_error_text` (parser.blood) is the single renderer for the CLI, the
+  pure REPL and the host REPL alike, and the one shape a newcomer reaches for
+  first — infix `2 + 3` — is now told the surface grammar is prefix
+  S-expressions with hyphenated stdlib names.
+- MCP `tools/call` returns a JSON-RPC error object for a failed verdict
+  instead of a green `result` whose text starts with "error".
+- The built `bloodunison` binary is gitignored; it is build output, not a
+  source file.
+
 ## v0.1.0 - 2026-12-27
 
 Initial native Blood (`v0.0.23`) port of `gleamunison` with full `bankai` dependency parity.

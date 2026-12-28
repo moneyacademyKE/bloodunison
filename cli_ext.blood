@@ -32,7 +32,7 @@ priv const ucli_absent: str = "absent"
 /// where a verb lives.
 pub fn ucli_usage() -> str {
     let lines = Vec.new<str>()
-    lines.push("bloodunison 0.1.0")
+    lines.push("bloodunison ${bu_version()}")
     lines.push("")
     lines.push("usage: bloodunison <verb> [args]")
     lines.push("")

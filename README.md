@@ -1,6 +1,6 @@
 # bloodunison
 
-**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.1.0](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.0)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.1.0](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.1.1)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
 
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.23`)** with **zero external dependencies**.
 
@@ -25,9 +25,19 @@ blood build bloodunison.main -o ~/.local/bin/bloodunison
 ## CLI Usage
 
 ```sh
-bloodunison <eval|type|hash|format> <expr>
+bloodunison <eval|type|hash|format> '<expr>'
 bloodunison <repl|mcp|version>
 ```
+
+Grammar and exit contract:
+
+- Expressions are **prefix S-expressions only**: write `(+ 2 3)`, not `2 + 3`.
+  There are no infix operators, and stdlib names are hyphenated (`json-encode`,
+  `str-upper`, `range`) rather than dotted (`json.encode`).
+- Exit status comes from the expression's **verdict**, not from whether stdout
+  took the bytes: `0` accepted, `1` the expression or command failed (parse,
+  elaborate, type, or eval), `2` the write itself failed. `type`/`hash`/`format`
+  run on the pure pipeline; `eval` also gets filesystem, env, process and clock.
 
 Extended CLI verbs (`cli_ext.blood`):
 
@@ -65,6 +75,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 
 ## Release
 
-- **Version:** `v0.1.0`
+- **Version:** `v0.1.1`
 - **Binary:** `bloodunison-v0.1.0-darwin-arm64` (`684 KB` native Mach-O `arm64`)
 - **Verification:** `497/497` tests passing (`0` failed, `0` skipped, `0` refused).

@@ -524,6 +524,18 @@ pub fn parse_string(input: str) -> SurfaceTerm fails { ParseError } {
     sexpr_to_term(res.expr)?
 }
 
+/// Render a parse failure as one line of CLI/REPL text. The extra hint earns
+/// its place: an infix mistake (2 + 3) halts on the operator, and the bare
+/// "Extra tokens after expression" never said the surface grammar is prefix-only.
+pub fn parse_error_text(message: str, span: Span) -> str {
+    let base = "parse error at ${span.line}:${span.col}: $message"
+    if message == "Extra tokens after expression" {
+        "$base (prefix S-expressions only: write (+ 2 3), not 2 + 3)"
+    } else {
+        base
+    }
+}
+
 priv fn parse_err_msg(input: str) -> str {
     try {
         let _ = parse_string(input)?
