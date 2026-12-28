@@ -9,6 +9,7 @@ pub struct ReplSnapshot {
     pub cache: TypeCache
     pub codebase: Codebase
     pub defined_names: Vec<str>
+    pub defined_sources: Vec<str>
     pub loaded_modules: Vec<str>
 }
 
@@ -18,6 +19,7 @@ pub struct ReplState {
     pub cache: TypeCache
     pub codebase: Codebase
     pub defined_names: Vec<str>
+    pub defined_sources: Vec<str>
     pub loaded_modules: Vec<str>
     pub undo_stack: Vec<ReplSnapshot>
 }
@@ -39,6 +41,7 @@ pub fn new_repl() -> ReplState {
         cache: default_type_cache()
         codebase: empty_codebase()
         defined_names: Vec.new<str>()
+        defined_sources: Vec.new<str>()
         loaded_modules: Vec.new<str>()
         undo_stack: Vec.new<ReplSnapshot>()
     }
@@ -50,6 +53,7 @@ pub fn new_host_repl() -> ReplState {
         cache: default_type_cache()
         codebase: empty_codebase()
         defined_names: Vec.new<str>()
+        defined_sources: Vec.new<str>()
         loaded_modules: Vec.new<str>()
         undo_stack: Vec.new<ReplSnapshot>()
     }
@@ -61,6 +65,7 @@ priv fn push_undo(mut state: ReplState) {
         cache: state.cache.clone()
         codebase: state.codebase.clone()
         defined_names: state.defined_names.clone()
+        defined_sources: state.defined_sources.clone()
         loaded_modules: state.loaded_modules.clone()
     })
 }
@@ -237,6 +242,7 @@ priv fn repl_undo_line(mut state: ReplState) -> str {
     state.cache = snap.cache
     state.codebase = snap.codebase
     state.defined_names = snap.defined_names
+    state.defined_sources = snap.defined_sources
     state.loaded_modules = snap.loaded_modules
     state.undo_stack = next_stack
     "undone (codebase: ${state.codebase.len()} defs)"
@@ -319,6 +325,24 @@ pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs
     if parse_require_line(trimmed) is .Some(req) {
         return repl_require_host(mut state, req)
     }
+    if parse_save_line(trimmed) is .Some(path) {
+        let msg = try {
+            save_session_file(path, state.defined_sources.clone())?
+        } catch {
+            HostIoError { message } => return err_outcome("save", "save error: $message")
+        }
+        return ok_outcome("save", msg, "", "")
+    }
+    if parse_open_line(trimmed) is .Some(path) {
+        return repl_require_host(mut state, RequireForm { path: path, reload: true })
+    }
+    if parse_test_line(trimmed) is .Some(prefix) {
+        let summary = run_repl_tests_host(state, prefix)
+        if summary.failed > 0 {
+            return ReplOutcome { ok: false, kind: "test", output: summary.report.clone(), typ: "", hash: "", err: summary.report, quit: false }
+        }
+        return ok_outcome("test", summary.report, "", "")
+    }
     if trimmed.starts_with(":type ") {
         let out = repl_type_line(state, trimmed.replace(":type ", ""))
         if out.starts_with("parse error") || out.starts_with("elaborate error") || out.starts_with("type error") {
@@ -357,6 +381,7 @@ pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs
         state.cache.put_term(r, typ)
         state.ctx = state.ctx.with_name(df.name.clone(), r)
         record_defined_name(mut state, df.name.clone())
+        state.defined_sources.push(trimmed.clone())
         return ok_outcome("define", "defined ${df.name} : $t_str", t_str, hx)
     }
     let term = try {

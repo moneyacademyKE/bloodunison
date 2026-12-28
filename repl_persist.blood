@@ -1,0 +1,244 @@
+namespace bloodunison
+
+// REPL session persistence (`:save <file>`, `:open <file>`) and inline test
+// runner (`:test [prefix]`). Pure command parsers and renderers are VM-testable
+// without host effects; host helpers require only the minimal `std.sys` effects.
+
+@derive(Eq)
+pub struct ReplTestSummary {
+    pub ran: u64
+    pub passed: u64
+    pub failed: u64
+    pub report: str
+}
+
+priv fn persist_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn persist_slice_owned(s: str, start: u64, end: u64) -> str {
+    let view_part = s[start..end]
+    "$view_part"
+}
+
+/// Parses `:save path/to/session.bu` into `.Some("path/to/session.bu")`.
+pub fn parse_save_line(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(":save") || trimmed.len() <= 5 {
+        return .None
+    }
+    if !persist_is_ws(trimmed.byte(5)) {
+        return .None
+    }
+    let rest = persist_slice_owned(trimmed, 5, trimmed.len()).trim()
+    if rest.is_empty() {
+        return .None
+    }
+    .Some(rest)
+}
+
+/// Parses `:open path/to/session.bu` into `.Some("path/to/session.bu")`.
+pub fn parse_open_line(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(":open") || trimmed.len() <= 5 {
+        return .None
+    }
+    if !persist_is_ws(trimmed.byte(5)) {
+        return .None
+    }
+    let rest = persist_slice_owned(trimmed, 5, trimmed.len()).trim()
+    if rest.is_empty() {
+        return .None
+    }
+    .Some(rest)
+}
+
+/// Parses `:test` into `.Some("")` or `:test prefix` into `.Some("prefix")`.
+pub fn parse_test_line(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed == ":test" {
+        return .Some("")
+    }
+    if !trimmed.starts_with(":test") || trimmed.len() <= 5 {
+        return .None
+    }
+    if !persist_is_ws(trimmed.byte(5)) {
+        return .None
+    }
+    let rest = persist_slice_owned(trimmed, 5, trimmed.len()).trim()
+    .Some(rest)
+}
+
+/// Returns true when `name` ends with `"-test"` or starts with `"test-"` AND
+/// (if `prefix` is non-empty) starts with `prefix`.
+pub fn is_test_def_name(name: str, prefix: str) -> bool {
+    let is_test = name.ends_with("-test") || name.starts_with("test-")
+    if !is_test {
+        return false
+    }
+    if prefix.is_empty() {
+        true
+    } else {
+        name.starts_with(prefix)
+    }
+}
+
+/// Joins recorded `(define ...)` source forms with `"\n"` and a trailing newline.
+/// Returns `""` when `sources` is empty.
+pub fn render_saved_session(sources: Vec<str>) -> str {
+    if sources.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(sources, "\n")
+    "$joined\n"
+}
+
+/// Writes `render_saved_session(sources)` to `path` via `host_write_file` and
+/// returns `"saved ${sources.len()} defs to $path"`.
+pub fn save_session_file(path: str, sources: Vec<str>) -> str needs { std.sys.Fs } fails { HostIoError } {
+    let content = render_saved_session(sources)
+    let _written = host_write_file(path, content)?
+    "saved ${sources.len()} defs to $path"
+}
+
+priv fn eval_test_def_host(state: ReplState, r: DefinitionRef) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { EvalError } {
+    let v = eval_term_host(Term.RefTo(r), empty_env(), state.codebase)?
+    match v {
+        Value.VClosure { binder, body, env } => {
+            let next_env = env.extend(binder, Value.VInt(0))
+            eval_term_host(body, next_env, state.codebase)?
+        }
+        other => other
+    }
+}
+
+/// Runs all definitions in `state.defined_names` matching `is_test_def_name(name, prefix)`.
+/// Evaluates each definition (applying `VClosure` thunks to `Value.VInt(0)`).
+/// Treats `Value.VInt(1)` as PASS and `Value.VInt(0)`, other values, or `EvalError` as FAIL.
+pub fn run_repl_tests_host(state: ReplState, prefix: str) -> ReplTestSummary needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ran: u64 = 0
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let failures = Vec.new<str>()
+    let i: u64 = 0
+    while i < state.defined_names.len() {
+        let nm = state.defined_names[i].clone()
+        if is_test_def_name(nm, prefix) {
+            ran += 1
+            if state.ctx.names.lookup(nm) is .Some(r) {
+                let res = try {
+                    eval_test_def_host(state, r)?
+                } catch {
+                    EvalError { message } => {
+                        failed += 1
+                        failures.push("  FAIL $nm: $message")
+                        i += 1
+                        continue
+                    }
+                }
+                match res {
+                    Value.VInt(n) if n == 1 => {
+                        passed += 1
+                    }
+                    Value.VInt(n) if n == 0 => {
+                        failed += 1
+                        failures.push("  FAIL $nm: returned 0")
+                    }
+                    other => {
+                        failed += 1
+                        failures.push("  FAIL $nm: expected 1, got ${format_repl_value(other)}")
+                    }
+                }
+            } else {
+                failed += 1
+                failures.push("  FAIL $nm: unbound definition")
+            }
+        }
+        i += 1
+    }
+    let header = "Ran $ran tests: $passed passed, $failed failed"
+    let report = if failures.is_empty() {
+        header
+    } else {
+        let details = std.text.join(failures, "\n")
+        "$header\n$details"
+    }
+    ReplTestSummary {
+        ran: ran
+        passed: passed
+        failed: failed
+        report: report
+    }
+}
+
+test "parse_save_line parses valid :save paths and rejects malformed lines" {
+    assert parse_save_line(":save session.bu") == .Some("session.bu")
+    assert parse_save_line("  :save   path/to/session.bu  ") == .Some("path/to/session.bu")
+    assert parse_save_line(":save\tfoo/bar.bu") == .Some("foo/bar.bu")
+    assert parse_save_line(":save") == .None
+    assert parse_save_line(":save   ") == .None
+    assert parse_save_line(":saveas foo.bu") == .None
+    assert parse_save_line(":open foo.bu") == .None
+    assert parse_save_line("") == .None
+}
+
+test "parse_open_line parses valid :open paths and rejects malformed lines" {
+    assert parse_open_line(":open session.bu") == .Some("session.bu")
+    assert parse_open_line("  :open   path/to/session.bu  ") == .Some("path/to/session.bu")
+    assert parse_open_line(":open\tfoo/bar.bu") == .Some("foo/bar.bu")
+    assert parse_open_line(":open") == .None
+    assert parse_open_line(":open   ") == .None
+    assert parse_open_line(":opened foo.bu") == .None
+    assert parse_open_line(":save foo.bu") == .None
+    assert parse_open_line("") == .None
+}
+
+test "parse_test_line handles bare :test, prefixed :test, and non-matching lines" {
+    assert parse_test_line(":test") == .Some("")
+    assert parse_test_line("  :test  ") == .Some("")
+    assert parse_test_line(":test math") == .Some("math")
+    assert parse_test_line("  :test   test-add  ") == .Some("test-add")
+    assert parse_test_line(":test\tfoo") == .Some("foo")
+    assert parse_test_line(":testing") == .None
+    assert parse_test_line(":tests foo") == .None
+    assert parse_test_line(":save foo") == .None
+    assert parse_test_line("") == .None
+}
+
+test "is_test_def_name matches -test suffix and test- prefix with optional filter" {
+    assert is_test_def_name("add-test", "")
+    assert is_test_def_name("test-add", "")
+    assert is_test_def_name("test-math-test", "")
+    assert !is_test_def_name("add", "")
+    assert !is_test_def_name("testing", "")
+    assert !is_test_def_name("my-tests", "")
+    assert !is_test_def_name("", "")
+
+    assert is_test_def_name("math-add-test", "math-")
+    assert is_test_def_name("test-math", "test-m")
+    assert !is_test_def_name("str-len-test", "math-")
+    assert !is_test_def_name("math-helper", "math-")
+}
+
+test "render_saved_session joins forms with newlines and trailing newline" {
+    let empty = Vec.new<str>()
+    assert render_saved_session(empty) == ""
+
+    let single = Vec.new<str>()
+    single.push("(define x 42)")
+    assert render_saved_session(single) == "(define x 42)\n"
+
+    let multi = Vec.new<str>()
+    multi.push("(define x 42)")
+    multi.push("(define inc (fn (n) (+ n 1)))")
+    multi.push("(define inc-test (== (inc 1) 2))")
+    assert render_saved_session(multi) == "(define x 42)\n(define inc (fn (n) (+ n 1)))\n(define inc-test (== (inc 1) 2))\n"
+}
+
+test "ReplTestSummary supports derived Eq" {
+    let a = ReplTestSummary { ran: 2, passed: 2, failed: 0, report: "Ran 2 tests: 2 passed, 0 failed" }
+    let b = ReplTestSummary { ran: 2, passed: 2, failed: 0, report: "Ran 2 tests: 2 passed, 0 failed" }
+    let c = ReplTestSummary { ran: 2, passed: 1, failed: 1, report: "Ran 2 tests: 1 passed, 1 failed\n  FAIL x-test: returned 0" }
+    assert a == b
+    assert a != c
+}

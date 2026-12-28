@@ -1,0 +1,498 @@
+namespace bloodunison
+
+// Extended pure stdlib built-ins for bloodunison:
+// RFC 8259 JSON parse/encode, string utilities, and list utilities.
+
+priv fn json_value_to_value(jv: std.json.Value) -> Value {
+    match jv {
+        std.json.Value.Null => Value.VText("")
+        std.json.Value.Bool { value } => {
+            if value { Value.VInt(1) } else { Value.VInt(0) }
+        }
+        std.json.Value.Str { value } => Value.VText(value.clone())
+        std.json.Value.Number { value } => {
+            try {
+                let n = std.num.parse_i64(value.text)?
+                Value.VInt(n)
+            } catch {
+                _ => Value.VFloat(value.text.clone())
+            }
+        }
+        std.json.Value.List { items } => {
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(json_value_to_value(items[i]))
+                i += 1
+            }
+            Value.VList(out)
+        }
+        std.json.Value.Object { keys, values } => {
+            let entries = map_empty()
+            let i: u64 = 0
+            while i < keys.len() && i < values.len() {
+                entries = map_assoc(entries, keys[i], json_value_to_value(values[i]))
+                i += 1
+            }
+            Value.VMap(entries)
+        }
+    }
+}
+
+/// Parse an RFC 8259 JSON string into a bloodunison `Value`.
+pub fn json_parse_value(s: str) -> Value fails { EvalError } {
+    let parsed = try {
+        std.json.Value.parse(s)?
+    } catch {
+        e => fail EvalError { message: "json-parse error: ${e.format()}" }
+    }
+    json_value_to_value(parsed)
+}
+
+/// Encode a bloodunison `Value` into compact valid RFC 8259 JSON.
+pub fn json_encode_value(v: Value) -> str {
+    match v {
+        Value.VInt(n) => "$n"
+        Value.VFloat(f) => f.clone()
+        Value.VText(s) => std.json.encode<str>(s)
+        Value.VList(xs) => {
+            let parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < xs.len() {
+                parts.push(json_encode_value(xs[i]))
+                i += 1
+            }
+            let inner = std.text.join(parts, ",")
+            "[$inner]"
+        }
+        Value.VMap(es) => {
+            let parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < es.len() {
+                let k_json = std.json.encode<str>(es[i].key)
+                let v_json = json_encode_value(es[i].value)
+                parts.push("$k_json:$v_json")
+                i += 1
+            }
+            let inner = std.text.join(parts, ",")
+            "{$inner}"
+        }
+        Value.VClosure { .. } => std.json.encode<str>("<closure>")
+        Value.VBuiltin { name, .. } => std.json.encode<str>("<builtin:$name>")
+        Value.VConstruct { ctor_ref, args } => {
+            let hx = short_ref_hex(ctor_ref)
+            std.json.encode<str>("(#$hx ...${args.len()})")
+        }
+    }
+}
+
+/// Register all extended stdlib built-in names into an elaboration context.
+pub fn register_stdlib_ext(ctx: ElabCtx) -> ElabCtx {
+    ctx
+        .with_name("json-parse", name_ref("json-parse"))
+        .with_name("json-encode", name_ref("json-encode"))
+        .with_name("str-split", name_ref("str-split"))
+        .with_name("str-join", name_ref("str-join"))
+        .with_name("str-trim", name_ref("str-trim"))
+        .with_name("str-contains?", name_ref("str-contains?"))
+        .with_name("str-replace", name_ref("str-replace"))
+        .with_name("str-lower", name_ref("str-lower"))
+        .with_name("str-upper", name_ref("str-upper"))
+        .with_name("nth", name_ref("nth"))
+        .with_name("list-append", name_ref("list-append"))
+        .with_name("list-concat", name_ref("list-concat"))
+        .with_name("list-reverse", name_ref("list-reverse"))
+        .with_name("range", name_ref("range"))
+}
+
+/// Resolve an extended stdlib `DefinitionRef` to its curried `VBuiltin` value.
+pub fn stdlib_ext_builtin(r: DefinitionRef) -> Option<Value> {
+    if r == name_ref("json-parse") { return .Some(Value.VBuiltin { name: "json-parse", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("json-encode") { return .Some(Value.VBuiltin { name: "json-encode", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-split") { return .Some(Value.VBuiltin { name: "str-split", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-join") { return .Some(Value.VBuiltin { name: "str-join", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-trim") { return .Some(Value.VBuiltin { name: "str-trim", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-contains?") { return .Some(Value.VBuiltin { name: "str-contains?", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-replace") { return .Some(Value.VBuiltin { name: "str-replace", arity: 3, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-lower") { return .Some(Value.VBuiltin { name: "str-lower", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("str-upper") { return .Some(Value.VBuiltin { name: "str-upper", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("nth") { return .Some(Value.VBuiltin { name: "nth", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("list-append") { return .Some(Value.VBuiltin { name: "list-append", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("list-concat") { return .Some(Value.VBuiltin { name: "list-concat", arity: 2, applied: Vec.new<Value>() }) }
+    if r == name_ref("list-reverse") { return .Some(Value.VBuiltin { name: "list-reverse", arity: 1, applied: Vec.new<Value>() }) }
+    if r == name_ref("range") { return .Some(Value.VBuiltin { name: "range", arity: 2, applied: Vec.new<Value>() }) }
+    .None
+}
+
+/// Pure dispatcher for extended stdlib built-ins.
+/// Returns `.None` if `name` is not handled by `stdlib_ext`.
+pub fn eval_stdlib_ext(name: str, args: Vec<Value>) -> Option<Value> fails { EvalError } {
+    if name == "json-parse" {
+        if args.len() == 1 && args[0] is Value.VText(s) {
+            return .Some(json_parse_value(s)?)
+        }
+        fail EvalError { message: "json-parse expects a single text argument" }
+    }
+    if name == "json-encode" {
+        if args.len() == 1 {
+            return .Some(Value.VText(json_encode_value(args[0])))
+        }
+        fail EvalError { message: "json-encode expects a single argument" }
+    }
+    if name == "str-split" {
+        if args.len() == 2 && args[0] is Value.VText(s) && args[1] is Value.VText(sep) {
+            let parts = std.text.split(s, sep)
+            let out = Vec.new<Value>()
+            let i: u64 = 0
+            while i < parts.len() {
+                out.push(Value.VText(parts[i].clone()))
+                i += 1
+            }
+            return .Some(Value.VList(out))
+        }
+        fail EvalError { message: "str-split expects (text, separator)" }
+    }
+    if name == "str-join" {
+        if args.len() == 2 && args[0] is Value.VList(xs) && args[1] is Value.VText(sep) {
+            let parts = Vec.new<str>()
+            let i: u64 = 0
+            while i < xs.len() {
+                if xs[i] is Value.VText(item) {
+                    parts.push(item.clone())
+                } else {
+                    fail EvalError { message: "str-join list elements must be text" }
+                }
+                i += 1
+            }
+            return .Some(Value.VText(std.text.join(parts, sep)))
+        }
+        fail EvalError { message: "str-join expects (list of text, separator)" }
+    }
+    if name == "str-trim" {
+        if args.len() == 1 && args[0] is Value.VText(s) {
+            return .Some(Value.VText(s.trim()))
+        }
+        fail EvalError { message: "str-trim expects a single text argument" }
+    }
+    if name == "str-contains?" {
+        if args.len() == 2 && args[0] is Value.VText(haystack) && args[1] is Value.VText(needle) {
+            return .Some(if haystack.contains(needle) { Value.VInt(1) } else { Value.VInt(0) })
+        }
+        fail EvalError { message: "str-contains? expects (haystack, needle)" }
+    }
+    if name == "str-replace" {
+        if args.len() == 3 && args[0] is Value.VText(s) && args[1] is Value.VText(from) && args[2] is Value.VText(to) {
+            return .Some(Value.VText(s.replace(from, to)))
+        }
+        fail EvalError { message: "str-replace expects (text, from, to)" }
+    }
+    if name == "str-lower" {
+        if args.len() == 1 && args[0] is Value.VText(s) {
+            return .Some(Value.VText(std.text.lower(s)))
+        }
+        fail EvalError { message: "str-lower expects a single text argument" }
+    }
+    if name == "str-upper" {
+        if args.len() == 1 && args[0] is Value.VText(s) {
+            return .Some(Value.VText(std.text.upper(s)))
+        }
+        fail EvalError { message: "str-upper expects a single text argument" }
+    }
+    if name == "nth" {
+        if args.len() == 2 && args[0] is Value.VList(xs) && args[1] is Value.VInt(idx) {
+            if idx < 0 || idx.to_u64() >= xs.len() {
+                fail EvalError { message: "nth index out of bounds: $idx" }
+            }
+            return .Some(xs[idx.to_u64()].clone())
+        }
+        fail EvalError { message: "nth expects (list, int index)" }
+    }
+    if name == "list-append" {
+        if args.len() == 2 && args[0] is Value.VList(xs) {
+            let out = xs.clone()
+            out.push(args[1].clone())
+            return .Some(Value.VList(out))
+        }
+        fail EvalError { message: "list-append expects (list, value)" }
+    }
+    if name == "list-concat" {
+        if args.len() == 2 && args[0] is Value.VList(a) && args[1] is Value.VList(b) {
+            let out = a.clone()
+            let i: u64 = 0
+            while i < b.len() {
+                out.push(b[i].clone())
+                i += 1
+            }
+            return .Some(Value.VList(out))
+        }
+        fail EvalError { message: "list-concat expects (list, list)" }
+    }
+    if name == "list-reverse" {
+        if args.len() == 1 && args[0] is Value.VList(xs) {
+            let out = Vec.new<Value>()
+            let i = xs.len()
+            while i > 0 {
+                i -= 1
+                out.push(xs[i].clone())
+            }
+            return .Some(Value.VList(out))
+        }
+        fail EvalError { message: "list-reverse expects a single list argument" }
+    }
+    if name == "range" {
+        if args.len() == 2 && args[0] is Value.VInt(start) && args[1] is Value.VInt(end) {
+            let out = Vec.new<Value>()
+            let cur = start
+            let count: u64 = 0
+            while cur < end && count < 10000 {
+                out.push(Value.VInt(cur))
+                cur += 1
+                count += 1
+            }
+            return .Some(Value.VList(out))
+        }
+        fail EvalError { message: "range expects (start int, end int)" }
+    }
+    .None
+}
+
+test "json-parse and json-encode round-trip across all JSON types" {
+    let raw = "{\"name\":\"blood\",\"ver\":23,\"pi\":3.14,\"ok\":true,\"no\":false,\"empty\":null,\"tags\":[\"a\",\"b\"],\"nested\":{\"x\":-7}}"
+    let v = try {
+        json_parse_value(raw)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+
+    // Verify parsed structure
+    let ok_struct = match v {
+        Value.VMap(es) => {
+            let c1 = map_get(es, "name") == .Some(Value.VText("blood"))
+            let c2 = map_get(es, "ver") == .Some(Value.VInt(23))
+            let c3 = map_get(es, "pi") == .Some(Value.VFloat("3.14"))
+            let c4 = map_get(es, "ok") == .Some(Value.VInt(1))
+            let c5 = map_get(es, "no") == .Some(Value.VInt(0))
+            let c6 = map_get(es, "empty") == .Some(Value.VText(""))
+            let exp_tags = Vec.new<Value>()
+            exp_tags.push(Value.VText("a"))
+            exp_tags.push(Value.VText("b"))
+            let c7 = map_get(es, "tags") == .Some(Value.VList(exp_tags))
+            let exp_nested = map_assoc(map_empty(), "x", Value.VInt(-7))
+            let c8 = map_get(es, "nested") == .Some(Value.VMap(exp_nested))
+            c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8
+        }
+        _ => false
+    }
+    assert ok_struct
+
+    // Encode back to compact RFC 8259 JSON and re-parse for round-trip equality
+    let encoded = json_encode_value(v)
+    assert encoded == "{\"name\":\"blood\",\"ver\":23,\"pi\":3.14,\"ok\":1,\"no\":0,\"empty\":\"\",\"tags\":[\"a\",\"b\"],\"nested\":{\"x\":-7}}"
+    let reparsed = try {
+        json_parse_value(encoded)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert reparsed == v
+
+    // Escaped strings round-trip cleanly via std.json.encode<str>
+    let tricky = Value.VText("line1\n\"quoted\"\\slash")
+    let tricky_json = json_encode_value(tricky)
+    let tricky_back = try {
+        json_parse_value(tricky_json)?
+    } catch {
+        _ => Value.VInt(-1)
+    }
+    assert tricky_back == tricky
+
+    // Invalid JSON raises EvalError
+    let bad_err = try {
+        let _ = json_parse_value("{invalid")?
+        false
+    } catch {
+        EvalError { .. } => true
+    }
+    assert bad_err
+
+    // Dispatcher json-parse + json-encode
+    let p_args = Vec.new<Value>()
+    p_args.push(Value.VText("[1,2,3]"))
+    let p_res = try {
+        eval_stdlib_ext("json-parse", p_args)?
+    } catch {
+        _ => .None
+    }
+    let e_args = Vec.new<Value>()
+    if p_res is .Some(pv) {
+        e_args.push(pv)
+    }
+    let e_res = try {
+        eval_stdlib_ext("json-encode", e_args)?
+    } catch {
+        _ => .None
+    }
+    assert e_res == .Some(Value.VText("[1,2,3]"))
+}
+
+test "str-* stdlib_ext builtins" {
+    // str-split
+    let split_args = Vec.new<Value>()
+    split_args.push(Value.VText("a,b,c"))
+    split_args.push(Value.VText(","))
+    let split_res = try { eval_stdlib_ext("str-split", split_args)? } catch { _ => .None }
+    let exp_split = Vec.new<Value>()
+    exp_split.push(Value.VText("a"))
+    exp_split.push(Value.VText("b"))
+    exp_split.push(Value.VText("c"))
+    assert split_res == .Some(Value.VList(exp_split.clone()))
+
+    // str-join
+    let join_args = Vec.new<Value>()
+    join_args.push(Value.VList(exp_split))
+    join_args.push(Value.VText("-"))
+    let join_res = try { eval_stdlib_ext("str-join", join_args)? } catch { _ => .None }
+    assert join_res == .Some(Value.VText("a-b-c"))
+
+    // str-trim
+    let trim_args = Vec.new<Value>()
+    trim_args.push(Value.VText("  hello world \t\n "))
+    let trim_res = try { eval_stdlib_ext("str-trim", trim_args)? } catch { _ => .None }
+    assert trim_res == .Some(Value.VText("hello world"))
+
+    // str-contains?
+    let c_yes = Vec.new<Value>()
+    c_yes.push(Value.VText("bloodunison"))
+    c_yes.push(Value.VText("unison"))
+    let c_yes_res = try { eval_stdlib_ext("str-contains?", c_yes)? } catch { _ => .None }
+    assert c_yes_res == .Some(Value.VInt(1))
+
+    let c_no = Vec.new<Value>()
+    c_no.push(Value.VText("bloodunison"))
+    c_no.push(Value.VText("rust"))
+    let c_no_res = try { eval_stdlib_ext("str-contains?", c_no)? } catch { _ => .None }
+    assert c_no_res == .Some(Value.VInt(0))
+
+    // str-replace
+    let rep_args = Vec.new<Value>()
+    rep_args.push(Value.VText("foo-bar-foo"))
+    rep_args.push(Value.VText("foo"))
+    rep_args.push(Value.VText("baz"))
+    let rep_res = try { eval_stdlib_ext("str-replace", rep_args)? } catch { _ => .None }
+    assert rep_res == .Some(Value.VText("baz-bar-baz"))
+
+    // str-lower and str-upper
+    let lo_args = Vec.new<Value>()
+    lo_args.push(Value.VText("HeLLo WoRLd!"))
+    let lo_res = try { eval_stdlib_ext("str-lower", lo_args)? } catch { _ => .None }
+    assert lo_res == .Some(Value.VText("hello world!"))
+
+    let up_args = Vec.new<Value>()
+    up_args.push(Value.VText("HeLLo WoRLd!"))
+    let up_res = try { eval_stdlib_ext("str-upper", up_args)? } catch { _ => .None }
+    assert up_res == .Some(Value.VText("HELLO WORLD!"))
+}
+
+test "list-*, nth, range, and registration builtins" {
+    // Registration + lookup sanity
+    let ctx = register_stdlib_ext(default_eval_ctx())
+    assert ctx.names.lookup("json-parse") == .Some(name_ref("json-parse"))
+    assert ctx.names.lookup("range") == .Some(name_ref("range"))
+    assert stdlib_ext_builtin(name_ref("str-replace")) is .Some(Value.VBuiltin { name: "str-replace", arity: 3, .. })
+    assert stdlib_ext_builtin(name_ref("unknown-fn")) is .None
+
+    // Unknown builtin returns .None from dispatcher
+    let unk = try { eval_stdlib_ext("unknown-fn", Vec.new<Value>())? } catch { _ => .Some(Value.VInt(-1)) }
+    assert unk is .None
+
+    // range(2, 6) -> [2, 3, 4, 5]
+    let r_args = Vec.new<Value>()
+    r_args.push(Value.VInt(2))
+    r_args.push(Value.VInt(6))
+    let r_res = try { eval_stdlib_ext("range", r_args)? } catch { _ => .None }
+    let exp_r = Vec.new<Value>()
+    exp_r.push(Value.VInt(2))
+    exp_r.push(Value.VInt(3))
+    exp_r.push(Value.VInt(4))
+    exp_r.push(Value.VInt(5))
+    assert r_res == .Some(Value.VList(exp_r.clone()))
+
+    // range empty when start >= end
+    let r_empty_args = Vec.new<Value>()
+    r_empty_args.push(Value.VInt(5))
+    r_empty_args.push(Value.VInt(5))
+    let r_empty = try { eval_stdlib_ext("range", r_empty_args)? } catch { _ => .None }
+    assert r_empty == .Some(Value.VList(Vec.new<Value>()))
+
+    // range cap at 10000 elements
+    let r_cap_args = Vec.new<Value>()
+    r_cap_args.push(Value.VInt(0))
+    r_cap_args.push(Value.VInt(25000))
+    let r_cap = try { eval_stdlib_ext("range", r_cap_args)? } catch { _ => .None }
+    let cap_len: u64 = match r_cap {
+        .Some(Value.VList(xs)) => xs.len()
+        _ => 0
+    }
+    assert cap_len == 10000
+
+    // nth valid + out-of-bounds (negative and >= len)
+    let nth_args = Vec.new<Value>()
+    nth_args.push(Value.VList(exp_r.clone()))
+    nth_args.push(Value.VInt(2))
+    let nth_res = try { eval_stdlib_ext("nth", nth_args)? } catch { _ => .None }
+    assert nth_res == .Some(Value.VInt(4))
+
+    let nth_oob = Vec.new<Value>()
+    nth_oob.push(Value.VList(exp_r.clone()))
+    nth_oob.push(Value.VInt(9))
+    let oob_caught = try {
+        let _ = eval_stdlib_ext("nth", nth_oob)?
+        false
+    } catch {
+        EvalError { .. } => true
+    }
+    assert oob_caught
+
+    let nth_neg = Vec.new<Value>()
+    nth_neg.push(Value.VList(exp_r.clone()))
+    nth_neg.push(Value.VInt(-1))
+    let neg_caught = try {
+        let _ = eval_stdlib_ext("nth", nth_neg)?
+        false
+    } catch {
+        EvalError { .. } => true
+    }
+    assert neg_caught
+
+    // list-append
+    let app_args = Vec.new<Value>()
+    app_args.push(Value.VList(exp_r.clone()))
+    app_args.push(Value.VInt(6))
+    let app_res = try { eval_stdlib_ext("list-append", app_args)? } catch { _ => .None }
+    let exp_app = exp_r.clone()
+    exp_app.push(Value.VInt(6))
+    assert app_res == .Some(Value.VList(exp_app))
+
+    // list-concat
+    let b_list = Vec.new<Value>()
+    b_list.push(Value.VInt(10))
+    b_list.push(Value.VInt(20))
+    let cat_args = Vec.new<Value>()
+    cat_args.push(Value.VList(exp_r.clone()))
+    cat_args.push(Value.VList(b_list))
+    let cat_res = try { eval_stdlib_ext("list-concat", cat_args)? } catch { _ => .None }
+    let exp_cat = exp_r.clone()
+    exp_cat.push(Value.VInt(10))
+    exp_cat.push(Value.VInt(20))
+    assert cat_res == .Some(Value.VList(exp_cat))
+
+    // list-reverse
+    let rev_args = Vec.new<Value>()
+    rev_args.push(Value.VList(exp_r))
+    let rev_res = try { eval_stdlib_ext("list-reverse", rev_args)? } catch { _ => .None }
+    let exp_rev = Vec.new<Value>()
+    exp_rev.push(Value.VInt(5))
+    exp_rev.push(Value.VInt(4))
+    exp_rev.push(Value.VInt(3))
+    exp_rev.push(Value.VInt(2))
+    assert rev_res == .Some(Value.VList(exp_rev))
+}

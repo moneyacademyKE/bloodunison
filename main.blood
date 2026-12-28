@@ -27,6 +27,32 @@ priv fn format_value(v: Value) -> str {
     }
 }
 
+pub fn eval_expr_host_text(expr: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ctx = default_host_eval_ctx()
+    let tc = default_type_cache()
+    let cb = empty_codebase()
+    let surf = try {
+        parse_string(expr)?
+    } catch {
+        ParseError { message, span } => return "parse error at ${span.line}:${span.col}: $message"
+    }
+    let elab = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        e => return "elaborate error: ${describe(e)}"
+    }
+    let _ = try {
+        infer_term(elab.term, tc)?
+    } catch {
+        e => return "type error: ${describe_inference_error(e)}"
+    }
+    try {
+        format_value(eval_term_host(elab.term, empty_env(), cb)?)
+    } catch {
+        EvalError { message } => "eval error: $message"
+    }
+}
+
 pub fn eval_expr_text(expr: str) -> str {
     let ctx = default_eval_ctx()
     let tc = default_type_cache()
@@ -309,6 +335,16 @@ pub fn main() -> u8 {
         if args.len() >= 1 && args[0] == "mcp" {
             try {
                 run_mcp_stdio()?
+                0u8
+            } catch {
+                _ => 1u8
+            }
+        } else if args.len() >= 2 && args[0] == "eval" {
+            let out = eval_expr_host_text(args[1])
+            let line = "$out\n"
+            let bs = std.bytes.of_str(line)
+            try {
+                std.sys.Stdio.write_out(bs.view_of())?
                 0u8
             } catch {
                 _ => 1u8

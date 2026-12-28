@@ -105,6 +105,46 @@ priv fn apply_value_host(fn_val: Value, arg_val: Value, cb: Codebase, handlers: 
             let next_args = applied.clone()
             next_args.push(arg_val.clone())
             if next_args.len() == arity {
+                if name == "list-map" {
+                    if next_args[1] is Value.VList(xs) {
+                        let out = Vec.new<Value>()
+                        let i: u64 = 0
+                        while i < xs.len() {
+                            out.push(apply_value_host(next_args[0].clone(), xs[i].clone(), cb.clone(), handlers.clone())?)
+                            i += 1
+                        }
+                        return Value.VList(out)
+                    }
+                    fail EvalError { message: "list-map expects (list-map fn list)" }
+                }
+                if name == "list-filter" {
+                    if next_args[1] is Value.VList(xs) {
+                        let out = Vec.new<Value>()
+                        let i: u64 = 0
+                        while i < xs.len() {
+                            let keep = apply_value_host(next_args[0].clone(), xs[i].clone(), cb.clone(), handlers.clone())?
+                            if keep == Value.VInt(1) {
+                                out.push(xs[i].clone())
+                            }
+                            i += 1
+                        }
+                        return Value.VList(out)
+                    }
+                    fail EvalError { message: "list-filter expects (list-filter pred list)" }
+                }
+                if name == "list-fold" {
+                    if next_args[2] is Value.VList(xs) {
+                        let acc = next_args[1].clone()
+                        let i: u64 = 0
+                        while i < xs.len() {
+                            let step = apply_value_host(next_args[0].clone(), acc, cb.clone(), handlers.clone())?
+                            acc = apply_value_host(step, xs[i].clone(), cb.clone(), handlers.clone())?
+                            i += 1
+                        }
+                        return acc
+                    }
+                    fail EvalError { message: "list-fold expects (list-fold fn init list)" }
+                }
                 eval_builtin_host(name, next_args)?
             } else {
                 Value.VBuiltin { name: name.clone(), arity: arity, applied: next_args }
