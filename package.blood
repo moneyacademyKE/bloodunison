@@ -1,6 +1,6 @@
 Package {
     name: "bloodunison"
-    version: "0.2.3"
+    version: "0.2.4"
     entry: "bloodunison.main"
     deps: []
 }

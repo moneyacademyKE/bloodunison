@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.2.4 - 2026-12-29
+
+### Changed
+
+- **One expression, one rendering: the value renderer owns quoting, and there is exactly one of it.**
+  `format_repl_value` (repl.blood) is now the only `Value -> str` in the language - a text value
+  nested in a list or map renders quoted, because there the quotes are structural. `render_bare`
+  (repl.blood) is what every lane prints for a WHOLE expression result: a top-level text value prints
+  as itself, everything else prints exactly as `format_repl_value` renders it. CLI `eval`, plain
+  `repl`, `repl --json` and the MCP eval result all go through `render_bare`, so `json.encode 1`
+  renders `1` on every lane instead of `1` on the CLI and `"1"` on the stream. A caller that needs to
+  know a value was text reads `type: "Text"`; quoting a result is not a type tag. Pre-1.0 behaviour
+  change: a top-level text result in the REPL used to print quoted.
+- **The duplicates that made the divergence possible are deleted at the seam**, not patched in place:
+  `format_value` (main.blood), `format_map_item` (maps.blood) and the bare-text carve-out
+  `cli_value_text` (main.blood) are gone. Four near-identical matches had drifted by one rule; one
+  renderer cannot drift from itself.
+
+### Added
+
+- **Lane parity is now a test, not a table in a doc.** `test "lane rendering agrees on every lane"`
+  (main.blood) is table-driven over `(json-encode 1)`, `json.encode 1`, `str.upper "a"`, a non-Text
+  value, nested text, a map, bare text and an error case, asserting the eval lane and the REPL lane
+  return the identical string and that the NDJSON record carries it verbatim, escapes intact.
+- **The two "do not treat as fact" stream rows are assertions now**: a 600-line tagged stream frames
+  to exactly one record per line with its own id and no embedded newline, and one stream interleaves
+  `define` / `:save` / `:open` / `:test` / `:undo` / `eval` and answers each line against its own id.
+
+### Not built, on purpose
+
+- **No step/fuel budget on eval.** Measured: `while`, `iterate`, `repeat` and bare `map` are not
+  defined names, `range` returns a builtin without forcing, and a self-referential `define` fails at
+  elaborate - so there is no reachable runaway evaluation to budget, and a step counter would be a
+  timeout for a hazard the language cannot express. The real door is a blocking host subprocess
+  (`(shell "sleep 20")`) in `host_io.blood`, which a fuel budget would not have touched either; it is
+  recorded in the gap analysis and left unbuilt.
+
 ## v0.2.3 - 2026-12-29
 
 ### Added

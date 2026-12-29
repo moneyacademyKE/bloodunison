@@ -101,37 +101,14 @@ pub fn map_merge(a: Vec<MapEntry>, b: Vec<MapEntry>) -> Vec<MapEntry> {
     out
 }
 
-priv fn format_map_item(v: Value) -> str {
-    match v {
-        Value.VInt(n) => "$n"
-        Value.VFloat(f) => f.clone()
-        Value.VText(s) => "\"$s\""
-        Value.VList(xs) => {
-            let parts = Vec.new<str>()
-            let i: u64 = 0
-            while i < xs.len() {
-                parts.push(format_map_item(xs[i]))
-                i += 1
-            }
-            let inner = std.text.join(parts, " ")
-            "(list $inner)"
-        }
-        Value.VMap(es) => format_map_value(es)
-        Value.VClosure { .. } => "<closure>"
-        Value.VBuiltin { name, .. } => "<builtin:$name>"
-        Value.VConstruct { ctor_ref, args } => {
-            let hx = short_ref_hex(ctor_ref)
-            "(#$hx ...${args.len()})"
-        }
-    }
-}
-
 pub fn format_map_value(entries: Vec<MapEntry>) -> str {
     let parts = Vec.new<str>()
     let i: u64 = 0
     while i < entries.len() {
         let k = entries[i].key
-        let v = format_map_item(entries[i].value)
+        // One renderer at every depth. This used to call a second, near-identical
+        // map-shaped renderer, and that duplicate is how the lanes drifted apart.
+        let v = format_repl_value(entries[i].value)
         parts.push("\"$k\" $v")
         i += 1
     }

@@ -98,8 +98,10 @@ priv fn record_loaded_module(mut state: ReplState, path: str) {
     }
 }
 
-/// Render a value the way the REPL prints it: text is quoted, lists are
-/// parenthesized, maps are `{k v}`, closures and builtins are named.
+/// The single `Value -> str` renderer in the language. A text value nested
+/// inside a list or map renders quoted HERE, because at that depth the quotes
+/// are structural: they tell a reader where the element ends. For a whole
+/// expression result use `render_bare`.
 pub fn format_repl_value(v: Value) -> str {
     match v {
         Value.VInt(n) => "$n"
@@ -122,6 +124,20 @@ pub fn format_repl_value(v: Value) -> str {
             let hx = short_ref_hex(ctor_ref)
             "(#$hx ...${args.len()})"
         }
+    }
+}
+
+/// THE rendering contract for one whole expression result, owned by this
+/// function and by no other layer: a top-level text value prints as itself, and
+/// anything else prints exactly as `format_repl_value` renders it. Every lane
+/// that answers an expression prints through here - CLI `eval`, plain `repl`,
+/// `repl --json`, and the MCP eval result - so one expression cannot have two
+/// renderings. A caller that needs to know a value was text reads `type`; a
+/// quote is not a type tag.
+pub fn render_bare(v: Value) -> str {
+    match v {
+        Value.VText(s) => s.clone()
+        _ => format_repl_value(v)
     }
 }
 
@@ -407,7 +423,7 @@ pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs
     } catch {
         EvalError { message } => return err_outcome("eval", "eval error: $message")
     }
-    ok_outcome("eval", format_repl_value(v), t_str, "")
+    ok_outcome("eval", render_bare(v), t_str, "")
 }
 
 /// A bare expression: parse, elaborate, typecheck, evaluate, render.
@@ -427,7 +443,7 @@ priv fn repl_eval_line_expr(state: ReplState, surf: SurfaceTerm) -> str {
     } catch {
         EvalError { message } => return "eval error: $message"
     }
-    format_repl_value(v)
+    render_bare(v)
 }
 
 /// Read one REPL line: `(define ...)`, `:type <expr>`, `:hash <expr>`, or a
@@ -495,11 +511,113 @@ test "repl reports errors without losing the previous state" {
     assert st.codebase.len() == 1
 }
 
-test "repl renders text, lists, and closures the way the CLI does" {
+test "repl renders text, lists, and closures under the one contract" {
     let st = new_repl()
-    assert repl_eval_line(mut st, "\"hi\"") == "\"hi\""
+    // Top-level text prints as itself (render_bare); text nested in a list keeps
+    // its structural quotes (format_repl_value). Every lane follows the same rule.
+    assert repl_eval_line(mut st, "\"hi\"") == "hi"
+    assert repl_eval_line(mut st, "(list \"a\")") == "(list \"a\")"
     assert repl_eval_line(mut st, "(list 1 2 3)") == "(list 1 2 3)"
     assert repl_eval_line(mut st, "(lam (x) x)") == "<closure>"
     assert repl_eval_line(mut st, "(len (list 1 2))") == "2"
     assert repl_eval_line(mut st, "   ") == ""
+}
+
+/// The stream framing row that used to be a note in the gap analysis: 600
+/// tagged lines through the same per-line path `run_repl_stdio` drives
+/// (`repl_input_from_line` -> `repl_eval_line` -> `format_repl_json`), asserted
+/// to come back as exactly 600 records, one per input line, each carrying its
+/// own id, none of them split across a newline. A batched caller must be able to
+/// bind every reply to its input however long the batch is.
+test "a 600-line tagged stream frames to one record per line" {
+    let st = new_repl()
+    let lines = Vec.new<str>()
+    let ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < 600 {
+        let id = "n$i"
+        ids.push(id.clone())
+        lines.push("{\"id\":\"$id\",\"expr\":\"(+ $i 1)\"}")
+        i += 1
+    }
+    let records = Vec.new<str>()
+    let k: u64 = 0
+    while k < lines.len() {
+        let inp = repl_input_from_line(lines[k], true)
+        assert inp.error.is_empty()
+        let text = repl_eval_line(mut st, inp.text)
+        records.push(format_repl_json(true, "eval", text, "Int", "", "", inp.id_json))
+        k += 1
+    }
+    assert records.len() == 600
+    let j: u64 = 0
+    while j < records.len() {
+        let rec = records[j]
+        let id = ids[j]
+        assert rec.starts_with("{\"id\":\"$id\",")
+        assert !rec.contains("\n")
+        assert rec.contains("\"ok\":true")
+        assert rec.contains("\"output\":\"${j + 1}\"")
+        j += 1
+    }
+    // And the record is still valid JSON framing on the last line, not a truncation.
+    assert records[599].contains("\"output\":\"600\"")
+}
+
+/// The interleaved-command row that used to be "not verified": one session
+/// taking a definition, `:save`, an evaluation, `:open`, `:test`, `:undo` and a
+/// final evaluation, each answered against its own id, on the host lane, with the
+/// saved file living in memory so the test touches no disk. Every kind the stream
+/// can produce has to be present and in order, or a batched caller cannot tell a
+/// command receipt from an evaluation receipt.
+test "one stream interleaves define, :save, :open, :test, :undo" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/mem/v024")?
+            let st = new_host_repl()
+            let forms = Vec.new<str>()
+            forms.push("(define zz 7)")
+            forms.push(":save /mem/v024/sess.bu")
+            forms.push("(+ zz 1)")
+            forms.push(":open /mem/v024/sess.bu")
+            forms.push(":test")
+            forms.push(":undo")
+            forms.push("zz")
+            let kinds = Vec.new<str>()
+            let outputs = Vec.new<str>()
+            let i: u64 = 0
+            while i < forms.len() {
+                let out = repl_eval_line_host(mut st, forms[i])
+                kinds.push(out.kind.clone())
+                outputs.push(out.output.clone())
+                i += 1
+            }
+            assert kinds[0] == "define"
+            assert outputs[0].contains("defined zz : Int")
+            assert kinds[1] == "save"
+            assert outputs[1].contains("saved 1 defs")
+            assert kinds[2] == "eval"
+            assert outputs[2] == "8"
+            assert kinds[3] == "require"
+            assert outputs[3].contains("reloaded /mem/v024/sess.bu (1 defs)")
+            assert kinds[4] == "test"
+            assert outputs[4].starts_with("Ran ")
+            assert kinds[5] == "undo"
+            assert outputs[5].starts_with("undone")
+            assert kinds[6] == "eval"
+            assert outputs[6] == "7"
+            // The saved session is real bytes, and they are the definition itself.
+            let blob = std.sys.Fs.read_text("/mem/v024/sess.bu")?
+            assert blob.contains("(define zz 7)")
+            // No command receipt was forged from an empty id: each line still
+            // frames as one tagged record.
+            let rec = format_repl_json(true, kinds[1], outputs[1], "", "", "", json_escape_str("s1"))
+            assert rec.starts_with("{\"id\":\"s1\",")
+            assert !rec.contains("\n")
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
 }

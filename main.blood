@@ -1,31 +1,10 @@
 namespace bloodunison
 
-/// Native CLI and JSON-RPC 2.0 stdio MCP server for bloodunison.
-/// Zero external deps — compiles to a single sub-5ms native Mach-O/ELF binary.
-priv fn format_value(v: Value) -> str {
-    match v {
-        Value.VInt(n) => "$n"
-        Value.VFloat(f) => f.clone()
-        Value.VText(s) => "\"$s\""
-        Value.VList(xs) => {
-            let parts = Vec.new<str>()
-            let i: u64 = 0
-            while i < xs.len() {
-                parts.push(format_value(xs[i]))
-                i += 1
-            }
-            let inner = std.text.join(parts, " ")
-            "(list $inner)"
-        }
-        Value.VMap(es) => format_map_value(es)
-        Value.VClosure { .. } => "<closure>"
-        Value.VBuiltin { name, .. } => "<builtin:$name>"
-        Value.VConstruct { ctor_ref, args } => {
-            let hx = short_ref_hex(ctor_ref)
-            "(#$hx ...${args.len()})"
-        }
-    }
-}
+// Native CLI and JSON-RPC 2.0 stdio MCP server for bloodunison.
+// Zero external deps - compiles to a single native Mach-O/ELF binary (~7.3ms warm start).
+// Rendering lives in repl.blood (`render_bare` for a whole result,
+// `format_repl_value` for a value at depth); this file owns no renderer, which
+// is what keeps every lane printing the same answer for the same expression.
 
 /// One expression's verdict: the rendered value when the pipeline accepted it,
 /// the failure message when it did not. `ok` is the machine-readable answer, so
@@ -33,17 +12,6 @@ priv fn format_value(v: Value) -> str {
 pub struct Verdict {
     pub ok: bool
     pub text: str
-}
-
-/// Text printed for a whole expression's value. A bare text value prints as
-/// itself, so `eval "json.encode 1"` emits valid JSON instead of the quoted
-/// echo `"1"` that broke `| jq`; text nested in a list or map keeps the quoted
-/// rendering from `format_value`, which is where the two forms stay consistent.
-priv fn cli_value_text(v: Value) -> str {
-    match v {
-        Value.VText(s) => s.clone()
-        _ => format_value(v)
-    }
 }
 
 priv fn ok_v(text: str) -> Verdict {
@@ -55,7 +23,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.3"
+    "0.2.4"
 }
 
 priv fn cli_verbs() -> str {
@@ -86,7 +54,7 @@ pub fn eval_expr_host_text(expr: str) -> Verdict needs { std.sys.Fs, std.sys.Env
         e => return err_v("type error: ${describe_inference_error(e)}")
     }
     try {
-        ok_v(cli_value_text(eval_term_host(elab.term, empty_env(), cb)?))
+        ok_v(render_bare(eval_term_host(elab.term, empty_env(), cb)?))
     } catch {
         EvalError { message } => err_v("eval error: $message")
     }
@@ -112,7 +80,7 @@ pub fn eval_expr_text(expr: str) -> Verdict {
         e => return err_v("type error: ${describe_inference_error(e)}")
     }
     try {
-        ok_v(cli_value_text(eval_term(elab.term, empty_env(), cb)?))
+        ok_v(render_bare(eval_term(elab.term, empty_env(), cb)?))
     } catch {
         EvalError { message } => err_v("eval error: $message")
     }
@@ -665,4 +633,69 @@ test "MCP stdio JSON-RPC handles initialize, tools/list, and tools/call" {
         assert false
     }
     assert handle_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == .None
+}
+
+/// The rendering contract, as data. Every row is one expression answered by the
+/// two lanes that used to disagree - the CLI `eval` lane (`eval_expr_text`, which
+/// is what `bloodunison eval` prints) and the REPL expression lane
+/// (`repl_eval_line`, which is what `repl` and `repl --json` print) - and the row
+/// asserts they return the SAME string. The last column is the contract's own
+/// answer, so a future edit cannot quietly move the goalposts on both lanes at
+/// once. `json.encode 1` is the row this test exists for.
+test "lane rendering agrees on every lane" {
+    let exprs = Vec.new<str>()
+    let answers = Vec.new<str>()
+    // The defect: the same value rendered twice, once per lane.
+    exprs.push("(json-encode 1)")
+    answers.push("1")
+    exprs.push("json.encode 1")
+    answers.push("1")
+    // The quoting rule still holds where quotes are structural: nested text.
+    exprs.push("str.upper \"a\"")
+    answers.push("A")
+    exprs.push("(str-upper \"a\")")
+    answers.push("A")
+    // A non-Text value: no lane gets to invent quotes for an Int.
+    exprs.push("(+ 1 2)")
+    answers.push("3")
+    exprs.push("(json-encode (list 1 2))")
+    answers.push("[1,2]")
+    // Text at depth keeps its quotes on BOTH lanes; that is the half of the
+    // contract the naive "just strip quotes" fix would have broken.
+    exprs.push("(list \"a\")")
+    answers.push("(list \"a\")")
+    exprs.push("(map-assoc map-empty \"k\" 1)")
+    answers.push("(map \"k\" 1)")
+    exprs.push("\"hi\"")
+    answers.push("hi")
+
+    let st = new_repl()
+    let i: u64 = 0
+    while i < exprs.len() {
+        let e = exprs[i]
+        let eval_lane = eval_expr_text(e)
+        let repl_lane = repl_eval_line(mut st, e)
+        assert eval_lane.ok
+        assert eval_lane.text == answers[i]
+        assert repl_lane == answers[i]
+        assert eval_lane.text == repl_lane
+        i += 1
+    }
+
+    // An error case is a verdict, not a rendering: both lanes fail identically.
+    let bad_eval = eval_expr_text("nosuch 1")
+    let bad_repl = repl_eval_line(mut st, "nosuch 1")
+    assert !bad_eval.ok
+    assert bad_eval.text.starts_with("elaborate error: no definition found for nosuch")
+    assert bad_eval.text == bad_repl
+
+    // And the --json record carries the contract's answer verbatim, on one line,
+    // with the id echoed first, so a batched caller can bind reply to input.
+    let rec = format_repl_json(true, "eval", "(list 1 2)", "List", "", "", json_escape_str("probe"))
+    assert !rec.contains("\n")
+    assert rec.starts_with("{\"id\":\"probe\",")
+    assert rec.contains("(list 1 2)")
+    assert rec.contains("\"output\":\"(list 1 2)\"")
+    assert rec.contains("\"stdout\":\"(list 1 2)\"")
+    assert rec.ends_with("}")
 }

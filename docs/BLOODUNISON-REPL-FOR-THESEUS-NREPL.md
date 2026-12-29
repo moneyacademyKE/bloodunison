@@ -53,9 +53,27 @@ require :reload, :undo) alongside blood:repl at bb.edn:506. nREPL for Clojure st
 bloodunison for language and store experiments. Replacing nREPL would mean Theseus stops being
 able to inspect itself.
 
-## Lane divergence, measured on dfba602
+## The rendering contract, settled in v0.2.4
 
-The same expression renders differently per lane, which matters before a second consumer wraps one:
+**The value renderer owns quoting, and there is exactly one of it.** `format_repl_value`
+(repl.blood) is the only `Value -> str` in the language: a text value nested inside a list or map
+renders quoted, because there the quotes are structural - they tell a reader where the element ends.
+`render_bare` (repl.blood) is what every lane prints for a WHOLE expression result: a top-level text
+value prints as itself, and anything else prints exactly as `format_repl_value` renders it. CLI
+`eval`, plain `repl`, `repl --json` (the `output`, `stdout` and `stderr` fields all carry the same
+string) and the MCP eval result go through `render_bare`, so one expression has one rendering on
+every lane. No lane is allowed to re-derive a second rendering, and no consumer strips or adds quotes
+on top of what the renderer chose.
+
+The consequence, stated plainly because it is a behaviour change: `json.encode 1` is `1` on the
+stream lane too, not `"1"`. A caller that wants to know the value was text reads the `type` field
+(`"Text"`), which is what it is for - quoting a result is not a type tag. This retired three near-
+identical renderers that had drifted apart (`format_value` in main.blood, `format_map_item` in
+maps.blood, the bare-text carve-out in cli_value_text), which is the class the divergence came from.
+
+## Lane divergence, measured on dfba602 (historical, closed by the contract above)
+
+The same expression rendered differently per lane, which mattered before a second consumer wrapped one:
 
 | lane | input | output |
 |---|---|---|
@@ -65,9 +83,11 @@ The same expression renders differently per lane, which matters before a second 
 | bb blood:unison-repl | (json-encode 1) | '"1"' |
 | bb blood:unison-repl --json | (json-encode 1) | '"1"' |
 
-The CLI strips quotes from a bare text result; the REPL and the bb adapter keep them. Theseus already
-ships an adapter (src/bb_agent/blood_unison_repl.clj, resolves ~/.local/bin/bloodunison, parses
-repl --json lines) and it reads the lane that keeps the quotes. Settle one rendering contract.
+The CLI stripped quotes from a bare text result; the REPL and the bb adapter kept them. Theseus
+already ships an adapter (src/bb_agent/blood_unison_repl.clj, resolves ~/.local/bin/bloodunison,
+parses repl --json lines) and it read the lane that kept the quotes. Settled in `v0.2.4` by the
+contract above; the parity rows in `test "lane rendering agrees on every lane"` (main.blood) are the
+guard, so a future lane cannot drift again without reddening the suite.
 
 ## Stream behaviour, measured on dfba602
 
@@ -99,7 +119,10 @@ Two measurements change the assessment:
 
 ## Still not verified - do not treat as fact
 
-- Interleaved :save / :open / :test / :undo inside a --json stream, and framing past ~500 lines.
+- CLOSED in `v0.2.4` (bd-b610): interleaved `:save` / `:open` / `:test` / `:undo` inside one `--json`
+  stream, and framing past ~500 lines, are assertions now (`test "a 600-line tagged stream frames to
+  one record per line"` and `test "one stream interleaves define, :save, :open, :test, :undo"`,
+  repl_ext.blood), not notes.
 - CLOSED in `v0.2.1` (bead bd-8015): `builtin_signature` declares 13 stdlib names read off their
   argument guards, and negative type variables render as words (`?` / `any`) instead of binder letters.
   The `type` field is now trustworthy about what it knows and honest about what it does not.
@@ -111,8 +134,24 @@ Two measurements change the assessment:
 1b. Done in `v0.2.2` -- the REPL stream resyncs after a stranded form, so no input line is unaccounted for.
 2. Echo a caller id per record and split stdout from stderr, so the NDJSON record can satisfy the
    bound-str contract Theseus already applies to :value and :stdout.
-3. Add a step/fuel budget to eval_host.blood so a runaway eval returns instead of hanging - the
-   one property nREPL users get from interrupt and take for granted.
+3. NOT BUILT, and it should not be: the step/fuel budget this list asked for guards a hazard the
+   language cannot express. Measured on the v0.2.3 binary, `bloodunison eval`:
+
+| probe | result |
+|---|---|
+| `while` / `iterate` / `repeat` / bare `map` | elaborate error: no definition found for <name> |
+| `(range 100000000)` | `<builtin:range>` - the builtin is a value; nothing forces a sequence |
+| `(define (f n) (f n))` | elaborate error: no definition found for f (name absent from its own body) |
+| `(define (w x) (w x))` then `(w 1)` in a stream | both lines elaborate errors; nothing evaluates |
+| `(loop 1)` / `(forever 1)` / `(seq 1 2)` / `(list-range 5)` / `(list-map ... (lambda ...))` | elaborate errors: no such name; `lambda` is not the syntax (`lam`) |
+
+   There is no reachable runaway evaluation to budget: no loop form, no recursion, no lazy-seq
+   forcing. A step counter would be a timeout for a hazard that does not exist. **What does exist is
+   a different door**: `(shell "sleep 20")` returns a map, and while that subprocess runs the
+   evaluator is genuinely blocked (killed by a 5s alarm, rc=142). That is a host-process timeout
+   question, not an eval-fuel question, and a step budget would not have touched it. Left unbuilt on
+   purpose; whoever wants it should start from `host_io.blood:163` (`std.sys.Process.run_status`),
+   not from `eval_host.blood`.
 4. Only then consider a bb adapter presenting blood:unison-repl behind a repl_eval-shaped tool for
    Blood workspaces.
 

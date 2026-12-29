@@ -518,7 +518,7 @@ pub fn mcps_eval_expression(state: McpsSession, surf: SurfaceTerm) -> Result<str
     } catch {
         EvalError { message } => return .Err("eval error: $message")
     }
-    .Ok(format_repl_value(value))
+    .Ok(render_bare(value))
 }
 
 /// Split source into its top-level forms. Blood's parser takes one form per
