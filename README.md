@@ -1,13 +1,13 @@
 # bloodunison
 
-**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.4](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.4)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.5](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.5)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
 
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.23`)** with **zero external dependencies**.
 
 ## Highlights
 
-- **Single native binary:** compiles to a `1,139 KB` (1167288-byte) Mach-O `arm64` executable with zero external runtime dependencies.
-- **72 `.blood` modules / 35,734 LOC / 542/542 tests passing.**
+- **Single native binary:** compiles to a `1,139 KB` (1167320-byte) Mach-O `arm64` executable with zero external runtime dependencies.
+- **72 `.blood` modules / 35,836 LOC / 543/543 tests passing.**
 - **Full compiler & runtime pipeline:** lexer, parser, AST, formatter, elaborator, unification, Hindley-Milner type inference, typechecker, effect/evidence kernel, lowering, evaluator, REPL, and test runner.
 - **Content-addressed store & governance:** immutable definitions/refs, branch scoping, dependency snapshots, append-only store log & reports, patches, publications, trust policies, signers, sandbox policy, and turnstile admission checks.
 - **Agent & Bankai-parity surface:** JSON-RPC 2.0 stdio MCP server & tools, LSP diagnostics, SAP schema parsing, BM25 ranking (`rank_bm25.blood`), LLM wire/budget/controls (`llm.blood`), metrics (`metrics.blood`), TOML config parsing (`config.blood`), and transcript serialization.
@@ -65,10 +65,10 @@ Extended CLI verbs (`cli_ext.blood`):
 
 Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM/Gleam ancestor):
 
-| Capability | `bloodunison` (`v0.2.4`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
+| Capability | `bloodunison` (`v0.2.5`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
 |---|---|---|---|
 | **Binary / Footprint** | `1,139 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
-| **Startup Latency** | ~3.5ms per process launch (mean of 20 `--version` runs, warm; 3.43 / 3.45 / 3.52 across three samples on v0.2.4) | BEAM VM boot overhead | `ucm` + SQLite initialization |
+| **Startup Latency** | ~3.5ms per process launch (mean of 20 `--version` runs, warm; 3.31 low / 3.52 mean / 4.23 high over 20 launches on v0.2.5) | BEAM VM boot overhead | `ucm` + SQLite initialization |
 | **Content-Addressed AST & Hashing** | Yes (immutable defs, refs, patches, publications) | Yes | Yes (mature reference implementation) |
 | **Effect / Evidence & Trust Kernel** | Built-in (`effects`, `evidence`, `trust`, `turnstile`, `sandbox_policy`) | Built-in | Algebraic abilities; no built-in agent trust/turnstile kernel |
 | **Agent / MCP / LSP Surface** | Built-in stdio MCP, LSP diagnostics, SAP, BM25, LLM controls, metrics | Built-in | External tooling required |
@@ -84,8 +84,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 
 ## Release
 
-- **Version:** `v0.2.4`
-- **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167288 bytes)
-- **Checksum:** `sha256:fe61b15f7ef11d13c5646f2ea844d256ff907941803f8a33ff0be825e521e550`
-- **Verification:** `542/542` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok.
+- **Version:** `v0.2.5`
+- **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167320 bytes)
+- **Checksum:** `sha256:decbd43e83d8b67d1c807d435c9a383667667c5b982ea7cbbf295d95c744b2a2`
+- **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One parse seam for every lane: see [CHANGELOG.md](CHANGELOG.md).
 - **Rendering contract:** one value renderer (`repl.blood`), so `json.encode 1` prints `1` on `eval`, `repl` and `repl --json` alike. See [docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md](docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md).

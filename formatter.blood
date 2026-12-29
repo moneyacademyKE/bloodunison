@@ -91,11 +91,6 @@ priv struct Forms {
     pub closers: Closers
 }
 
-priv struct SexprOut {
-    pub expr: SExpr
-    pub next: u64
-}
-
 /// The rendered lines of a broken form's children, plus the comments left over
 /// after the last child — which are still inside the form.
 priv struct ChildLines {
@@ -135,110 +130,49 @@ priv fn collect_comments(tokens: Vec<TokenInfo>) -> Vec<Cmt> {
     out
 }
 
+/// Parse every top-level form through the one shared surface seam, then index
+/// where each list ends. The closer index cannot come out of the shared walker:
+/// by the time a form exists, the token that closed it is behind it, so the
+/// formatter pairs the delimiters itself off the same token stream.
 priv fn parse_forms(tokens: Vec<TokenInfo>) -> Forms fails { ParseError } {
-    let closers = Closers { entries: Vec.new<SpanPair>() }
-    let exprs = Vec.new<SExpr>()
-    let i: u64 = 0
-    while i < tokens.len() {
-        let out = parse_one(tokens, i, mut closers)?
-        exprs.push(out.expr)
-        i = out.next
+    Forms {
+        exprs: parse_surface_forms(tokens)?,
+        closers: pair_openers(tokens),
     }
-    Forms { exprs: exprs, closers: closers }
 }
 
-priv fn parse_one(
-    tokens: Vec<TokenInfo>,
-    at: u64,
-    mut closers: Closers,
-) -> SexprOut fails { ParseError } {
+/// Pair each `(` with the `)` that closes it, innermost first. The surface pass
+/// invents lists -- `2 + 3` becomes `(+ 2 3)` -- whose spans name the first
+/// operand rather than a parenthesis, so pairing runs on raw tokens, before any
+/// fold. An invented list then finds no entry here, which is what we want:
+/// `end_of` falls back to its last child, whose span the fold carried through.
+/// Unbalanced delimiters are not reported here -- the walk that read these
+/// tokens already did -- so this answers one question and cannot fail.
+priv fn pair_openers(tokens: Vec<TokenInfo>) -> Closers {
+    let open_at = Vec.new<u64>()
+    let entries = Vec.new<SpanPair>()
     let n = tokens.len()
-    if at >= n {
-        fail ParseError {
-            message: "Missing form",
-            span: Span { line: 0, col: 0 },
+    let i: u64 = 0
+    while i < n {
+        let tok = tokens[i]
+        if tok.token is .LParen {
+            open_at.push(i)
         }
+        if tok.token is .RParen {
+            let depth = open_at.len()
+            if depth > 0 {
+                let at = open_at[depth - 1]
+                let begin = tokens[at].span
+                entries.push(SpanPair {
+                    open: Pos { line: begin.line, col: begin.col },
+                    close: Pos { line: tok.span.line, col: tok.span.col },
+                })
+                open_at = open_at.slice(0, depth - 1)
+            }
+        }
+        i += 1
     }
-    let tok = tokens[at]
-    let open = Pos { line: tok.span.line, col: tok.span.col }
-    match tok.token {
-        .LParen => {
-            let items = Vec.new<SExpr>()
-            let j = at + 1
-            let closed = false
-            let after = j
-            while !closed {
-                if j >= n {
-                    fail ParseError { message: "Unclosed (", span: tok.span }
-                }
-                if tokens[j].token is .RParen {
-                    let here = tokens[j].span
-                    closers.entries.push(SpanPair {
-                        open: open,
-                        close: Pos { line: here.line, col: here.col },
-                    })
-                    after = j + 1
-                    closed = true
-                } else {
-                    let out = parse_one(tokens, j, mut closers)?
-                    items.push(out.expr)
-                    j = out.next
-                }
-            }
-            SexprOut {
-                expr: SExpr.SListExpr { items: items, span: tok.span },
-                next: after,
-            }
-        },
-        .RParen => {
-            fail ParseError { message: "Unexpected )", span: tok.span }
-        },
-        .Quote => {
-            // A quote has no closer of its own, so the synthetic (quote x) it
-            // builds is deliberately absent from the closer index.
-            let inner = parse_one(tokens, at + 1, mut closers)?
-            let items = Vec.new<SExpr>()
-            items.push(SExpr.SAtom {
-                token: Token.Symbol("quote"),
-                span: tok.span,
-            })
-            items.push(inner.expr)
-            SexprOut {
-                expr: SExpr.SListExpr { items: items, span: tok.span },
-                next: inner.next,
-            }
-        },
-        .Symbol(s) => SexprOut {
-            expr: SExpr.SAtom {
-                token: Token.Symbol("$s"),
-                span: tok.span,
-            },
-            next: at + 1,
-        },
-        .IntVal(v) => SexprOut {
-            expr: SExpr.SAtom { token: Token.IntVal(v), span: tok.span },
-            next: at + 1,
-        },
-        .FloatVal(t) => SexprOut {
-            expr: SExpr.SAtom {
-                token: Token.FloatVal("$t"),
-                span: tok.span,
-            },
-            next: at + 1,
-        },
-        // A surviving comment is whitespace to the tree and content to the
-        // merge pass, which already took its copy before the drop.
-        .Comment(_) => parse_one(tokens, at + 1, mut closers)?,
-        .AdmissionRefused(reason) => {
-            fail ParseError { message: "$reason", span: tok.span }
-        },
-        .UnterminatedString(text) => {
-            fail ParseError {
-                message: "Unterminated string: $text",
-                span: tok.span,
-            }
-        },
-    }
+    Closers { entries: entries }
 }
 
 priv fn span_of(e: SExpr) -> Span {
@@ -658,7 +592,10 @@ test "formatting reaches a fixed point over a comment-heavy file" {
 test "a parse failure is reported rather than swallowed" {
     assert formatted("(add 1") == "! Unclosed ("
     assert formatted(")") == "! Unexpected )"
-    assert formatted("'") == "! Missing form"
+    // a lone quote ran out of input, and the words now come from the shared
+    // seam -- the walker this replaced said "Missing form" while every other
+    // lane said something else
+    assert formatted("'") == "! Unexpected EOF"
 }
 
 // ---- Ported from the Gleam suite: formatter_test.gleam ----

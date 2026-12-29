@@ -23,7 +23,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.4"
+    "0.2.5"
 }
 
 priv fn cli_verbs() -> str {
@@ -635,6 +635,123 @@ test "MCP stdio JSON-RPC handles initialize, tools/list, and tools/call" {
     assert handle_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == .None
 }
 
+/// Why a lane refused, or `""` when it accepted. One shape for every probe below
+/// so a refusal becomes a value a test can compare instead of a control flow a
+/// test has to catch.
+priv fn adapter_refusal(input: str) -> str {
+    try {
+        let _ = parse_string(input)?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+    }
+}
+
+priv fn surface_refusal(input: str) -> str {
+    try {
+        let _ = parse_surface_expr(input)?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+    }
+}
+
+priv fn format_refusal(input: str) -> str {
+    try {
+        let _ = format_source(input)?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+    }
+}
+
+/// The raw prefix grammar, kept reachable on purpose. If it ever starts accepting
+/// infix then nothing below is folding and the parity rows prove nothing.
+priv fn raw_refusal(input: str) -> str {
+    try {
+        let _ = parse_raw_expr(input)?
+        ""
+    } catch {
+        ParseError { message, .. } => message
+    }
+}
+
+/// The formatter's answer, or the reason it refused.
+priv fn parity_format(input: str) -> str {
+    try {
+        format_source(input)?
+    } catch {
+        ParseError { message, .. } => "! $message"
+    }
+}
+
+/// Cross-lane parse parity, as data. One source text, every lane that has to
+/// answer "which expression is this?": the single-expression adapter
+/// (`parse_string`, what verify, lsp, elaborate, pipeline and the MCP session
+/// call), the formatter's document lane, and the eval surface behind eval, type,
+/// hash and repl. `2 + 3` is the row this test exists for -- one expression to
+/// eval, and until now three stray atoms to format.
+///
+/// Two things it deliberately does NOT merge. The formatter answers in surface
+/// spelling, never rewritten text: `json.encode` comes back as written, because a
+/// formatter that renames identifiers is a corruption. And the raw grammar stays
+/// raw, so the fold keeps a witness.
+test "one parse seam answers every lane" {
+    let exprs = Vec.new<str>()
+    let shapes = Vec.new<str>()
+    exprs.push("2 + 3")
+    shapes.push("(+ 2 3)\n")
+    exprs.push("10 - 3 - 2")
+    shapes.push("(- (- 10 3) 2)\n")
+    exprs.push("2 + 3 * 4")
+    shapes.push("(+ 2 (* 3 4))\n")
+    exprs.push("json.encode 1")
+    shapes.push("(json.encode 1)\n")
+    exprs.push("(+ 1 2)")
+    shapes.push("(+ 1 2)\n")
+    exprs.push("(list \"a\")")
+    shapes.push("(list \"a\")\n")
+    exprs.push("\"hi\"")
+    shapes.push("\"hi\"\n")
+
+    let i: u64 = 0
+    while i < exprs.len() {
+        let e = exprs[i]
+        assert format_refusal(e) == ""
+        assert adapter_refusal(e) == ""
+        assert surface_refusal(e) == ""
+        assert parity_format(e) == shapes[i]
+        // the folded shape is a fixed point, so the answer is stable rather than
+        // an accident of one pass over one spelling
+        assert parity_format(parity_format(e)) == shapes[i]
+        i += 1
+    }
+
+    // the fold is real: the grammar underneath never accepted these
+    assert raw_refusal("(+ 2 3)") == ""
+    assert raw_refusal("2 + 3") != ""
+    assert raw_refusal("json.encode 1") != ""
+
+    // and the folded shape means what the value lane says it means
+    assert eval_expr_text("2 + 3").text == "5"
+    assert eval_expr_text("10 - 3 - 2").text == "5"
+    assert eval_expr_text("2 + 3 * 4").text == "14"
+
+    // a refusal is one refusal: same input, same words, every lane
+    let broken = Vec.new<str>()
+    broken.push("(add 1")
+    broken.push(")")
+    broken.push("'")
+    let j: u64 = 0
+    while j < broken.len() {
+        let e = broken[j]
+        let words = adapter_refusal(e)
+        assert words != ""
+        assert surface_refusal(e) == words
+        assert format_refusal(e) == words
+        j += 1
+    }
+}
 /// The rendering contract, as data. Every row is one expression answered by the
 /// two lanes that used to disagree - the CLI `eval` lane (`eval_expr_text`, which
 /// is what `bloodunison eval` prints) and the REPL expression lane

@@ -6,13 +6,16 @@ namespace bloodunison
 // (`json.encode`). Both fold into the prefix form the elaborator already
 // knows, over the token stream, before any term is built.
 //
-// The scope is deliberate. `parse_string` stays the raw prefix grammar and
-// still serves the source lanes (format, lsp, verify, pipeline, mcp_session),
-// where rewriting text would move content addresses and reformat code nobody
-// asked to have reformatted. Inside parentheses the surface stays prefix: the
-// fold happens at the head of one expression, and a reserved form head is
-// never reassociated. Helpers are `surf_`-prefixed because every file here
-// shares one namespace.
+// One seam, every lane. `parse_string` stays the raw prefix grammar for
+// tests that need to prove the fold changes something, but no lane parses a
+// program through it any more: format, lsp, verify, pipeline and mcp_session
+// go through the surface entry points below, so what an expression *means*
+// no longer depends on which command was asked. Nothing here rewrites source
+// text -- content addresses are the stored bytes, and the fold happens on the
+// token stream before a term exists. Inside parentheses the surface stays
+// prefix: the fold happens at the head of one expression, and a reserved form
+// head is never reassociated. Helpers are `surf_`-prefixed because every file
+// here shares one namespace.
 
 /// An expression, the index just past it, and whether this pass built it. The
 /// flag tells the head driver it holds one assembled expression rather than a
@@ -44,8 +47,8 @@ priv fn surf_symbol(tokens: Vec<TokenInfo>, i: u64) -> Option<str> {
 
 /// The forms whose head symbol is syntax rather than a function: reassociating
 /// `(lam (x) x)` into an application would break the language.
-priv fn surf_reserved(tokens: Vec<TokenInfo>) -> bool {
-    if surf_symbol(tokens, 0) is .Some(name) {
+priv fn surf_reserved(tokens: Vec<TokenInfo>, at: u64) -> bool {
+    if surf_symbol(tokens, at) is .Some(name) {
         if name == "lam" || name == "let" || name == "let*" || name == "fn*" || name == "if" || name == "do" || name == "handle" || name == "match" || name == "use" || name == "chain" || name == "def" || name == "define" || name == "quote" {
             return true
         }
@@ -140,16 +143,16 @@ priv fn surf_expr(tokens: Vec<TokenInfo>, i: u64, min: u64) -> SurfOut fails { P
 /// followed by juxtaposed arguments (`json.encode 1`, `f a b`) - never both.
 /// Only a bare name may take juxtaposed arguments, so `1 2` stays the
 /// two-expressions-in-one-form mistake it has always been reported as.
-priv fn surf_head(tokens: Vec<TokenInfo>) -> SurfOut fails { ParseError } {
-    let first = surf_expr(tokens, 0, 1)?
-    let head_span = tokens[0].span
+priv fn surf_head(tokens: Vec<TokenInfo>, at: u64) -> SurfOut fails { ParseError } {
+    let first = surf_expr(tokens, at, 1)?
+    let head_span = tokens[at].span
     let folded = first.folded
     let term = first.expr
     let cur = first.next
-    if folded || surf_reserved(tokens) {
+    if folded || surf_reserved(tokens, at) {
         return SurfOut { expr: term, next: cur, folded: folded }
     }
-    if surf_symbol(tokens, 0) is .None {
+    if surf_symbol(tokens, at) is .None {
         return SurfOut { expr: term, next: cur, folded: folded }
     }
     let more = true
@@ -221,11 +224,39 @@ pub fn parse_surface_expr(input: str) -> SurfaceTerm fails { ParseError } {
     if tokens.len() == 0 {
         fail ParseError { message: "Empty input", span: Span { line: 0, col: 0 } }
     }
-    let res = surf_head(tokens)?
+    let res = surf_head(tokens, 0)?
     if res.next < tokens.len() {
         fail ParseError { message: "Extra tokens after expression", span: tokens[res.next].span }
     }
     sexpr_to_term(res.expr)?
+}
+
+/// Parse a whole document -- every top-level form, in order -- through the
+/// same fold the eval lane uses. This is the one entry the source lanes
+/// (format, lsp, verify, pipeline, mcp_session) share, so a file means the
+/// same thing to `format` that it means to `eval`. It returns surface syntax
+/// only: no term is built, which is why the formatter can still address
+/// comments and closing delimiters by source position.
+pub fn parse_surface_forms(tokens: Vec<TokenInfo>) -> Vec<SExpr> fails { ParseError } {
+    let out = Vec.new<SExpr>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        let res = surf_head(tokens, i)?
+        if res.next <= i {
+            fail ParseError { message: "Unconsumed token", span: tokens[i].span }
+        }
+        out.push(res.expr)
+        i = res.next
+    }
+    out
+}
+
+/// Normalize a source text into the token stream every lane parses: comments
+/// dropped, dot-qualified names folded to their defined hyphenated spelling.
+/// Token count and spans survive unchanged, so callers can still pair
+/// parentheses and place comments by position.
+pub fn surface_tokens(input: str) -> Vec<TokenInfo> {
+    surf_qualifiers(drop_comments(tokenize(input)))
 }
 
 priv fn surf_text(input: str) -> str {
@@ -234,7 +265,7 @@ priv fn surf_text(input: str) -> str {
 
 priv fn surf_raw_fails(input: str) -> bool {
     try {
-        let _ = parse_string(input)?
+        let _ = parse_raw_expr(input)?
         false
     } catch {
         ParseError { .. } => true

@@ -515,7 +515,11 @@ pub fn drop_comments(tokens: Vec<TokenInfo>) -> Vec<TokenInfo> {
     out
 }
 
-pub fn parse_string(input: str) -> SurfaceTerm fails { ParseError } {
+/// The raw prefix grammar, one expression, untouched: no infix fold, no
+/// dotted-name fold. It stays because the fold needs a witness -- a test that
+/// can say `2 + 3` means something the grammar itself never accepted -- and
+/// because `parse_surface_forms` reads its atoms through `parse_sexpr_at`.
+pub fn parse_raw_expr(input: str) -> SurfaceTerm fails { ParseError } {
     let tokens = drop_comments(tokenize(input))
     if tokens.len() == 0 {
         fail ParseError { message: "Empty input", span: Span { line: 0, col: 0 } }
@@ -526,6 +530,19 @@ pub fn parse_string(input: str) -> SurfaceTerm fails { ParseError } {
         fail ParseError { message: "Extra tokens after expression", span: extra.span }
     }
     sexpr_to_term(res.expr)?
+}
+
+/// One expression from source text, normalized the way every lane now reads
+/// it. This used to be the raw prefix grammar, which meant a definition's
+/// meaning depended on which command reached it: eval folded `json.encode 1`
+/// and `2 + 3` while format and lsp split them into stray atoms. The fold lives
+/// in one place -- `parse_surface_expr` in `eval_surface.blood` -- and this is
+/// its single-expression adapter, so eval, type, hash, repl, format, verify,
+/// lsp, elaborate, pipeline and the MCP session all agree. Source lanes still
+/// receive surface syntax, never rewritten text: a content address stays the
+/// bytes that were stored.
+pub fn parse_string(input: str) -> SurfaceTerm fails { ParseError } {
+    parse_surface_expr(input)?
 }
 
 /// Render a parse failure as one line of CLI/REPL text. The hint earns its

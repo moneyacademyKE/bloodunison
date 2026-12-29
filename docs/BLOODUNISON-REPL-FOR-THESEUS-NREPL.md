@@ -192,4 +192,25 @@ elaboration failure returns `stdout: ""` with the message in `stderr`, a success
 `stdout` with `stderr: ""`), the resync rule is **done** (`v0.2.2`), and step 3 is **deliberately not
 built** for the runaway-hazard reason recorded above. What genuinely remains is the grammar gap this
 doc has always been honest about - dependent signatures (`nth`-shaped) and the format/verify/lsp
-syntax divergence - which is a language question, not a lane question.
+syntax divergence. The latter closed in v0.2.5, recorded below; the former is still open.## One parse seam for every lane (v0.2.5, bd-84cc)
+
+The rendering contract settled in v0.2.4; the *reading* contract had not. Four lanes shared a
+normalizing parser and six went through the raw prefix grammar, so identical bytes meant different
+programs depending on which command was asked. v0.2.5 makes the fold the single entry point -
+`parse_string` for one expression, `parse_surface_forms` plus `surface_tokens` for a whole document -
+and deletes the formatter's private grammar outright (`parse_one`, `SexprOut`, -102 lines).
+
+What a caller over this pipe can now assume:
+
+- `define`, `eval`, `type`, `hash`, `repl`, `format`, `verify`, `lsp`, `elaborate`, `pipeline` and the
+  MCP session all read `json.encode 1` and `2 + 3` as the folded prefix application. The core grammar
+  is still prefix-only; this is a surface lane, not a syntax change.
+- Spans, comments and closing-delimiter positions stay recoverable in the source lanes - the fold runs
+  on the token stream and preserves token count and every span.
+- Content addresses are unaffected: no lane rewrites source text.
+- The parity rows are a test now, not a doc claim: `one parse seam answers every lane` (main.blood),
+  which reddens if the seam is reverted to the raw grammar.
+
+Measured on the installed v0.2.5 binary (sha256 decbd43e83d8b67d): `eval 2 + 3` -> `5`,
+`format 2 + 3` -> `(+ 2 3)` where v0.2.4 emitted three stray atoms, `eval json.encode 1` -> `1`,
+pure-prefix output byte-identical to v0.2.4, gates 543/543.

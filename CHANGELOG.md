@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.2.5 - 2026-12-29
+
+### Changed
+
+- **One parse seam, every lane.** `parse_string` (parser.blood) stopped being the raw prefix
+  grammar: it is now the single-expression adapter over `parse_surface_expr`
+  (eval_surface.blood). Before this, what a definition *meant* depended on which command reached it -
+  `eval`, `type`, `hash` and `repl` folded `json.encode 1` and `2 + 3` into prefix applications, while
+  `format`, `verify`, `lsp`, `elaborate`, `pipeline` and the MCP session read the same bytes as stray
+  atoms. `bloodunison format 2 + 3` emitted three forms; it now emits `(+ 2 3)`, the reading the
+  evaluator already gave it.
+- **The formatter's private grammar is deleted, not reconciled.** `parse_one` and its `SexprOut`
+  record are gone (-102 lines in formatter.blood). `parse_forms` now projects the shared
+  `parse_surface_forms` over `surface_tokens` and rebuilds spans, comments and closing-delimiter
+  positions from that stream. Two parsers that had to agree were the defect; one parser plus a
+  position-rebuilding projection is the fix. Source text is still never rewritten - a content address
+  stays the bytes that were stored, and the fold runs on the token stream before a term exists.
+- **The raw grammar survives under an honest name.** `parse_raw_expr` (formerly `parse_string`) is
+  kept so a test can prove the fold changes something the bare grammar never accepted. No lane parses
+  a program through it any more.
+- `surf_reserved` and `surf_head` took no position argument, so a document driver built on them
+  checked the reserved-word list against token 0 of the whole stream instead of the head of the form
+  being read: every form after the first was guarded by the first form's head. Both take `at` now,
+  which is what makes the multi-form entry point correct.
+
+### Added
+
+- `parse_surface_forms` (eval_surface.blood): parse a whole document - every top-level form, in order
+  through the same fold the eval lane uses - returning surface syntax (`Vec<SExpr>`) so source lanes
+  can still address comments and delimiters by source position.
+- `surface_tokens` (eval_surface.blood): the one normalization a source text passes through before any
+  lane reads it - comments dropped, dot-qualified names folded to their defined hyphenated spelling -
+  preserving token count and every span.
+- `test one parse seam answers every lane` (main.blood): table-driven over the v0.2.4 parity rows
+  (dotted names, prefix and infix spellings, nested text, lists, maps, strings, and the failure case),
+  asserting eval, format, verify and lsp agree on the reading and that the refusal wording is
+  identical across the adapters. Absence gate: reverting `parse_string` to the raw grammar turns this
+  test red at main.blood:721.
+
+### Measured
+
+- `blood check` -> `ok: check`; `blood test` -> passed=543 failed=0 skipped=0 refused=0
+  (542 -> 543; the one new test is the parity table).
+- In-contract formatter idempotency: 7/7 accepted multi-form documents stable across a second format
+  pass. Pure-prefix output byte-identical to v0.2.4.
+- Startup latency re-measured on the v0.2.5 binary: 3.52 ms mean over 20 launches (3.31 low, 4.23
+  high).
+
+### Not built, on purpose
+
+- No whole-source format overhaul. format on a whole `.blood` file was already non-idempotent on
+  v0.2.4 for 33 of 72 files, chiefly because `//` line comments fold into prefix applications.
+  Pre-existing and out of contract for both binaries; it is its own defect, not a rider on this one.
+
 ## v0.2.4 - 2026-12-29
 
 ### Changed
