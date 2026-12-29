@@ -6,7 +6,7 @@ Content-addressed functional language runtime, compiler pipeline, trust/evidence
 
 ## Highlights
 
-- **Single native binary:** compiles to a `1,139 KB` (1,167,328-byte) Mach-O `arm64` executable with zero external runtime dependencies.
+- **Single native binary:** compiles to a `1,139 KB` (1,167,320-byte) Mach-O `arm64` executable with zero external runtime dependencies.
 - **72 `.blood` modules / 35,858 LOC / 543/543 tests passing.**
 - **Full compiler & runtime pipeline:** lexer, parser, AST, formatter, elaborator, unification, Hindley-Milner type inference, typechecker, effect/evidence kernel, lowering, evaluator, REPL, and test runner.
 - **Content-addressed store & governance:** immutable definitions/refs, branch scoping, dependency snapshots, append-only store log & reports, patches, publications, trust policies, signers, sandbox policy, and turnstile admission checks.
@@ -85,7 +85,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 ## Release
 
 - **Version:** `v0.2.5`
-- **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167328 bytes)
-- **Checksum:** `sha256:89e27f65a57ed576 (v0.2.6)`
+- **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167320 bytes)
+- **Checksum:** `sha256:89e27f65a57ed576949820d10fe03900b34a6709e87310576cf2e7e2efd35d11`
 - **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One parse seam for every lane, and one refusal for every stray bracket: see [CHANGELOG.md](CHANGELOG.md).
 - **Rendering contract:** one value renderer (`repl.blood`), so `json.encode 1` prints `1` on `eval`, `repl` and `repl --json` alike. See [docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md](docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md).
