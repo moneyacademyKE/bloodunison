@@ -28,6 +28,7 @@ defs, and add-tap collectors across evaluations. That is the thing being replace
 | Namespace introspection | ns-aliases / ns-refers / dependents, repl.clj:321-367 | none | severe |
 | Streams | value, stdout, err, root-exn kept separate, repl.clj:154-162 | one output plus one error string | moderate |
 | Concurrency | id-keyed multiplexed messages | strictly one line in, one line out | moderate |
+| Recovery after a typo | unbalanced form errors, the next form still evaluates | an unclosed ( swallows every following line until EOF: 3 inputs, 1 record | severe |
 | Hang recovery | interrupt plus restart-server!, repl.clj:493 | no fuel or step budget in eval.blood / eval_host.blood | moderate |
 | Transport | bencode over TCP with .nrepl-port discovery | no socket, listen or bind (grep: 0 hits) | moderate |
 
@@ -50,16 +51,39 @@ require :reload, :undo) alongside blood:repl at bb.edn:506. nREPL for Clojure st
 bloodunison for language and store experiments. Replacing nREPL would mean Theseus stops being
 able to inspect itself.
 
-## Not verified - do not treat as fact
+## Stream behaviour, measured on dfba602
 
-- bb blood:unison-repl end to end. I read its wiring, never executed it.
-- repl --json under a long stream (1000+ lines) or interleaved :save / :open / :undo. I probed
-  only 2-4 line streams; framing at scale is unmeasured.
-- default_type_cache still types exactly 7 names (inference.blood:333-354: + - * / < > concat),
-  so the type field on stdlib calls is the open b-sentinel bug, bead bd-8015. No argument about
-  a typed REPL beating nREPL may rest on that field yet.
-- Whether any Theseus feature SHOULD move to Blood. Different question: that is about the runtime
-  being built in Blood, not the dev loop.
+| probe | input | result |
+|---|---|---|
+| multi-line form | (+ 1 / 2) then (+ 9 9) | 3 then 18 - an open form does continue across lines |
+| unclosed at EOF | (+ 1 then end of input | one record, parse error at 1:1: Unclosed ( |
+| swallowed tail | (+ 1 / (+ 2 3) / (+ 3 4) | **ONE record for three lines** - the open paren ate both following forms |
+| stray close | ) then (+ 4 4) | Unexpected ) then 8 - recovers cleanly |
+| binding survives error | (define z 7) / (zoom 1) / (* z 2) | defined / error / 14 |
+| throughput | 500 forms in one stream | 500 records, 0.011s wall, exit 0 - about 22us per eval including process startup |
+| bb lane | bb blood:unison-repl (+ 1 2) | 3 |
+| bb lane json | bb blood:unison-repl --json (json-encode 1) | "1" |
+
+Two measurements change the assessment:
+
+- **The swallowed tail is the real REPL hazard, not the transport.** nREPL reports an unbalanced form
+  as an error on that message and the next message still evaluates. Here one missing paren silently
+  discards every subsequent expression until EOF and returns a single record. An agent scripting a
+  stream of probes sees one error and cannot tell whether the rest never ran or ran and went
+  unreported - the same class c62b338 removed from the exit codes, still live in this lane. Needs a
+  resync rule: track paren depth, drop to the next form boundary, emit one record per input form.
+- **No inline recursion.** (define (f n) (f n)) fails with no definition found for f: the name is not
+  in scope inside its own body. That is a hard ceiling for a dev loop - no recursive helper to probe -
+  and it means the missing fuel budget matters less than the table implies, because the easy infinite
+  loop is already unavailable.
+
+## Still not verified - do not treat as fact
+
+- Interleaved :save / :open / :test / :undo inside a --json stream, and framing past ~500 lines.
+- default_type_cache still types exactly 7 names (inference.blood:333-354: + - * / < > concat), so
+  the type field on stdlib calls is the open b-sentinel bug, bead bd-8015. No typed-REPL claim may
+  rest on that field yet.
+- Whether any Theseus feature SHOULD move to Blood. Different question: the runtime, not the dev loop.
 
 ## If you still want the overlap to grow, ordered
 
