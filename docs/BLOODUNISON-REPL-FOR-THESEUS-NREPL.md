@@ -29,7 +29,7 @@ defs, and add-tap collectors across evaluations. That is the thing being replace
 | Streams | value, stdout, err, root-exn kept separate, repl.clj:154-162 | one output plus one error string | moderate |
 | Concurrency | id-keyed multiplexed messages | strictly one line in, one line out | moderate |
 | Recovery after a typo | unbalanced form errors, the next form still evaluates | CLOSED v0.2.2: a stranded form gets its own incomplete record and the next form evaluates | severe -> closed |
-| Hang recovery | interrupt plus restart-server!, repl.clj:493 | no fuel or step budget in eval.blood / eval_host.blood | moderate |
+| Hang recovery | interrupt plus restart-server!, repl.clj:493 | no fuel or step budget in eval.blood / eval_host.blood - but no reachable runaway to budget either (measured, see step 3 finding); the real door is host `Process.run`, host_io.blood:163 | moderate -> low |
 | Transport | bencode over TCP with .nrepl-port discovery | no socket, listen or bind (grep: 0 hits) | moderate |
 
 ## Where bloodunison is genuinely better
@@ -182,7 +182,14 @@ Suite: `534/534` passing (`4` new, `0` failed, `0` skipped, `0` refused), `blood
 behaviour is untouched - `json.encode 1` is still `1` and `2 + 3 * 4` still `14` - this release changed
 only what `type` reports, not what `eval` computes.
 
-What is still open, unchanged by this: step 2 (caller `id` echo, stdout/stderr split), step 3 (step/fuel
-budget), and the swallowed-tail resync rule, which remains the most dangerous of the three because it
-silently loses work rather than reporting it. Steps 2-4 stay blocked behind nothing now - `type` is no
-longer a reason to wait.
+What was still open **as of v0.2.1** - this is that release's view, not today's: step 2 (caller `id`
+echo, stdout/stderr split), step 3 (step/fuel budget), and the swallowed-tail resync rule, which then
+looked the most dangerous of the three because it silently lost work rather than reporting it.
+
+The record since, measured on the installed v0.2.4 binary: step 2 is **done** (`v0.2.3` - every
+`repl --json` record carries its caller `id`, and `stdout` / `stderr` are separate fields; an
+elaboration failure returns `stdout: ""` with the message in `stderr`, a success returns the value in
+`stdout` with `stderr: ""`), the resync rule is **done** (`v0.2.2`), and step 3 is **deliberately not
+built** for the runaway-hazard reason recorded above. What genuinely remains is the grammar gap this
+doc has always been honest about - dependent signatures (`nth`-shaped) and the format/verify/lsp
+syntax divergence - which is a language question, not a lane question.
