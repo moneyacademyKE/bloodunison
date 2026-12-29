@@ -55,7 +55,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.2"
+    "0.2.3"
 }
 
 priv fn cli_verbs() -> str {
@@ -306,25 +306,44 @@ priv fn run_mcp_stdio() needs { std.sys.Stdio } fails { std.sys.IoError, std.Mal
     }
 }
 
-priv fn emit_repl_outcome(outcome: ReplOutcome, json_mode: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if outcome.kind == "empty" {
-        return
+/// The line the REPL writes for one outcome, or `.None` when it stays silent.
+/// A plain blank line produces nothing; a tagged line is owed a receipt for its
+/// id even when the form was empty, or a batched caller waits forever.
+pub fn repl_outcome_line(outcome: ReplOutcome, json_mode: bool, id_json: str) -> Option<str> {
+    if outcome.kind == "empty" && id_json.is_empty() {
+        return .None
     }
-    let line_out = if json_mode {
-        let j = format_repl_json(outcome.ok, outcome.kind, outcome.output, outcome.typ, outcome.hash, outcome.err)
-        "$j\n"
-    } else if outcome.ok {
-        "${outcome.output}\n"
+    if json_mode {
+        let j = format_repl_json(outcome.ok, outcome.kind, outcome.output, outcome.typ, outcome.hash, outcome.err, id_json)
+        return .Some("$j\n")
+    }
+    if outcome.ok {
+        .Some("${outcome.output}\n")
     } else {
-        "${outcome.err}\n"
+        .Some("${outcome.err}\n")
     }
-    let out_bytes = std.bytes.of_str(line_out)
+}
+
+priv fn emit_repl_outcome(outcome: ReplOutcome, json_mode: bool, id_json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if repl_outcome_line(outcome, json_mode, id_json) is .Some(line_out) {
+        let out_bytes = std.bytes.of_str(line_out)
+        std.sys.Stdio.write_out(out_bytes.view_of())?
+    }
+}
+
+/// A `--json` line that is a JSON object but has no usable `expr` answers on
+/// the error channel against its own id, instead of being evaluated as source:
+/// a tagged line the caller got wrong is still that caller's line.
+priv fn emit_repl_bad_tag(inp: ReplInput) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let j = format_repl_json(false, "error", "", "", "", inp.error, inp.id_json)
+    let out_bytes = std.bytes.of_str("$j\n")
     std.sys.Stdio.write_out(out_bytes.view_of())?
 }
 
 priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let state = new_host_repl()
     let pending = ""
+    let pending_id = ""
     let depth: i64 = 0
     let carry = ""
     let buf = std.bytes.Bytes.with_capacity(4096)
@@ -333,13 +352,20 @@ priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.s
         buf.clear()
         let n = std.sys.Stdio.read_in_max(mut buf, 4096)?
         if n == 0 {
-            if !carry.trim().is_empty() && (depth + paren_depth_delta(carry.clone())) <= 0 {
-                let form = if pending.is_empty() { carry.clone() } else { "$pending\n$carry" }
-                let outcome = repl_eval_line_host(mut state, form)
-                emit_repl_outcome(outcome, json_mode)?
-            } else if !carry.trim().is_empty() || !pending.trim().is_empty() {
-                let outcome = repl_incomplete_outcome()
-                emit_repl_outcome(outcome, json_mode)?
+            let tail = repl_input_from_line(carry.clone(), json_mode)
+            if !tail.error.is_empty() {
+                emit_repl_bad_tag(tail)?
+            } else {
+                let tail_text = tail.text.clone()
+                if !tail_text.trim().is_empty() && (depth + paren_depth_delta(tail_text.clone())) <= 0 {
+                    let form = if pending.is_empty() { tail_text.clone() } else { "$pending\n$tail_text" }
+                    let outcome = repl_eval_line_host(mut state, form)
+                    emit_repl_outcome(outcome, json_mode, tail.id_json.clone())?
+                } else if !tail_text.trim().is_empty() || !pending.trim().is_empty() {
+                    let outcome = repl_incomplete_outcome()
+                    let id_for_tail = if tail_text.trim().is_empty() { pending_id.clone() } else { tail.id_json.clone() }
+                    emit_repl_outcome(outcome, json_mode, id_for_tail)?
+                }
             }
             done = true
         } else {
@@ -352,35 +378,43 @@ priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.s
             carry = if !ends_nl && count > 0 { lines[count - 1].clone() } else { "" }
             let i: u64 = 0
             while i < limit && !done {
-                let ln = lines[i]
-                if pending.is_empty() {
-                    if !ln.trim().is_empty() {
-                        depth = paren_depth_delta(ln)
+                let inp = repl_input_from_line(lines[i], json_mode)
+                if !inp.error.is_empty() {
+                    emit_repl_bad_tag(inp)?
+                } else if pending.is_empty() {
+                    if !inp.text.trim().is_empty() {
+                        depth = paren_depth_delta(inp.text.clone())
                         if depth <= 0 {
-                            let outcome = repl_eval_line_host(mut state, ln)
-                            emit_repl_outcome(outcome, json_mode)?
+                            let outcome = repl_eval_line_host(mut state, inp.text.clone())
+                            emit_repl_outcome(outcome, json_mode, inp.id_json.clone())?
                             if outcome.quit { done = true }
                             depth = 0
                         } else {
-                            pending = ln.clone()
+                            pending = inp.text.clone()
+                            pending_id = inp.id_json.clone()
                         }
+                    } else if !inp.id_json.is_empty() {
+                        let outcome = repl_eval_line_host(mut state, inp.text.clone())
+                        emit_repl_outcome(outcome, json_mode, inp.id_json.clone())?
                     }
-                } else if repl_should_resync(pending, ln) {
+                } else if repl_should_resync(pending, inp.text.clone()) {
                     let dropped = repl_incomplete_outcome()
-                    emit_repl_outcome(dropped, json_mode)?
+                    emit_repl_outcome(dropped, json_mode, pending_id.clone())?
                     pending = ""
+                    pending_id = ""
                     depth = 0
-                    let outcome = repl_eval_line_host(mut state, ln)
-                    emit_repl_outcome(outcome, json_mode)?
+                    let outcome = repl_eval_line_host(mut state, inp.text.clone())
+                    emit_repl_outcome(outcome, json_mode, inp.id_json.clone())?
                     if outcome.quit { done = true }
                 } else {
-                    pending = "$pending\n$ln"
-                    depth = depth + paren_depth_delta(ln)
+                    pending = "$pending\n${inp.text}"
+                    depth = depth + paren_depth_delta(inp.text.clone())
                     if depth <= 0 {
                         let outcome = repl_eval_line_host(mut state, pending)
-                        emit_repl_outcome(outcome, json_mode)?
+                        emit_repl_outcome(outcome, json_mode, pending_id.clone())?
                         if outcome.quit { done = true }
                         pending = ""
+                        pending_id = ""
                         depth = 0
                     }
                 }
@@ -552,6 +586,56 @@ test "parse failures render once and name both accepted spellings" {
     assert bad.text.contains("one expression per form")
     let plain = parse_error_text("Unclosed (", Span { line: 1, col: 4 })
     assert plain == "parse error at 1:4: Unclosed ("
+}
+
+/// Absence gate for the 2026-12-29 tagged-line gap in the REPL driver: a plain
+/// blank line stays silent, but a tagged line is owed a receipt for its id even
+/// when the form was empty — otherwise a batched caller waits forever.
+test "repl_outcome_line stays silent for a plain blank and answers a tagged one" {
+    let blank = ReplOutcome { ok: true, kind: "empty", output: "", typ: "", hash: "", err: "", quit: false }
+    assert repl_outcome_line(blank.clone(), true, "") == .None
+    let tagged_blank = repl_outcome_line(blank.clone(), true, "\"e1\"")
+    if tagged_blank is .Some(rec) {
+        assert rec.starts_with("{\"id\":\"e1\"")
+        assert rec.ends_with("\n")
+    } else {
+        assert false
+    }
+    // A real eval answers with the caller id first and both channels split
+    // out of the single error field.
+    let good = ReplOutcome { ok: true, kind: "eval", output: "3", typ: "Int", hash: "h1", err: "", quit: false }
+    if repl_outcome_line(good.clone(), true, "\"a1\"") is .Some(rec) {
+        assert rec.contains("\"id\":\"a1\"")
+        assert rec.contains("\"stdout\":\"3\"")
+        assert rec.contains("\"stderr\":\"\"")
+    } else {
+        assert false
+    }
+    let bad = ReplOutcome { ok: false, kind: "eval", output: "", typ: "", hash: "", err: "boom", quit: false }
+    if repl_outcome_line(bad.clone(), true, "7") is .Some(rec) {
+        assert rec.contains("\"id\":7")
+        assert rec.contains("\"stderr\":\"boom\"")
+    } else {
+        assert false
+    }
+    // Untagged records keep the v0.2.2 shape, and the plain text lane is
+    // untouched by the tag work.
+    if repl_outcome_line(good.clone(), true, "") is .Some(rec) {
+        assert !rec.contains("\"id\"")
+        assert !rec.contains("\"stdout\"")
+    } else {
+        assert false
+    }
+    if repl_outcome_line(good.clone(), false, "") is .Some(rec) {
+        assert rec == "3\n"
+    } else {
+        assert false
+    }
+    if repl_outcome_line(bad.clone(), false, "") is .Some(rec) {
+        assert rec == "boom\n"
+    } else {
+        assert false
+    }
 }
 
 test "MCP tools/call reports a failed verdict as a JSON-RPC error" {

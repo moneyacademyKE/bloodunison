@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.3 - 2026-12-29
+
+### Added
+
+- **A batched caller can bind a reply to its input.** `repl --json` now accepts a JSON
+  object line `{"id":<caller-id>,"expr":"..."}` alongside plain-string lines. The
+  caller's `id` is echoed verbatim as the FIRST key of the record (string, number or
+  `null` survive untouched), so a pipelined caller matches responses to requests without
+  counting lines. Plain lines keep the v0.2.2 record shape byte for byte, and `--json`
+  off still treats the same text as source.
+- Tagged records split the two channels: `stdout` and `stderr` sit beside the existing
+  `output`/`error` pair (stdout carries the value, stderr the diagnostic), and both are
+  JSON-escaped so NDJSON framing is never corrupted. A tagged line whose `expr` is
+  missing or empty gets a receipt against its own id instead of being evaluated, and a
+  plain blank line stays silent while a tagged blank line is answered.
+- The id rides through the resync path too: a stranded open bracket gets its
+  `kind:incomplete` record carrying the caller's id, and the next form still evaluates.
+
 ## v0.2.2 - 2026-12-29
 
 ### Fixed

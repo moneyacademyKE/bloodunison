@@ -250,8 +250,115 @@ pub fn json_escape_str(s: str) -> str {
     std.json.encode<str>(s)
 }
 
-/// Emit a compact single-line NDJSON REPL response object.
+/// One `--json` input line: either a plain form, or a JSON object
+/// `{"id": <any json>, "expr": "<form>"}`. `id_json` is the caller's own id
+/// text (verbatim, already JSON) or "null" when the object carried none.
+@derive(Eq)
+pub struct ReplJsonLine {
+    pub expr: str
+    pub id_json: str
+    pub error: str
+}
+
+/// Recognise a tagged `--json` input line. A line that does not start with `{`,
+/// or is not a JSON object, stays a plain form (`.None`). A JSON object always
+/// answers as tagged, so a malformed tag is reported against the caller's id
+/// rather than quietly evaluated as Blood source.
+pub fn parse_repl_json_line(line: str) -> Option<ReplJsonLine> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let expr = try {
+        cur.str_or("expr", "")?
+    } catch {
+        _ => return .None
+    }
+    let id_json = try {
+        if cur.opt_field("id")? is .Some(idc) {
+            let ir = idc.raw()?
+            std.text.from_utf8_slice(ir)?
+        } else {
+            "null"
+        }
+    } catch {
+        _ => "null"
+    }
+    if expr.is_empty() {
+        return .Some(ReplJsonLine { expr: "", id_json: id_json, error: "tagged line needs a non-empty expr string" })
+    }
+    .Some(ReplJsonLine { expr: expr, id_json: id_json, error: "" })
+}
+
+/// The effective form text, caller id and tag error for one input line.
+/// Plain lines pass through untouched with no id; `--json` lines that are a
+/// JSON object are unwrapped to their `expr` and keep their `id` verbatim.
+pub struct ReplInput {
+    pub text: str
+    pub id_json: str
+    pub error: str
+}
+
+pub fn repl_input_from_line(line: str, json_mode: bool) -> ReplInput {
+    if json_mode {
+        if parse_repl_json_line(line) is .Some(tl) {
+            return ReplInput { text: tl.expr.clone(), id_json: tl.id_json.clone(), error: tl.error.clone() }
+        }
+    }
+    ReplInput { text: line.clone(), id_json: "", error: "" }
+}
+
+/// Emit a compact single-line NDJSON REPL response object. A tagged line
+/// (`id_json` non-empty) adds `id` verbatim plus the split `stdout`/`stderr`
+/// channels; a plain line keeps the pre-tag record shape byte for byte.
 pub fn format_repl_json(
+    ok: bool,
+    kind: str,
+    output: str,
+    typ: str,
+    hash: str,
+    err: str,
+    id_json: str
+) -> str {
+    if id_json.is_empty() {
+        return format_repl_json_plain(ok, kind, output, typ, hash, err)
+    }
+    let ok_s = if ok { "true" } else { "false" }
+    let k = json_escape_str(kind)
+    let o = json_escape_str(output)
+    let t = json_escape_str(typ)
+    let h = json_escape_str(hash)
+    let e = json_escape_str(err)
+    let so = o.clone()
+    let se = e.clone()
+    let q_id = json_escape_str("id")
+    let q_ok = json_escape_str("ok")
+    let q_kind = json_escape_str("kind")
+    let q_output = json_escape_str("output")
+    let q_type = json_escape_str("type")
+    let q_hash = json_escape_str("hash")
+    let q_error = json_escape_str("error")
+    let q_stdout = json_escape_str("stdout")
+    let q_stderr = json_escape_str("stderr")
+    let parts = Vec.new<str>()
+    parts.push("{")
+    parts.push("${q_id}:${id_json},")
+    parts.push("${q_ok}:${ok_s},")
+    parts.push("${q_kind}:${k},")
+    parts.push("${q_output}:${o},")
+    parts.push("${q_type}:${t},")
+    parts.push("${q_hash}:${h},")
+    parts.push("${q_error}:${e},")
+    parts.push("${q_stdout}:${so},")
+    parts.push("${q_stderr}:${se}")
+    parts.push("}")
+    std.text.join(parts, "")
+}
+
+/// Original pre-tag record shape; byte-identical to v0.2.2 output.
+priv fn format_repl_json_plain(
     ok: bool,
     kind: str,
     output: str,
@@ -356,9 +463,9 @@ test "parse_require_line rejects non-require and malformed lines" {
 test "json_escape_str and format_repl_json emit compact valid NDJSON" {
     assert json_escape_str("hi") == "\"hi\""
     assert json_escape_str("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
-    let line_ok = format_repl_json(true, "eval", "42", "Int", "abc123", "")
+    let line_ok = format_repl_json(true, "eval", "42", "Int", "abc123", "", "")
     assert line_ok == "{\"ok\":true,\"kind\":\"eval\",\"output\":\"42\",\"type\":\"Int\",\"hash\":\"abc123\",\"error\":\"\"}"
-    let line_err = format_repl_json(false, "error", "", "", "", "parse error: \"bad\"\nline 2")
+    let line_err = format_repl_json(false, "error", "", "", "", "parse error: \"bad\"\nline 2", "")
     assert line_err == "{\"ok\":false,\"kind\":\"error\",\"output\":\"\",\"type\":\"\",\"hash\":\"\",\"error\":\"parse error: \\\"bad\\\"\\nline 2\"}"
     // Must be single-line and parseable by std.json.Value.parse.
     assert !line_err.contains("\n")
@@ -370,3 +477,101 @@ test "json_escape_str and format_repl_json emit compact valid NDJSON" {
     }
     let _ = parsed_ok
 }
+
+test "parse_repl_json_line unwraps a tagged line and passes plain forms through" {
+    let p = Vec.new<str>()
+    p.push("{")
+    p.push(json_escape_str("id"))
+    p.push(":")
+    p.push(json_escape_str("a1"))
+    p.push(",")
+    p.push(json_escape_str("expr"))
+    p.push(":")
+    p.push(json_escape_str("(+ 1 2)"))
+    p.push("}")
+    if parse_repl_json_line(std.text.join(p, "")) is .Some(t1) {
+        assert t1.expr == "(+ 1 2)"
+        assert t1.id_json == json_escape_str("a1")
+        assert t1.error.is_empty()
+    } else {
+        assert false
+    }
+    let p2 = Vec.new<str>()
+    p2.push("{")
+    p2.push(json_escape_str("expr"))
+    p2.push(":")
+    p2.push(json_escape_str("(+ 1 1)"))
+    p2.push("}")
+    if parse_repl_json_line(std.text.join(p2, "")) is .Some(t2) {
+        assert t2.id_json == "null"
+        assert t2.expr == "(+ 1 1)"
+    } else {
+        assert false
+    }
+    let p3 = Vec.new<str>()
+    p3.push("{")
+    p3.push(json_escape_str("id"))
+    p3.push(":")
+    p3.push(json_escape_str("bad"))
+    p3.push("}")
+    if parse_repl_json_line(std.text.join(p3, "")) is .Some(t3) {
+        assert t3.id_json == json_escape_str("bad")
+        assert !t3.error.is_empty()
+    } else {
+        assert false
+    }
+    assert parse_repl_json_line("(+ 1 2)") == .None
+    assert parse_repl_json_line(")") == .None
+    assert parse_repl_json_line("") == .None
+}
+
+test "repl_input_from_line only unwraps tags in json mode" {
+    let p = Vec.new<str>()
+    p.push("{")
+    p.push(json_escape_str("id"))
+    p.push(":")
+    p.push(json_escape_str("a1"))
+    p.push(",")
+    p.push(json_escape_str("expr"))
+    p.push(":")
+    p.push(json_escape_str("(+ 1 2)"))
+    p.push("}")
+    let line = std.text.join(p, "")
+    let j = repl_input_from_line(line, true)
+    assert j.text == "(+ 1 2)"
+    assert j.id_json == json_escape_str("a1")
+    assert j.error.is_empty()
+    let plain = repl_input_from_line(line, false)
+    assert plain.id_json.is_empty()
+    assert plain.text == line
+    let direct = repl_input_from_line("(+ 1 2)", true)
+    assert direct.id_json.is_empty()
+    assert direct.text == "(+ 1 2)"
+}
+
+test "format_repl_json echoes a tagged id verbatim and splits the two channels" {
+    let head = Vec.new<str>()
+    head.push("{")
+    head.push(json_escape_str("id"))
+    head.push(":")
+    head.push(json_escape_str("a1"))
+    head.push(",")
+    head.push(json_escape_str("ok"))
+    head.push(":true")
+    let tagged = format_repl_json(true, "eval", "42", "Int", "abc123", "", json_escape_str("a1"))
+    assert tagged.starts_with(std.text.join(head, ""))
+    assert tagged.contains(json_escape_str("stdout"))
+    assert tagged.contains(json_escape_str("stderr"))
+    let needle = Vec.new<str>()
+    needle.push(json_escape_str("stderr"))
+    needle.push(":")
+    needle.push(json_escape_str("boom"))
+    let bad = format_repl_json(false, "eval", "", "", "", "boom", "7")
+    assert bad.contains(std.text.join(needle, ""))
+    assert bad.starts_with("{")
+    let plain = format_repl_json(true, "eval", "42", "Int", "abc123", "", "")
+    assert !plain.contains(json_escape_str("stdout"))
+    assert !plain.contains(json_escape_str("id"))
+}
+
+
