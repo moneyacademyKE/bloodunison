@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.7 - 2026-12-29
+
+### Changed
+
+- **One version, in every release surface.** v0.2.6 shipped the parse seam and the bracket
+  refusal, but its release metadata trailed behind: README still advertised v0.2.5, the tag
+  tree carried a truncated checksum, and no GitHub Release existed for the follow-up docs
+  commits. v0.2.7 puts `0.2.7` in `main.blood` (`bu_version`), `package.blood`, README,
+  CHANGELOG and the tag in one pass, so `--version`, the package manifest, the docs and the
+  GitHub Release name the same artifact. No grammar or evaluator behavior changed from
+  v0.2.6; this is the metadata-forward release that retires the phantom v0.2.7 tag.
+
 ## v0.2.6 - 2026-12-29
 
 ### Fixed

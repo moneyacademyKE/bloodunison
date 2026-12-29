@@ -86,6 +86,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 
 - **Version:** `v0.2.7`
 - **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167320 bytes)
-- **Checksum:** `sha256:89e27f65a57ed576949820d10fe03900b34a6709e87310576cf2e7e2efd35d11`
-- **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One parse seam for every lane, and one refusal for every stray bracket: see [CHANGELOG.md](CHANGELOG.md).
+- **Checksum:** `sha256:666378a2c400f12bbb03235d7de9bdd43503a5e7926e2590ab83865f52accc9c`
+- **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One version across binary, manifest, README and tag: see [CHANGELOG.md](CHANGELOG.md).
 - **Rendering contract:** one value renderer (`repl.blood`), so `json.encode 1` prints `1` on `eval`, `repl` and `repl --json` alike. See [docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md](docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md).
