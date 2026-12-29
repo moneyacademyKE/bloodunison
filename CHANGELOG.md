@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.2.1 - 2026-12-29
+
+### Fixed
+
+- **The type renderer no longer disguises an unknown as a solved variable.**
+  `Type.TypeVar(-1)` -- the sentinel `Term.RefTo` emits when a name has no known
+  type, and `Term.Apply` emits on an unresolvable application -- went through the same
+  alphabet walk as a real binder, so `b` meant both "the second type variable" and
+  "no idea". Negative indices now render as words: `-1` prints `?`, any other negative
+  index prints `any`.
+- **Stdlib builtins carry declared signatures.** `default_type_cache()` typed only 7
+  names (`+ - * / < > concat`), so every other builtin fell through to unknown.
+  `builtin_signature` now declares `str-upper` as `Text -> Text`, `json-encode` as
+  `any -> Text`, `range` as `Int -> Int -> List`, and ten more -- each read off the
+  argument guards in `eval_stdlib_ext` / `builtin_value` rather than guessed. Names whose
+  result is not honestly expressible in this type language (`nth`, the `map-*` family,
+  the higher-order `list-*` combinators, every host effect) stay absent and keep printing
+  `?`, which is the truth rather than a lie with a letter on it.
+
+### Added
+
+- `builtin_signature` as the public seam for host-stdlib type declarations, and 4 tests
+  pinning the renderer contract (unknown never prints as a binder; an unknown slot stays
+  visible inside a function type) and the signature table.
+
+### Notes
+
+- `534/534` tests passing (`4` new), `blood check` ok. `eval` behaviour is unchanged:
+  this release touches only what `type` *reports*, not what `eval` computes.
+
 ## v0.2.0 - 2026-12-29
 
 ### Added

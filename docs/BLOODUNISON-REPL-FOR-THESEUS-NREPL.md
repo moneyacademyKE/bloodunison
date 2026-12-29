@@ -98,17 +98,49 @@ Two measurements change the assessment:
 ## Still not verified - do not treat as fact
 
 - Interleaved :save / :open / :test / :undo inside a --json stream, and framing past ~500 lines.
-- default_type_cache still types exactly 7 names (inference.blood:333-354: + - * / < > concat), so
-  the type field on stdlib calls is the open b-sentinel bug, bead bd-8015. No typed-REPL claim may
-  rest on that field yet.
+- CLOSED in `v0.2.1` (bead bd-8015): `builtin_signature` declares 13 stdlib names read off their
+  argument guards, and negative type variables render as words (`?` / `any`) instead of binder letters.
+  The `type` field is now trustworthy about what it knows and honest about what it does not.
 - Whether any Theseus feature SHOULD move to Blood. Different question: the runtime, not the dev loop.
 
 ## If you still want the overlap to grow, ordered
 
-1. Fix bd-8015 so type is trustworthy. Prerequisite for any typed-REPL claim.
+1. Done in `v0.2.1` (bd-8015) -- `type` is trustworthy. See the closing section below.
 2. Echo a caller id per record and split stdout from stderr, so the NDJSON record can satisfy the
    bound-str contract Theseus already applies to :value and :stdout.
 3. Add a step/fuel budget to eval_host.blood so a runaway eval returns instead of hanging - the
    one property nREPL users get from interrupt and take for granted.
 4. Only then consider a bb adapter presenting blood:unison-repl behind a repl_eval-shaped tool for
    Blood workspaces.
+
+## Closing receipt - step 1 done in v0.2.1 (2026-12-29)
+
+`builtin_signature` (inference.blood) declares the host-stdlib names whose shapes were readable
+off their own argument guards; `type_to_doc` (type_pretty.blood) renders negative type variables as
+words. Measured on the installed v0.2.1 binary, `bloodunison type`:
+
+| expression | v0.2.0 | v0.2.1 |
+|---|---|---|
+| `str.upper` | `b` (meant "no idea") | `Text -> Text` |
+| `json.encode` | `b` | `any -> Text` |
+| `range` | `b` | `Int -> Int -> List` |
+| `(json.encode 1)` | `b` | `Text` |
+| `nth`, `map.get`, `list-map` | `b` | `?` |
+| `nope` | elaborated to a binder | elaboration error, exit 1 |
+
+`b` was never the second type variable here - it was `TypeVar(-1)`, the sentinel for "nothing is known
+about this name", run through the same alphabet walk as a real binder. The fix separates the two: `-1`
+prints `?`, any other negative index prints `any`, and 13 builtins now report real signatures instead of
+falling through to the sentinel. Deliberately unlisted: `nth` (element type unknowable), the `map-*`
+family (no map type in `BuiltinType`), the higher-order `list-*` combinators (no way to tie a callback to
+the element type), and every host effect. Those print `?`, which is true, rather than a confident letter.
+
+Suite: `534/534` passing (`4` new, `0` failed, `0` skipped, `0` refused), `blood check` ok, binary
+`1167288` bytes, sha256 `48c0910f90f9b30503f55299a32f8e61ecd39109fb879b9dcbceff6bf5252eca`. `eval`
+behaviour is untouched - `json.encode 1` is still `1` and `2 + 3 * 4` still `14` - this release changed
+only what `type` reports, not what `eval` computes.
+
+What is still open, unchanged by this: step 2 (caller `id` echo, stdout/stderr split), step 3 (step/fuel
+budget), and the swallowed-tail resync rule, which remains the most dangerous of the three because it
+silently loses work rather than reporting it. Steps 2-4 stay blocked behind nothing now - `type` is no
+longer a reason to wait.

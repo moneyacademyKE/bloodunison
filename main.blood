@@ -55,7 +55,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.0"
+    "0.2.1"
 }
 
 priv fn cli_verbs() -> str {

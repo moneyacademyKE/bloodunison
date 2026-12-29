@@ -76,7 +76,11 @@ pub fn builtin_name(bt: BuiltinType) -> str {
 
 pub fn type_to_doc(t: Type) -> Doc {
     match t {
-        Type.TypeVar(idx) => text(var_name(idx))
+        Type.TypeVar(idx) => if idx < 0 {
+            if idx == -1 { text("?") } else { text("any") }
+        } else {
+            text(var_name(idx))
+        }
         Type.AbilityVar(idx) => text("e$idx")
         Type.Builtin(bt) => text(builtin_name(bt))
         Type.App { name, args } => app_doc(name, args)
@@ -286,6 +290,28 @@ test "var_name walks the alphabet then takes a numeric suffix" {
     assert var_name(27) == "b1"
     assert var_name(52) == "a2"
 }
+
+test "an unknown type variable never prints as a binder" {
+    assert pretty_print(Type.TypeVar(-1)) == "?"
+    assert pretty_print(Type.TypeVar(-2)) == "any"
+    assert pretty_print(Type.TypeVar(-99)) == "any"
+    assert pretty_print(Type.TypeVar(0)) == "a"
+    assert pretty_print(Type.TypeVar(26)) == "a1"
+}
+
+test "an unknown slot stays visible inside a function type" {
+    let ps = Vec.new<Type>()
+    ps.push(Type.TypeVar(-1))
+    let f = Type.Fn {
+        params: ps
+        result: Type.Builtin(BuiltinType.TextType)
+        reqs: Requirement { abilities: Vec.new<ReqElement>() }
+    }
+    let s = pretty_print(f)
+    assert s.contains("?")
+    assert s.contains("Text")
+}
+
 
 test "builtin types print their surface names" {
     assert pretty_print(Type.Builtin(BuiltinType.IntType)) == "Int"

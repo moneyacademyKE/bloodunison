@@ -76,6 +76,104 @@ priv fn infer_host_value() -> Type {
     Type.App { name: name_ref("HostValue"), args: Vec.new<Type>() }
 }
 
+/// An unconstrained slot in a builtin schema (-2), deliberately distinct from
+/// the unknown sentinel (-1): -2 means "accepts anything", -1 means "nothing
+/// is known about this name". Both render as words, never as a binder letter.
+priv fn sig_any() -> Type {
+    Type.TypeVar(-2)
+}
+
+priv fn sig_text() -> Type {
+    Type.Builtin(BuiltinType.TextType)
+}
+
+priv fn sig_int() -> Type {
+    Type.Builtin(BuiltinType.IntType)
+}
+
+priv fn sig_list() -> Type {
+    Type.Builtin(BuiltinType.ListType)
+}
+
+priv fn sig_of(move params: Vec<Type>, move result: Type) -> Type {
+    Type.Fn { params: params, result: result, reqs: Requirement { abilities: Vec.new<ReqElement>() } }
+}
+
+priv fn sig1(move a: Type, move r: Type) -> Type {
+    let ps = Vec.new<Type>()
+    ps.push(a)
+    sig_of(ps, r)
+}
+
+priv fn sig2(move a: Type, move b: Type, move r: Type) -> Type {
+    let ps = Vec.new<Type>()
+    ps.push(a)
+    ps.push(b)
+    sig_of(ps, r)
+}
+
+priv fn sig3(move a: Type, move b: Type, move c: Type, move r: Type) -> Type {
+    let ps = Vec.new<Type>()
+    ps.push(a)
+    ps.push(b)
+    ps.push(c)
+    sig_of(ps, r)
+}
+
+/// The declared signature of a stdlib builtin, for names absent from
+/// `default_type_cache()`.
+///
+/// Every entry below is read off the argument guards in `eval_stdlib_ext`
+/// (`stdlib_ext.blood`) and `builtin_value` (`eval.blood`) rather than guessed.
+/// Names whose result is not expressible honestly in this type language are
+/// deliberately absent -- `nth` (element type unknown), the higher-order
+/// `list-map`/`list-filter`/`list-fold` (no way to tie the callback to the
+/// element type), the `map-*` family (no map type in `BuiltinType`), and every
+/// host effect. An absent name keeps rendering as `?`, which is the truth.
+pub fn builtin_signature(r: DefinitionRef) -> Option<Type> {
+    if r == name_ref("json-parse") { return .Some(sig1(sig_text(), sig_any())) }
+    if r == name_ref("json-encode") { return .Some(sig1(sig_any(), sig_text())) }
+    if r == name_ref("str-split") { return .Some(sig2(sig_text(), sig_text(), sig_list())) }
+    if r == name_ref("str-join") { return .Some(sig2(sig_list(), sig_text(), sig_text())) }
+    if r == name_ref("str-trim") { return .Some(sig1(sig_text(), sig_text())) }
+    if r == name_ref("str-contains?") { return .Some(sig2(sig_text(), sig_text(), sig_int())) }
+    if r == name_ref("str-replace") { return .Some(sig3(sig_text(), sig_text(), sig_text(), sig_text())) }
+    if r == name_ref("str-lower") { return .Some(sig1(sig_text(), sig_text())) }
+    if r == name_ref("str-upper") { return .Some(sig1(sig_text(), sig_text())) }
+    if r == name_ref("list-append") { return .Some(sig2(sig_list(), sig_any(), sig_list())) }
+    if r == name_ref("list-concat") { return .Some(sig2(sig_list(), sig_list(), sig_list())) }
+    if r == name_ref("list-reverse") { return .Some(sig1(sig_list(), sig_list())) }
+    if r == name_ref("range") { return .Some(sig2(sig_int(), sig_int(), sig_list())) }
+    .None
+}
+
+test "stdlib builtins carry signatures read off their argument guards" {
+    assert builtin_signature(name_ref("str-upper")) == .Some(sig1(sig_text(), sig_text()))
+    assert builtin_signature(name_ref("json-encode")) == .Some(sig1(sig_any(), sig_text()))
+    assert builtin_signature(name_ref("range")) == .Some(sig2(sig_int(), sig_int(), sig_list()))
+    assert builtin_signature(name_ref("str-replace")) == .Some(sig3(sig_text(), sig_text(), sig_text(), sig_text()))
+    assert builtin_signature(name_ref("nth")) == .None
+    assert builtin_signature(name_ref("list-map")) == .None
+    assert builtin_signature(name_ref("map-get")) == .None
+}
+
+test "a builtin signature reaches inference through Term.RefTo" {
+    let cache = empty_type_cache()
+    let inferred = try {
+        infer_term(Term.RefTo(name_ref("str-upper")), cache)?
+    } catch {
+        _ => Type.TypeVar(-99)
+    }
+    assert pretty_print(inferred) == "Text -> Text"
+    let unknown = try {
+        infer_term(Term.RefTo(name_ref("never-heard-of-it")), cache)?
+    } catch {
+        _ => Type.TypeVar(-99)
+    }
+    assert pretty_print(unknown) == "?"
+}
+
+
 pub fn check_ability_args(args: Vec<Term>, inputs: Vec<Type>, cache: TypeCache) fails { InferenceError } {
     if args.len() != inputs.len() {
         fail InferenceError.AbilityArityMismatch {
@@ -208,6 +306,8 @@ pub fn infer_term(term: Term, cache: TypeCache) -> Type fails { InferenceError }
         Term.RefTo(r) => {
             if cache.lookup(r) is .Some(ComputedType.CTTerm(t)) {
                 t
+            } else if builtin_signature(r) is .Some(sig) {
+                sig
             } else {
                 Type.TypeVar(-1)
             }
