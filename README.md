@@ -1,6 +1,6 @@
 # bloodunison
 
-**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.5](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.5)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.6](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.6)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
 
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.23`)** with **zero external dependencies**.
 
@@ -65,7 +65,7 @@ Extended CLI verbs (`cli_ext.blood`):
 
 Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM/Gleam ancestor):
 
-| Capability | `bloodunison` (`v0.2.5`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
+| Capability | `bloodunison` (`v0.2.6`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
 |---|---|---|---|
 | **Binary / Footprint** | `1,139 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
 | **Startup Latency** | ~3.5ms per process launch (mean of 20 `--version` runs, warm; 3.31 low / 3.52 mean / 4.23 high over 20 launches on v0.2.5) | BEAM VM boot overhead | `ucm` + SQLite initialization |
@@ -84,7 +84,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 
 ## Release
 
-- **Version:** `v0.2.5`
+- **Version:** `v0.2.6`
 - **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167320 bytes)
 - **Checksum:** `sha256:89e27f65a57ed576949820d10fe03900b34a6709e87310576cf2e7e2efd35d11`
 - **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One parse seam for every lane, and one refusal for every stray bracket: see [CHANGELOG.md](CHANGELOG.md).
