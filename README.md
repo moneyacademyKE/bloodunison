@@ -68,7 +68,7 @@ Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM
 | Capability | `bloodunison` (`v0.2.4`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
 |---|---|---|---|
 | **Binary / Footprint** | `1,139 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
-| **Startup Latency** | ~7.3ms per process launch (mean of 20 `version` runs, warm) | BEAM VM boot overhead | `ucm` + SQLite initialization |
+| **Startup Latency** | ~3.5ms per process launch (mean of 20 `--version` runs, warm; 3.43 / 3.45 / 3.52 across three samples on v0.2.4) | BEAM VM boot overhead | `ucm` + SQLite initialization |
 | **Content-Addressed AST & Hashing** | Yes (immutable defs, refs, patches, publications) | Yes | Yes (mature reference implementation) |
 | **Effect / Evidence & Trust Kernel** | Built-in (`effects`, `evidence`, `trust`, `turnstile`, `sandbox_policy`) | Built-in | Algebraic abilities; no built-in agent trust/turnstile kernel |
 | **Agent / MCP / LSP Surface** | Built-in stdio MCP, LSP diagnostics, SAP, BM25, LLM controls, metrics | Built-in | External tooling required |
