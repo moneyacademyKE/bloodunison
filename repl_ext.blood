@@ -268,6 +268,26 @@ pub fn format_repl_json(
     "{\"ok\":$ok_s,\"kind\":$k,\"output\":$o,\"type\":$t,\"hash\":$h,\"error\":$e}"
 }
 
+/// A line whose own bracket depth nets to zero can never close an open
+/// buffer. So when one arrives while a form is still pending, the buffered text
+/// was abandoned by its author rather than left mid-write: it gets its own
+/// receipt and the new line is treated as its own form. Blank lines count as
+/// resync, which is the usual end-of-form signal at a terminal.
+pub fn repl_should_resync(pending: str, ln: str) -> bool {
+    !pending.is_empty() && paren_depth_delta(ln) == 0
+}
+
+test "repl_should_resync separates a stranded buffer from the next form" {
+    assert repl_should_resync("(+ 1", "(+ 2 3)")
+    assert repl_should_resync("(+ 1", ":vars")
+    assert repl_should_resync("(+ 1", "")
+    assert !repl_should_resync("(+ 1", "  2)")
+    assert !repl_should_resync("(define (f x)", "  x)")
+    assert !repl_should_resync("(+ 1", "(list (2")
+    assert !repl_should_resync("", "(+ 1 2)")
+    assert !repl_should_resync("", "(+ 1")
+}
+
 test "paren_depth_delta counts parens while ignoring strings, escapes, and comments" {
     assert paren_depth_delta("(define (double x)") == 1
     assert paren_depth_delta("  (* x 2))") == -1

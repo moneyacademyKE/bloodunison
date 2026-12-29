@@ -301,6 +301,13 @@ priv fn repl_require_host(mut state: ReplState, req: RequireForm) -> ReplOutcome
 
 /// Host-enabled REPL evaluator supporting maps, host I/O built-ins,
 /// `(require "path.bu" [:reload])`, `:vars`, `:undo`, `:reset`, `:help`, `:quit`.
+/// The receipt for a buffered form the driver gave up on. `ok:false` on purpose:
+/// an abandoned buffer is not a verdict on the expression, and no caller gets to
+/// read a swallowed line as one that ran.
+pub fn repl_incomplete_outcome() -> ReplOutcome {
+    err_outcome("incomplete", "incomplete form abandoned: unclosed bracket (send a multi-line form as one argument, or close the bracket)")
+}
+
 pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let trimmed = line.trim()
     if trimmed.is_empty() {

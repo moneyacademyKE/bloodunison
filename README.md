@@ -1,13 +1,13 @@
 # bloodunison
 
-**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.1](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.1)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.2.2](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.2)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
 
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.23`)** with **zero external dependencies**.
 
 ## Highlights
 
 - **Single native binary:** compiles to a `1,140 KB` (1167288-byte) Mach-O `arm64` executable with zero external runtime dependencies.
-- **72 `.blood` modules / ~35,282 LOC / 534/534 tests passing.**
+- **72 `.blood` modules / ~35,317 LOC / 535/535 tests passing.**
 - **Full compiler & runtime pipeline:** lexer, parser, AST, formatter, elaborator, unification, Hindley-Milner type inference, typechecker, effect/evidence kernel, lowering, evaluator, REPL, and test runner.
 - **Content-addressed store & governance:** immutable definitions/refs, branch scoping, dependency snapshots, append-only store log & reports, patches, publications, trust policies, signers, sandbox policy, and turnstile admission checks.
 - **Agent & Bankai-parity surface:** JSON-RPC 2.0 stdio MCP server & tools, LSP diagnostics, SAP schema parsing, BM25 ranking (`rank_bm25.blood`), LLM wire/budget/controls (`llm.blood`), metrics (`metrics.blood`), TOML config parsing (`config.blood`), and transcript serialization.
@@ -65,7 +65,7 @@ Extended CLI verbs (`cli_ext.blood`):
 
 Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM/Gleam ancestor):
 
-| Capability | `bloodunison` (`v0.2.1`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
+| Capability | `bloodunison` (`v0.2.2`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
 |---|---|---|---|
 | **Binary / Footprint** | `1,140 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
 | **Startup Latency** | ~4.3ms per process launch (mean of 20 `version` runs, warm) | BEAM VM boot overhead | `ucm` + SQLite initialization |
@@ -84,7 +84,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 
 ## Release
 
-- **Version:** `v0.2.1`
-- **Binary:** `bloodunison-v0.2.1-darwin-arm64` (`1,140 KB` native Mach-O `arm64`, 1167288 bytes)
-- **Checksum:** `sha256:48c0910f90f9b30503f55299a32f8e61ecd39109fb879b9dcbceff6bf5252eca`
-- **Verification:** `534/534` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok.
+- **Version:** `v0.2.2`
+- **Binary:** `bloodunison-v0.2.2-darwin-arm64` (`1,140 KB` native Mach-O `arm64`, 1167288 bytes)
+- **Checksum:** `sha256:74eb2f7ba58b18f3b3f7b48795c78a3af68d56e5f9a5de64cc7585c28871bea6`
+- **Verification:** `535/535` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok.

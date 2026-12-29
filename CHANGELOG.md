@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.2 - 2026-12-29
+
+### Fixed
+
+- **A stranded multi-line form no longer swallows the lines that follow it.** The REPL
+  driver buffered input until a bracket closed or stdin reached EOF, so one mistyped
+  open paren ate every subsequent form: three input lines produced ONE record, and a
+  caller could not tell "never ran" from "ran and said nothing". repl_should_resync now
+  gives the buffered text its own receipt (kind incomplete, ok:false) and treats the next
+  net-zero-depth line as its own form. A line that itself opens depth still joins the
+  buffer, so an intended multi-line form (define qd then 5)) is unaffected. Measured on
+  the installed binary: (+ 1 / (+ 2 3) / (+ 3 4) yields 3 records (incomplete, 5, 7),
+  :vars after a stranded form reports instead of vanishing, and a binding made before the
+  stranded form survives it.
+- Reaching EOF with an open buffer reports incomplete form abandoned instead of submitting
+  half-written text to the parser as if it were a finished form.
+
 ## v0.2.1 - 2026-12-29
 
 ### Fixed

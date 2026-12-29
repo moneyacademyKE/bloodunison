@@ -55,7 +55,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.1"
+    "0.2.2"
 }
 
 priv fn cli_verbs() -> str {
@@ -333,12 +333,12 @@ priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.s
         buf.clear()
         let n = std.sys.Stdio.read_in_max(mut buf, 4096)?
         if n == 0 {
-            if !carry.trim().is_empty() {
+            if !carry.trim().is_empty() && (depth + paren_depth_delta(carry.clone())) <= 0 {
                 let form = if pending.is_empty() { carry.clone() } else { "$pending\n$carry" }
                 let outcome = repl_eval_line_host(mut state, form)
                 emit_repl_outcome(outcome, json_mode)?
-            } else if !pending.trim().is_empty() {
-                let outcome = repl_eval_line_host(mut state, pending)
+            } else if !carry.trim().is_empty() || !pending.trim().is_empty() {
+                let outcome = repl_incomplete_outcome()
                 emit_repl_outcome(outcome, json_mode)?
             }
             done = true
@@ -365,6 +365,14 @@ priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.s
                             pending = ln.clone()
                         }
                     }
+                } else if repl_should_resync(pending, ln) {
+                    let dropped = repl_incomplete_outcome()
+                    emit_repl_outcome(dropped, json_mode)?
+                    pending = ""
+                    depth = 0
+                    let outcome = repl_eval_line_host(mut state, ln)
+                    emit_repl_outcome(outcome, json_mode)?
+                    if outcome.quit { done = true }
                 } else {
                     pending = "$pending\n$ln"
                     depth = depth + paren_depth_delta(ln)

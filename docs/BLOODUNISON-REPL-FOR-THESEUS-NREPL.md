@@ -28,7 +28,7 @@ defs, and add-tap collectors across evaluations. That is the thing being replace
 | Namespace introspection | ns-aliases / ns-refers / dependents, repl.clj:321-367 | none | severe |
 | Streams | value, stdout, err, root-exn kept separate, repl.clj:154-162 | one output plus one error string | moderate |
 | Concurrency | id-keyed multiplexed messages | strictly one line in, one line out | moderate |
-| Recovery after a typo | unbalanced form errors, the next form still evaluates | an unclosed ( swallows every following line until EOF: 3 inputs, 1 record | severe |
+| Recovery after a typo | unbalanced form errors, the next form still evaluates | CLOSED v0.2.2: a stranded form gets its own incomplete record and the next form evaluates | severe -> closed |
 | Hang recovery | interrupt plus restart-server!, repl.clj:493 | no fuel or step budget in eval.blood / eval_host.blood | moderate |
 | Transport | bencode over TCP with .nrepl-port discovery | no socket, listen or bind (grep: 0 hits) | moderate |
 
@@ -61,7 +61,7 @@ The same expression renders differently per lane, which matters before a second 
 |---|---|---|
 | CLI eval | (json-encode 1) | 1 |
 | CLI eval | json.encode 1 | 1 |
-| repl --json | (json-encode 1) | output '"1"' and type 'b' |
+| repl --json | (json-encode 1) | output '"1"' and type 'Text' (type was 'b' before v0.2.1; quoting divergence still open) |
 | bb blood:unison-repl | (json-encode 1) | '"1"' |
 | bb blood:unison-repl --json | (json-encode 1) | '"1"' |
 
@@ -74,8 +74,8 @@ repl --json lines) and it reads the lane that keeps the quotes. Settle one rende
 | probe | input | result |
 |---|---|---|
 | multi-line form | (+ 1 / 2) then (+ 9 9) | 3 then 18 - an open form does continue across lines |
-| unclosed at EOF | (+ 1 then end of input | one record, parse error at 1:1: Unclosed ( |
-| swallowed tail | (+ 1 / (+ 2 3) / (+ 3 4) | **ONE record for three lines** - the open paren ate both following forms |
+| unclosed at EOF | (+ 1 then end of input | was parse error at 1:1: Unclosed (; **fixed in v0.2.2** - now kind incomplete |
+| swallowed tail | (+ 1 / (+ 2 3) / (+ 3 4) | was ONE record for three lines; **fixed in v0.2.2** - now 3 records: incomplete, 5, 7 |
 | stray close | ) then (+ 4 4) | Unexpected ) then 8 - recovers cleanly |
 | binding survives error | (define z 7) / (zoom 1) / (* z 2) | defined / error / 14 |
 | throughput | 500 forms in one stream | 500 records, 0.011s wall, exit 0 - about 22us per eval including process startup |
@@ -88,8 +88,10 @@ Two measurements change the assessment:
   as an error on that message and the next message still evaluates. Here one missing paren silently
   discards every subsequent expression until EOF and returns a single record. An agent scripting a
   stream of probes sees one error and cannot tell whether the rest never ran or ran and went
-  unreported - the same class c62b338 removed from the exit codes, still live in this lane. Needs a
-  resync rule: track paren depth, drop to the next form boundary, emit one record per input form.
+  unreported - the same class c62b338 removed from the exit codes, still live in this lane. **Resolved in
+  v0.2.2** exactly that way: repl_should_resync (repl_ext.blood) abandons the stranded buffer with its own
+  incomplete record and re-reads the next net-zero-depth line as its own form, while a line that itself
+  opens depth still joins the buffer so intended multi-line forms are unaffected.
 - **No inline recursion.** (define (f n) (f n)) fails with no definition found for f: the name is not
   in scope inside its own body. That is a hard ceiling for a dev loop - no recursive helper to probe -
   and it means the missing fuel budget matters less than the table implies, because the easy infinite
@@ -106,6 +108,7 @@ Two measurements change the assessment:
 ## If you still want the overlap to grow, ordered
 
 1. Done in `v0.2.1` (bd-8015) -- `type` is trustworthy. See the closing section below.
+1b. Done in `v0.2.2` -- the REPL stream resyncs after a stranded form, so no input line is unaccounted for.
 2. Echo a caller id per record and split stdout from stderr, so the NDJSON record can satisfy the
    bound-str contract Theseus already applies to :value and :stdout.
 3. Add a step/fuel budget to eval_host.blood so a runaway eval returns instead of hanging - the
