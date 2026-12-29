@@ -60,6 +60,13 @@ pub fn describe_error(error: ParseError) -> str {
     "$message $place"
 }
 
+/// One refusal sentence for a scalar outside the surface alphabet, so the
+/// eval, format, verify and lsp lanes cannot spell the same mistake four ways.
+priv fn bracket_refusal(c: u32) -> str {
+    let glyph = std.text.from_scalar(c)
+    "unexpected \"$glyph\": this grammar groups with parentheses only"
+}
+
 pub fn tokenize(input: str) -> Vec<TokenInfo> {
     try {
         check_budget(input)?
@@ -176,6 +183,18 @@ priv fn scan(input: str) -> Vec<TokenInfo> {
                 }
                 col += 1
                 i += 1
+            } else if c == 91u32 || c == 93u32 || c == 123u32 || c == 125u32 {
+                // This grammar has one container: parentheses. A bracket is not a
+                // symbol character, so `{1 2` must never become an atom: the scan
+                // stops at the offending scalar and every lane reads one refusal
+                // instead of formatting a shape nobody wrote.
+                flush_token(mut out, acc, sl, sc)
+                acc = ""
+                out.push(TokenInfo {
+                    token: Token.AdmissionRefused(bracket_refusal(c))
+                    span: Span { line: line, col: col }
+                })
+                i = n
             } else {
                 if acc.is_empty() {
                     sl = line

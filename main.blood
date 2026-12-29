@@ -23,7 +23,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.5"
+    "0.2.6"
 }
 
 priv fn cli_verbs() -> str {
@@ -742,6 +742,9 @@ test "one parse seam answers every lane" {
     broken.push("(add 1")
     broken.push(")")
     broken.push("'")
+    broken.push("{1 2}")
+    broken.push("[1 2]")
+    broken.push("(add 1 [2])")
     let j: u64 = 0
     while j < broken.len() {
         let e = broken[j]

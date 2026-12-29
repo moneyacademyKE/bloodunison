@@ -214,3 +214,16 @@ What a caller over this pipe can now assume:
 Measured on the installed v0.2.5 binary (sha256 decbd43e83d8b67d): `eval 2 + 3` -> `5`,
 `format 2 + 3` -> `(+ 2 3)` where v0.2.4 emitted three stray atoms, `eval json.encode 1` -> `1`,
 pure-prefix output byte-identical to v0.2.4, gates 543/543.
+
+## v0.2.6 - the input class the seam was built for
+
+The seam fixed *who parses*; it could not fix *what the lexer admits*. `tokenize` glues every
+non-delimiter scalar into an atom, so `{`, `}`, `[`, `]` were symbol characters and one stray
+bracket read as three different programs across lanes - formatted into a shape nobody wrote, or
+refused as `no definition found for {1`. One arm in `tokenize` now ends the scan at a bracket and
+emits one refusal with the glyph and its position; `eval`, `format` and `repl --json` answer with
+the same words. The parity test carries the three bracket spellings, and reddens at main.blood:752
+without the lexer arm (542/1). Measured on the installed v0.2.6 binary (sha256 89e27f65a57ed576):
+`eval {1 2}` and `format {1 2}` -> `parse error at 1:1: unexpected "{"...`, `(add 1 [2])` ->
+position 1:8 in both lanes, `eval 2 + 3` -> `5`, gates 543/543, pure-prefix output byte-identical
+to v0.2.5.

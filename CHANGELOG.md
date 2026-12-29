@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.6 - 2026-12-29
+
+### Fixed
+
+- **A stray bracket is one refusal, in every lane.** v0.2.5 gave every lane the same parse seam;
+  the input class that seam was built for is fixed - what it read was not. The lexer glues every
+  non-delimiter scalar into an atom, so `[`, `]`, `{` and `}` became *symbol characters*: the scan
+  stopped only at whitespace and `(`, `)`, `;`, `'`, `"`. Three spellings of the same mistake read
+  as three different programs: `format` printed a shape nobody wrote (`{1 2}` came back `({1 2})`),
+  `eval` refused with a misleading sentence (`no definition found for {1`), and a bracket glued
+  inside a real symbol (`x{`) corrupted the atom beside it. The seam is one arm in `tokenize`
+  (lexer.blood): a bracket ends the scan and emits the admission refusal naming the glyph -
+  `unexpected "{": this grammar groups with parentheses only` - with a position, word for word,
+  on `eval`, `format` and `repl --json`. The parity rows in `one parse seam answers every lane`
+  gained the three bracket spellings; removing the lexer arm reddens that test at main.blood:752
+  (542/1). Inputs that never contained a bracket are unaffected, byte for byte.
+
 ## v0.2.5 - 2026-12-29
 
 ### Changed

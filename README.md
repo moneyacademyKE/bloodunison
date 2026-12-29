@@ -6,8 +6,8 @@ Content-addressed functional language runtime, compiler pipeline, trust/evidence
 
 ## Highlights
 
-- **Single native binary:** compiles to a `1,139 KB` (1167320-byte) Mach-O `arm64` executable with zero external runtime dependencies.
-- **72 `.blood` modules / 35,836 LOC / 543/543 tests passing.**
+- **Single native binary:** compiles to a `1,139 KB` (1,167,328-byte) Mach-O `arm64` executable with zero external runtime dependencies.
+- **72 `.blood` modules / 35,858 LOC / 543/543 tests passing.**
 - **Full compiler & runtime pipeline:** lexer, parser, AST, formatter, elaborator, unification, Hindley-Milner type inference, typechecker, effect/evidence kernel, lowering, evaluator, REPL, and test runner.
 - **Content-addressed store & governance:** immutable definitions/refs, branch scoping, dependency snapshots, append-only store log & reports, patches, publications, trust policies, signers, sandbox policy, and turnstile admission checks.
 - **Agent & Bankai-parity surface:** JSON-RPC 2.0 stdio MCP server & tools, LSP diagnostics, SAP schema parsing, BM25 ranking (`rank_bm25.blood`), LLM wire/budget/controls (`llm.blood`), metrics (`metrics.blood`), TOML config parsing (`config.blood`), and transcript serialization.
@@ -85,7 +85,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 ## Release
 
 - **Version:** `v0.2.5`
-- **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167320 bytes)
-- **Checksum:** `sha256:decbd43e83d8b67d1c807d435c9a383667667c5b982ea7cbbf295d95c744b2a2`
-- **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One parse seam for every lane: see [CHANGELOG.md](CHANGELOG.md).
+- **Binary:** `bloodunison` (`1,139 KB` native Mach-O `arm64`, 1167328 bytes)
+- **Checksum:** `sha256:89e27f65a57ed576 (v0.2.6)`
+- **Verification:** `543/543` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One parse seam for every lane, and one refusal for every stray bracket: see [CHANGELOG.md](CHANGELOG.md).
 - **Rendering contract:** one value renderer (`repl.blood`), so `json.encode 1` prints `1` on `eval`, `repl` and `repl --json` alike. See [docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md](docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md).
