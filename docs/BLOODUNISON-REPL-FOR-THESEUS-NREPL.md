@@ -38,9 +38,11 @@ defs, and add-tap collectors across evaluations. That is the thing being replace
    socket round trip plus EDN print/read per form. For thousands of tiny probes this is cheaper.
 2. Startup. Measured on this build: ~7.6ms mean per cold process launch (20 version runs, warm);
    a persistent session skips even that.
-3. Content addressing is native. Every eval record carries a hash - d6507e935276... for
-   (define x 41) in my probe. nREPL has no notion of definition identity, only :value.
-4. Error recovery already holds. Verified live: bogus then (+ 1 2) in one stream yields
+3. Content addressing is native on definitions. A define record carries a real content hash -
+   (define z 7) gave b48a9a8bcd0f6d4c... - while eval records come back hash empty (measured this
+   turn, so the field is definition-scoped, not eval-scoped). nREPL has no notion of definition
+   identity at all.
+4. Error recovery holds for whole-form failures. Verified live: bogus then (+ 1 2) yields
    ok:false then ok:true output 3 - the session survives a bad form. An unclosed (+ 1 reports
    parse error at 1:1: Unclosed ( and the stream keeps its shape.
 
@@ -50,6 +52,22 @@ bb.edn:690-691 defines blood:unison-repl (interactive or batch persistent REPL: 
 require :reload, :undo) alongside blood:repl at bb.edn:506. nREPL for Clojure state,
 bloodunison for language and store experiments. Replacing nREPL would mean Theseus stops being
 able to inspect itself.
+
+## Lane divergence, measured on dfba602
+
+The same expression renders differently per lane, which matters before a second consumer wraps one:
+
+| lane | input | output |
+|---|---|---|
+| CLI eval | (json-encode 1) | 1 |
+| CLI eval | json.encode 1 | 1 |
+| repl --json | (json-encode 1) | output '"1"' and type 'b' |
+| bb blood:unison-repl | (json-encode 1) | '"1"' |
+| bb blood:unison-repl --json | (json-encode 1) | '"1"' |
+
+The CLI strips quotes from a bare text result; the REPL and the bb adapter keep them. Theseus already
+ships an adapter (src/bb_agent/blood_unison_repl.clj, resolves ~/.local/bin/bloodunison, parses
+repl --json lines) and it reads the lane that keeps the quotes. Settle one rendering contract.
 
 ## Stream behaviour, measured on dfba602
 
