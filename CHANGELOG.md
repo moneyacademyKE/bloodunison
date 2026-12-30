@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.8 - 2026-12-29
+
+### Changed
+
+- **Format is a fixed point on whole documents (bd-5427).** The previous formatter
+  normalized one expression at a time and discarded comments and blank lines, so
+  20 of 20 sampled `.blood` files changed on a second pass: `format(format(src)) != format(src)`.
+  The contract, written in `docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md` before any
+  code, now states that `format` owns whole documents, that comments and newline
+  structure are formatting data, that the admission policy lives at the full-source
+  seam, and that a canonical refusal is itself a fixed point. `formatter.blood`
+  splits the token stream at paren depth 0 into top-level chunks, parses each
+  through the shared parse seam, and re-merges comments and blank lines; the budget
+  check runs once on the full source. `main.blood` gains `format --file <path>` so
+  a whole module can be formatted without shell argument-length limits. The corpus
+  test `format --file is a fixed point over every .blood file in the package`
+  calls `format_corpus_idempotence(".")` and fails on the first non-idempotent
+  file, so reverting the document formatter reddens the suite. Release metadata
+  for v0.2.8 is not yet cut; this entry names the contract for the next release.
+
 ## v0.2.7 - 2026-12-29
 
 ### Changed

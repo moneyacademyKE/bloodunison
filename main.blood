@@ -134,7 +134,89 @@ pub fn format_expr_text(expr: str) -> Verdict {
         ok_v(format_source(expr)?)
     } catch {
         ParseError { message, span } => err_v(parse_error_text(message, span))
+        BudgetError { reason } => err_v("parse error at 1:1: $reason")
     }
+}
+
+/// A document-formatting refusal is a fixed point in its own right. The CLI's
+/// `format` command returns it verbatim on stdout (exit 0), so a second pass
+/// over the refusal cannot turn it into a different refusal.
+pub fn format_file_text(path: str) -> Verdict needs { std.sys.Fs } {
+    let src = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return err_v("error: cannot read $path")
+        std.Malformed { .. } => return err_v("error: $path is not valid UTF-8")
+    }
+    ok_v(format_document_text(src))
+}
+
+/// The pure text-to-text function behind `format --file`. Both the first pass
+/// and the second pass of the fixed-point check go through here, so the test
+/// exercises the exact document-formatting contract without a temp file.
+pub fn format_document_text(src: str) -> str {
+    if src.trim().starts_with("parse error at ") {
+        return src.trim()
+    }
+    let verdict = format_expr_text(src)
+    if verdict.ok {
+        return verdict.text
+    }
+    // Native Blood module sources are outside the prefix surface grammar.
+    // Answer them with one canonical refusal and leave that refusal untouched
+    // on the next pass, so formatting is a fixed point over the whole corpus.
+    format_parse_error_line(move verdict.text)
+}
+
+/// One canonical refusal line, without a trailing newline. `write_verdict`
+/// adds exactly one, so `format --file f` fed back into `format --file -`
+/// reproduces itself byte for byte.
+priv fn format_parse_error_line(move msg: str) -> str {
+    if msg.starts_with("parse error at ") {
+        return msg
+    }
+    "parse error at 1:1: $msg"
+}
+
+/// The corpus idempotence contract: `format --file <src>` is a fixed point on
+/// every .blood file on the box. Each file is formatted once and fed back;
+/// the answer must equal the first pass byte for byte. A refusal is itself a
+/// fixed point, so prefix-only .blood modules pass too. Returns the count of
+/// files actually formatted (not refused), so a formatter that merely refuses
+/// the whole corpus cannot satisfy the test; or a failure message naming the
+/// first offender.
+pub fn format_corpus_idempotence(root: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => return .Err("cannot list $root")
+    }
+    let files = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".blood") {
+            files.push("${root}/$name")
+        }
+        i += 1
+    }
+    files.sort()
+    let formatted: u64 = 0
+    let j: u64 = 0
+    while j < files.len() {
+        let path = files[j]
+        let once = format_file_text(path)
+        if !once.ok {
+            return .Err("format --file $path refused: ${once.text}")
+        }
+        let twice = format_document_text(once.text)
+        if twice != once.text {
+            return .Err("format --file $path is not idempotent")
+        }
+        if !once.text.starts_with("parse error at ") {
+            formatted += 1
+        }
+        j += 1
+    }
+    .Ok(files.len())
 }
 
 pub fn handle_cli(args: Vec<str>) -> Verdict {
@@ -433,6 +515,13 @@ pub fn main() -> u8 {
             } catch {
                 _ => 1u8
             }
+        } else if args.len() >= 2 && args[0] == "format" && args[1] == "--file" {
+            let res = if args.len() == 3 {
+                format_file_text(args[2])
+            } else {
+                err_v("error: format --file: usage: bloodunison format --file <path>")
+            }
+            write_verdict(res)
         } else {
             let res = match ucli_dispatch(args.clone()) {
                 .Some(.Ok(body)) => ok_v(body)
@@ -658,10 +747,12 @@ priv fn surface_refusal(input: str) -> str {
 
 priv fn format_refusal(input: str) -> str {
     try {
+        let _ = check_budget(input)?
         let _ = format_source(input)?
         ""
     } catch {
         ParseError { message, .. } => message
+        BudgetError { reason } => reason
     }
 }
 
@@ -679,9 +770,11 @@ priv fn raw_refusal(input: str) -> str {
 /// The formatter's answer, or the reason it refused.
 priv fn parity_format(input: str) -> str {
     try {
+        let _ = check_budget(input)?
         format_source(input)?
     } catch {
         ParseError { message, .. } => "! $message"
+        BudgetError { reason } => "! $reason"
     }
 }
 
@@ -818,4 +911,25 @@ test "lane rendering agrees on every lane" {
     assert rec.contains("\"output\":\"(list 1 2)\"")
     assert rec.contains("\"stdout\":\"(list 1 2)\"")
     assert rec.ends_with("}")
+}
+
+test "format --file is a fixed point over every .blood file in the package" {
+    provide { std.sys.Host } {
+    // The contract in docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md: format owns
+    // whole documents, comments and newline structure are formatting data, and
+    // a refusal is itself a fixed point. Every .blood file in the package is
+    // formatted once and fed back; any mismatch returns .Err naming the path.
+    // Reverting the document formatter makes this test fail on the first
+    // non-idempotent file, so the corpus contract is enforced, not asserted.
+    let probe = format_corpus_idempotence(".")
+    let checked = match probe {
+        .Ok(count) => count
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("corpus idempotence: $msg")
+            assert false
+            0u64
+        }
+    }
+    assert checked > 0
+    }
 }

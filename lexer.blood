@@ -95,7 +95,11 @@ priv enum LexMode {
 
 /// One pass, one cursor: `acc` is the token under construction, `sl`/`sc` the
 /// position where it started, `line`/`col` where the next scalar sits.
-priv fn scan(input: str) -> Vec<TokenInfo> {
+/// The scanner itself; `tokenize` wraps it with the admission policy. The
+/// formatter parses a whole file chunk-by-chunk, so it needs one scan of the
+/// full source and one budget check on the full source, rather than one budget
+/// check per chunk.
+pub fn scan(input: str) -> Vec<TokenInfo> {
     let chars = Vec.new<u32>()
     for c in input.chars() {
         let cp: u32 = c

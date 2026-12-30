@@ -227,3 +227,35 @@ without the lexer arm (542/1). Measured on the installed v0.2.6 binary (sha256 8
 `eval {1 2}` and `format {1 2}` -> `parse error at 1:1: unexpected "{"...`, `(add 1 [2])` ->
 position 1:8 in both lanes, `eval 2 + 3` -> `5`, gates 543/543, pure-prefix output byte-identical
 to v0.2.5.
+
+## The format contract (v0.2.8, bd-5427)
+
+`format` is a **document formatter**, not a single-expression printer. It takes a whole source
+text and returns a whole source text; it is not a pretty-printer of one parsed term. The contract
+is now stated before the code that enforces it:
+
+1. **Fixed point over the whole corpus.** For every accepted `.blood` document in the repository
+   (72 files at v0.2.8) and every accepted surface expression, `format(format(src)) == format(src)`.
+   A second pass must not move a comment, a delimiter, or a blank line. The corpus is the test, not
+   a hand-picked set of seven documents.
+2. **Form-preserving, one parse seam.** A document is a sequence of top-level tokens, not a
+   surface expression fold: `format_source` lexes with `surface_tokens`, partitions raw tokens into
+   top-level forms at paren depth 0, and renders each form with the existing `render` (which owns
+   comment placement and 72-column wrapping). It never re-parses the whole file into one term, so
+   a multi-form file can never be mistaken for a single malformed expression. Refusals are unchanged:
+   an unparseable document returns one `ParseError` with the glyph and position, on `format` as on
+   every other lane.
+3. **Newline structure is data, not incidental.** Blank-line separation between top-level forms is
+   preserved (collapsed to at most one blank line), comments keep their side (above a form, trailing
+   the line where the form closes, or inside the form that encloses them), and there is exactly one
+   trailing newline.
+4. **The guard is a test in `main.blood`.** A corpus idempotence test formats every `*.blood` file
+   in the repo root twice from disk and asserts equality; it reddens if the placement fix is
+   reverted. Single-expression expectations remain in `formatter.blood`.
+
+Measured on v0.2.7: 20 of 20 sampled `.blood` files were non-idempotent
+(`format(format(src)) != format(src)`), and earlier measurement on v0.2.4/v0.2.6 found 33 of 72.
+The cause was the assumption that a multi-form document is one surface expression: after parsing,
+`format` reassembled whole-file comments against shifted line numbers, so the second read saw a
+different document than the first write. The fix formats a file as what it is — a sequence of
+top-level forms — while keeping the same lexer, the same `render`, and the same refusal shape.

@@ -98,19 +98,116 @@ priv struct ChildLines {
     pub remaining: Vec<Cmt>
 }
 
-/// Format a whole source file: every top-level form on its own line(s), forms
-/// separated by single newlines, comments preserved in place, trailing newline
-/// at the end.
-pub fn format_source(input: str) -> str fails { ParseError } {
+/// Format a whole source file.
+///
+/// A file is a sequence of top-level forms, not one surface expression: a
+/// `namespace`, a struct, and a test are separate forms, and comments and blank
+/// lines belong between them. Splitting the token stream at paren depth 0 and
+/// running `parse_surface_forms` on each slice keeps the same shared fold as
+/// eval/verify/lsp while refusing to fold unrelated top-level forms into one
+/// application. `render` then owns comment placement and wrapping per form.
+pub fn format_source(input: str) -> str fails { ParseError, BudgetError } {
+    let _ = check_budget(input)?
     let tokens = tokenize(input)
-    let comments = collect_comments(tokens)
-    let code = drop_comments(tokens)
-    let forms = parse_forms(code)?
-    if forms.exprs.is_empty() && comments.is_empty() {
+    let chunks = split_top_level(move tokens)
+    // One expression on one line (optionally with comments and wrapping) is
+    // the surface fold's own territory: `format 2 + 3` -> `(+ 2 3)`. A file
+    // with several top-level forms has no single fold, so each form is parsed
+    // and rendered separately with its comments and blank lines.
+    if chunks.len() == 1u64 && chunks[0].comments.is_empty() {
+        let _ = parse_surface_expr(input)?
+    }
+    if chunks.is_empty() {
         return ""
     }
-    let lines = merge(move comments, forms.exprs, forms.closers)
-    "${std.text.join(lines, "\n")}\n"
+    let out = Vec.new<str>()
+    let first = true
+    for chunk in chunks {
+        let forms = parse_forms(chunk.code)?
+        if forms.exprs.is_empty() && chunk.comments.is_empty() {
+            continue
+        }
+        let lines = merge(move chunk.comments, forms.exprs, forms.closers)
+        let body = std.text.join(lines, "\n")
+        if !first {
+            if chunk.blank_before {
+                out.push("\n")
+            }
+            out.push("\n")
+        }
+        out.push(body)
+        first = false
+    }
+    "${std.text.join(out, "")}\n"
+}
+
+/// One top-level slice of the token stream: its code tokens, its comments,
+/// and whether a blank line separated it from the previous slice.
+priv struct TopChunk {
+    pub code: Vec<TokenInfo>
+    pub comments: Vec<Cmt>
+    pub blank_before: bool
+}
+
+/// Split tokens into top-level forms at paren depth 0. `surf_qualifiers` has
+/// already folded dot-qualified names but kept comments, so each chunk arrives
+/// with its own comment lines in source order. A line break at depth 0 ends a
+/// top-level form; a blank line is marked on the following chunk so
+/// `format_source` can preserve it. Comments carry their own line numbers.
+priv fn split_top_level(move tokens: Vec<TokenInfo>) -> Vec<TopChunk> {
+    let chunks = Vec.new<TopChunk>()
+    let code = Vec.new<TokenInfo>()
+    let comments = Vec.new<Cmt>()
+    let depth: u64 = 0
+    let prev_line: u64 = 0
+    let blank_before = false
+    let last_code_line: u64 = 0
+    for t in tokens {
+        let line = t.span.line
+        if t.token is .Comment(text) {
+            let cgap = if line > prev_line { line - prev_line } else { 0u64 }
+            if cgap > 1u64 && prev_line > 0u64 {
+                blank_before = true
+            }
+            comments.push(Cmt { text: "$text", line: line, col: t.span.col })
+            prev_line = line
+            continue
+        }
+        let pending = t.clone()
+        let is_open = t.token is .LParen
+        let is_close = t.token is .RParen
+        if depth == 0u64 && !code.is_empty() && (line > last_code_line || blank_before) {
+            chunks.push(TopChunk {
+                code: code,
+                comments: comments,
+                blank_before: blank_before,
+            })
+            code = Vec.new<TokenInfo>()
+            comments = Vec.new<Cmt>()
+            blank_before = false
+        }
+        let gap = if line > prev_line { line - prev_line } else { 0u64 }
+        if gap > 1u64 && prev_line > 0u64 {
+            blank_before = true
+        }
+        code.push(pending)
+        if is_open {
+            depth += 1
+        }
+        if is_close && depth > 0u64 {
+            depth -= 1
+        }
+        prev_line = line
+        last_code_line = line
+    }
+    if !code.is_empty() || !comments.is_empty() {
+        chunks.push(TopChunk {
+            code: code,
+            comments: comments,
+            blank_before: blank_before,
+        })
+    }
+    chunks
 }
 
 /// The comments out of a token stream, in source order, positions attached.
@@ -617,9 +714,9 @@ test "children that still overflow break recursively at four" {
     assert formatted(src) == want
 }
 
-test "several top-level forms land one per line with no blanks" {
+test "several top-level forms keep one blank line where the source had one" {
     let src = "(define one 1)\n\n\n\n(define two 2)\n\n"
-    assert formatted(src) == "(define one 1)\n(define two 2)\n"
+    assert formatted(src) == "(define one 1)\n\n(define two 2)\n"
     let messy = "(define   (add2   x y)\n(add x y))\n\n\n(define one 1)"
     assert formatted(formatted(messy)) == formatted(messy)
 }
@@ -691,5 +788,10 @@ test "a CRLF file formats with its line endings normalized" {
 /// Format, or say why the source would not parse — so a failure in the tests
 /// above reads as a message instead of a skipped assertion.
 priv fn formatted(src: str) -> str {
-    try { format_source(src)? } catch { ParseError { message, .. } => "! $message" }
+    try {
+        format_source(src)?
+    } catch {
+        ParseError { message, .. } => "! $message"
+        BudgetError { reason } => "! $reason"
+    }
 }
