@@ -33,9 +33,16 @@
     (last (re-find #"(\d+\.\d+\.\d+)" (str out " " err)))))
 
 (defn port-commits []
-  (remove str/blank?
-          (str/split-lines
-           (:out (sh-out root "git" "log" "--format=%h|%s" "--grep=^port:")))))
+  ;; Subject only. `git log --grep` matches anywhere in the message, so a body
+  ;; line - or this very tooling commit, which mentions ports - was counted as
+  ;; a port and blocked the gate on itself. The subject is the claim.
+  (->> (str/split-lines
+        (:out (sh-out root "git" "log" "-n" "400" "--format=%h|%s")))
+       (remove str/blank?)
+       (filter (fn [row]
+                 (str/starts-with?
+                  (or (second (str/split row #"\|" 2)) "")
+                  "port:")))))
 
 (defn churn [row]
   (let [[sha subject] (str/split row #"\|" 2)
