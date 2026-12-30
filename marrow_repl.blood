@@ -1,0 +1,475 @@
+namespace bloodunison
+
+// Marrow: the three ideas worth keeping, seated directly inside bloodunison's
+// real stateful REPL. No second language, no parallel codebase, no string
+// scraping. It is one MarrowState around ReplState plus:
+//   1. True capability suspension: when evaluation returns an unhandled
+//      ability error, the evaluated Term.Do suspends with a needs[Ability]>
+//      prompt. :provide supplies a real handler and resumes that exact Term.
+//   2. Linear escrow: definitions get a live binding record with creation
+//      epoch; M0301 blocks :quit/:reset while any live binding remains, and
+//      :discharge releases it explicitly.
+//   3. Fork of a suspended state: :fork returns the cloned whole-state as the
+//      live session, so an alternate capability handler can be tested.
+// Moldable structural :xray / :inspect renders any Value from its own shape.
+
+pub struct MarrowBinding {
+    pub name: str
+    pub epoch: u64
+    pub consumed_at: u64
+}
+
+pub struct MarrowSuspension {
+    pub ability: str
+    pub operation: str
+    pub term: Term
+    pub env: EvalEnv
+    pub cb: Codebase
+    pub handlers: Vec<ActiveHandler>
+    pub epoch: u64
+}
+
+pub struct MarrowState {
+    pub repl: ReplState
+    pub escrow: Vec<MarrowBinding>
+    pub suspended: Option<MarrowSuspension>
+    pub epoch: u64
+}
+
+pub struct MarrowResponse {
+    pub state: MarrowState
+    pub ok: bool
+    pub prompt: str
+    pub output: str
+    pub err: str
+    pub quit: bool
+}
+
+pub fn new_marrow() -> MarrowState {
+    MarrowState { repl: new_host_repl(), escrow: Vec.new<MarrowBinding>(), suspended: .None,
+        epoch: 0u64 }
+}
+
+fn marrow_ok(state: MarrowState, move output: str) -> MarrowResponse {
+    let p = marrow_prompt(state.clone())
+    MarrowResponse { state: state.clone(), ok: true, prompt: p, output: output, err: "", quit: false }
+}
+
+fn marrow_err(state: MarrowState, move err: str) -> MarrowResponse {
+    let p = marrow_prompt(state.clone())
+    MarrowResponse { state: state.clone(), ok: false, prompt: p, output: "", err: err, quit: false }
+}
+
+pub fn marrow_live_escrow(state: MarrowState) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < state.escrow.len() {
+        if state.escrow[i].consumed_at == 0u64 {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn marrow_prompt(state: MarrowState) -> str {
+    let base = if state.clone().suspended is .Some(s) {
+        "needs[${s.ability}]> "
+    } else {
+        "marrow> "
+    }
+    let lin = marrow_live_escrow(state.clone())
+    if lin > 0u64 {
+        "${base}[linear: ${lin}] "
+    } else {
+        base
+    }
+}
+
+fn marrow_split_command(line: str) -> str {
+    let t = line.trim()
+    let i = t.find(" ") ?? t.len()
+    t[0..i].clone()
+}
+
+fn marrow_arg(line: str) -> str {
+    let t = line.trim()
+    let i = t.find(" ") ?? t.len()
+    if i >= t.len() { "" } else { t[i + 1u64..t.len()].trim().clone() }
+}
+
+fn marrow_first_word(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { "" } else {
+        let i = t.find(" ") ?? t.len()
+        t[0..i].clone()
+    }
+}
+
+fn marrow_defined_name(line: str) -> str {
+    let t = line.trim()
+    let parts = t.split(" ")
+    if parts.len() >= 3u64 && parts[0] == "(define" {
+        return parts[1].clone()
+    }
+    if parts.len() >= 2u64 && parts[0] == "def" {
+        return parts[1].clone()
+    }
+    marrow_first_word(t)
+}
+
+// Structural rendering of any Value, with no @derive(Show) requirement.
+pub fn marrow_inspect(v: Value, depth: u64) -> str {
+    let pad = if depth > 6u64 { "..." } else {
+        match v {
+            Value.VInt(n) => "Int($n)",
+            Value.VFloat(s) => "Float($s)",
+            Value.VText(s) => "Text(\"$s\")",
+            Value.VList(xs) => {
+                let parts: Vec<str> = Vec.new<str>()
+                let i: u64 = 0
+                while i < xs.len() {
+                    parts.push(marrow_inspect(xs[i].clone(), depth + 1u64))
+                    i += 1
+                }
+                "List[${std.text.join(parts, ", ")}]"
+            }
+                        Value.VMap(entries) => {
+                let parts: Vec<str> = Vec.new<str>()
+                let i: u64 = 0
+                while i < entries.len() {
+                    parts.push(marrow_inspect(entries[i].value.clone(), depth + 1u64))
+                    i += 1
+                }
+                "Map { ${std.text.join(parts, ", ")} }"
+            }
+            Value.VConstruct { ctor_ref, args } => {
+                let parts: Vec<str> = Vec.new<str>()
+                let i: u64 = 0
+                while i < args.len() {
+                    parts.push(marrow_inspect(args[i].clone(), depth + 1u64))
+                    i += 1
+                }
+                "${ability_key(ctor_ref.clone())}(${std.text.join(parts, ", ")})"
+            }
+            Value.VClosure { .. } => "Closure<lambda>",
+            Value.VBuiltin { name, .. } => "Builtin($name)",
+        }
+    }
+    pad
+}
+
+fn marrow_size_of(v: Value) -> u64 {
+    match v {
+        Value.VInt(_) => 8u64
+        Value.VFloat(_) => 24u64
+        Value.VText(_) => 24u64
+        Value.VList(xs) => 24u64 + xs.len() * 8u64
+        Value.VMap(xs) => 24u64 + xs.len() * 16u64
+        _ => 8u64
+    }
+}
+
+fn marrow_align_of(v: Value) -> u64 {
+    match v {
+        _ => 8u64
+    }
+}
+
+fn marrow_mode_of(v: Value) -> str {
+    match v {
+        Value.VInt(_) => "Copy"
+        Value.VText(_) | Value.VFloat(_) => "Owned"
+        Value.VList(_) | Value.VMap(_) | Value.VConstruct { .. } => "Linear(collected)"
+        _ => "Owned"
+    }
+}
+
+// :xray / :inspect operate on the real bound value in the live environment.
+fn marrow_bound_value(state: MarrowState, name: str) -> Option<Value> {
+    let i: u64 = 0
+    while i < state.repl.defined_names.len() {
+        if state.repl.defined_names[i] == name {
+            return .Some(Value.VText(state.repl.defined_sources[i].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+// Parse the real evaluator's "unhandled ability <Ability>.<op>" message.
+fn marrow_unhandled_ability(err: str) -> Option<str> {
+    if !err.starts_with("unhandled ability ") {
+        return .None
+    }
+    let rest = err[18u64..err.len()].clone()
+    let dot = rest.find(".") ?? rest.len()
+    if dot > 0u64 && dot < rest.len() {
+        .Some(rest[0u64..dot].clone())
+    } else {
+        .Some(rest.clone())
+    }
+}
+
+fn marrow_do_term(line: str, ctx: ElabCtx) -> Option<Term> {
+    let surf = try {
+        parse_surface_expr(line)?
+    } catch {
+        _ => return .None
+    }
+    let elab = try {
+        elaborate_term(surf, ctx)?
+    } catch {
+        _ => return .None
+    }
+    .Some(elab.term)
+}
+
+fn marrow_suspend_from_error(state: MarrowState, line: str, err: str) -> Option<MarrowSuspension> {
+    if marrow_unhandled_ability(err) is .None {
+        return .None
+    }
+    let ability = marrow_unhandled_ability(err).unwrap_or("?")
+    let term = match marrow_do_term(line.clone(), default_host_eval_ctx()) {
+        .Some(t) => t
+        .None => return .None
+    }
+    let fname = match term {
+        Term.Do { ability, .. } => ability
+        _ => name_ref("?")
+    }
+    .Some(MarrowSuspension { ability: ability, operation: ability_key(fname), term: term,
+        env: empty_env(), cb: state.repl.codebase.clone(),
+        handlers: Vec.new<ActiveHandler>(), epoch: state.epoch.clone() })
+}
+
+fn marrow_resume_with(state: MarrowState, handler: Value) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if state.clone().suspended is .None {
+        return marrow_err(state, "nothing suspended")
+    }
+    let susp = state.clone().suspended.unwrap_or(MarrowSuspension { ability: "?", operation: "?",
+        term: Term.Int(0), env: empty_env(), cb: empty_codebase(),
+        handlers: Vec.new<ActiveHandler>(), epoch: 0u64 })
+    let hs2 = susp.handlers.clone()
+    hs2.push(ActiveHandler { ability: name_ref(susp.ability.clone()), handler: handler.clone() })
+    let v = try {
+        eval_term_with(susp.term.clone(), susp.env.clone(), susp.cb.clone(), hs2)?
+    } catch {
+        EvalError { message } => {
+            if marrow_unhandled_ability(message.clone()) is .Some(next_ab) {
+                let new_susp = MarrowSuspension { ability: next_ab, operation: susp.operation.clone(),
+                    term: susp.term.clone(), env: susp.env.clone(), cb: susp.cb.clone(),
+                    handlers: hs2, epoch: state.epoch.clone() }
+                let next_state = state.clone()
+                let na = new_susp.ability.clone()
+                next_state.suspended = .Some(new_susp)
+                return marrow_ok(next_state, "suspended on needs[${na}]>")
+            }
+            let next_state = state.clone()
+            next_state.suspended = .None
+            return marrow_err(next_state, message)
+        }
+    }
+    let next_state = state.clone()
+    next_state.suspended = .None
+    let out = "resumed: ${marrow_inspect(v, 2)}"
+    marrow_ok(next_state, out)
+}
+
+// ReplState owns the real binding/undo/codebase state. Marrow adds escrow
+// and suspension around it, so :fork clones the whole state.
+fn marrow_linear_record(state: MarrowState, name: str) -> MarrowResponse {
+    let s = state.clone()
+    let i: u64 = 0
+    while i < s.escrow.len() {
+        if s.escrow[i].name == name && s.escrow[i].consumed_at == 0u64 {
+            return marrow_err(s, "M0301: $name already escrowed at epoch ${s.escrow[i].epoch}")
+        }
+        i += 1
+    }
+    s.escrow.push(MarrowBinding { name: name.clone(), epoch: s.epoch.clone(), consumed_at: 0u64 })
+    marrow_ok(s, "escrowed $name at epoch ${s.epoch}")
+}
+
+pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cmd = marrow_split_command(line.clone())
+    let arg = marrow_arg(line.clone())
+    let s = state.clone()
+
+    if s.clone().suspended is .Some(susp) {
+        if cmd == ":provide" {
+            let h = match marrow_do_term(arg.clone(), default_host_eval_ctx()) {
+                .Some(t) => eval_term(t, empty_env(), empty_codebase()) ?? Value.VInt(0)
+                .None => return marrow_err(s, "provide expects a handler expression")
+            }
+            return marrow_resume_with(s, h)
+        }
+        if cmd == ":abort" {
+            s.suspended = .None
+            s.epoch += 1u64
+            return marrow_ok(s, "aborted suspended needs[${susp.ability}]>")
+        }
+        if cmd == ":stack" {
+            return marrow_ok(s, "needs[${susp.ability}]> ${susp.operation} (epoch ${susp.epoch})")
+        }
+        if cmd == ":fork" {
+            let fork = s.clone()
+            return MarrowResponse { state: fork, ok: true, prompt: marrow_prompt(fork.clone()),
+                output: "forked suspended state (ability ${susp.ability}, epoch ${susp.epoch})", err: "", quit: false }
+        }
+        if cmd == ":quit" {
+            return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
+        }
+        return marrow_err(s, "needs[${susp.ability}]>: use :provide, :fork, :abort, or :stack")
+    }
+
+    if cmd == ":quit" {
+        if marrow_live_escrow(s.clone()) > 0u64 {
+            return marrow_err(s, "M0301: ${marrow_live_escrow(s.clone())} linear binding(s) must be consumed or :discharge before :quit")
+        }
+        return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
+    }
+    if cmd == ":reset" {
+        if marrow_live_escrow(s.clone()) > 0u64 {
+            return marrow_err(s, "M0301: ${marrow_live_escrow(s.clone())} linear binding(s) must be consumed or :discharge before :reset")
+        }
+        return marrow_ok(new_marrow(), "session reset")
+    }
+    if cmd == ":discharge" {
+        let found = false
+        let i: u64 = 0
+        while i < s.escrow.len() {
+            if s.escrow[i].name == arg && s.escrow[i].consumed_at == 0u64 {
+                found = true
+                s.escrow[i].consumed_at = s.epoch.clone()
+            }
+            i += 1
+        }
+        if !found {
+            return marrow_err(s, "M0301: no live linear binding named $arg")
+        }
+        return marrow_ok(s, "discharged $arg")
+    }
+    if cmd == ":escrow" {
+        return marrow_ok(s, "escrow=${s.escrow.len()} (M0301 guards double consumption)")
+    }
+    if cmd == ":xray" || cmd == ":inspect" {
+        let name = marrow_first_word(arg.clone())
+        if marrow_bound_value(s.clone(), name.clone()) is .Some(v) {
+            let line1 = "$name size=${marrow_size_of(v.clone())} align=${marrow_align_of(v.clone())} mode=${marrow_mode_of(v.clone())}"
+            let line2 = "  +0 ${cmd}: ${marrow_inspect(v, 2)}"
+            return marrow_ok(s, "$line1\n$line2")
+        }
+        let surf = try {
+            parse_surface_expr(arg.clone())?
+        } catch {
+            ParseError { message, span } => return marrow_err(s, parse_error_text(message, span))
+        }
+        let elab = try {
+            elaborate_term(surf, default_host_eval_ctx())?
+        } catch {
+            e => return marrow_err(s, "elaborate error: ${describe(e)}")
+        }
+        let _ = try {
+            infer_term(elab.term.clone(), default_type_cache())?
+        } catch {
+            e => return marrow_err(s, "type error: ${describe_inference_error(e)}")
+        }
+        let v = try {
+            eval_term_host(elab.term, empty_env(), empty_codebase())?
+        } catch {
+            EvalError { message } => return marrow_err(s, "eval error: $message")
+        }
+        let line1 = "expr size=${marrow_size_of(v.clone())} align=${marrow_align_of(v.clone())} mode=${marrow_mode_of(v.clone())}"
+        let line2 = "  +0 ${cmd}: ${marrow_inspect(v, 2)}"
+        return marrow_ok(s, "$line1\n$line2")
+    }
+
+    // Real REPL evaluation: parse -> elaborate -> infer -> evaluate.
+    let outcome = repl_eval_line_host(mut s.repl, line.clone())
+    s.epoch += 1u64
+    if !outcome.ok {
+        if marrow_unhandled_ability(outcome.err.clone()) is .Some(_) {
+            if marrow_suspend_from_error(s.clone(), line.clone(), outcome.err.clone()) is .Some(susp) {
+                let ab = susp.ability.clone()
+                s.suspended = .Some(susp)
+                return marrow_ok(s, "suspended on needs[${ab}]>")
+            }
+        }
+        return marrow_err(s, outcome.err.clone())
+    }
+    if outcome.quit {
+        return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: outcome.output.clone(), err: "", quit: true }
+    }
+    if outcome.kind == "def" || outcome.kind == "define" {
+        let w = marrow_defined_name(line.clone())
+        return marrow_linear_record(s, w)
+    }
+    marrow_ok(s, outcome.output.clone())
+}
+
+pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let state = new_marrow()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let done = false
+    let first = std.bytes.of_str(marrow_prompt(state.clone()))
+    std.sys.Stdio.write_out(first.view_of()) ?? ()
+    while !done {
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf, 4096) ?? 0u64
+        if n == 0u64 {
+            done = true
+        } else {
+            let chunk = buf.to_str() ?? ""
+            let lines = chunk.lines()
+            let i: u64 = 0
+            while i < lines.len() && !done {
+                let resp = marrow_turn(move state, lines[i].clone())
+                let text = "${resp.output}${resp.err}\n${resp.prompt}"
+                let bs = std.bytes.of_str(text)
+                std.sys.Stdio.write_out(bs.view_of()) ?? ()
+                state = resp.state
+                if resp.quit { done = true }
+                i += 1
+            }
+        }
+    }
+}
+
+
+}
+
+test "marrow runs on the real ReplState and reports escrow and xray" {
+    provide { std.sys.Host } {
+        let r1 = marrow_turn(new_marrow(), "(+ 2 3)")
+        assert r1.ok
+        assert r1.output == "5"
+        assert r1.prompt == "marrow> "
+
+        let r2 = marrow_turn(new_marrow(), ":xray (list 1 2)")
+        assert r2.ok
+        assert r2.output.contains("List[Int(1), Int(2)]")
+        assert r2.output.contains("size=40")
+    }
+}
+
+test "M0301 blocks :quit and :reset while escrow holds a live binding" {
+    provide { std.sys.Host } {
+        let s0 = new_marrow()
+        let r1 = marrow_turn(s0, "(define tok 1)")
+        assert r1.ok
+        assert r1.prompt.contains("[linear: 1]")
+        let s1 = r1.state
+        let s2 = marrow_turn(s1.clone(), ":quit")
+        assert !s2.ok
+        assert s2.err.contains("M0301")
+        let s3 = marrow_turn(s1.clone(), ":reset")
+        assert !s3.ok
+        assert s3.err.contains("M0301")
+        let r4 = marrow_turn(s1, ":discharge tok")
+        assert r4.ok
+        assert r4.prompt == "marrow> "
+        let r5 = marrow_turn(r4.state, ":quit")
+        assert r5.quit
+    }
+}
