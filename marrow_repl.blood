@@ -6,9 +6,11 @@ namespace bloodunison
 //   1. True capability suspension: when evaluation returns an unhandled
 //      ability error, the evaluated Term.Do suspends with a needs[Ability]>
 //      prompt. :provide supplies a real handler and resumes that exact Term.
-//   2. Linear escrow: definitions get a live binding record with creation
-//      epoch; M0301 blocks :quit/:reset while any live binding remains, and
-//      :discharge releases it explicitly.
+//   2. Linear escrow: `:linear <name>` marks a session binding Live with its
+//      creation epoch. Exactly one later turn consuming it moves it to
+//      Moved(epoch); a second reference is M0301 citing both epochs.
+//      M0301 blocks :quit/:reset while any binding is still Live; :discharge
+//      releases it without consumption.
 //   3. Fork of a suspended state: :fork returns the cloned whole-state as the
 //      live session, so an alternate capability handler can be tested.
 // Moldable structural :xray / :inspect renders any Value from its own shape.
@@ -17,6 +19,7 @@ pub struct MarrowBinding {
     pub name: str
     pub epoch: u64
     pub consumed_at: u64
+    pub discharged: bool
 }
 
 pub struct MarrowSuspension {
@@ -159,30 +162,160 @@ pub fn marrow_inspect(v: Value, depth: u64) -> str {
     pad
 }
 
-fn marrow_size_of(v: Value) -> u64 {
-    match v {
-        Value.VInt(_) => 8u64
-        Value.VFloat(_) => 24u64
-        Value.VText(_) => 24u64
-        Value.VList(xs) => 24u64 + xs.len() * 8u64
-        Value.VMap(xs) => 24u64 + xs.len() * 16u64
-        _ => 8u64
+// Layout and linearity come from Blood's own Type/TypeDeclaration in the
+// codebase. No guessing from the runtime Value's shape.
+pub struct MarrowLayout {
+    pub size: u64
+    pub align: u64
+    pub mode: str
+}
+
+fn marrow_align_up(n: u64, a: u64) -> u64 {
+    if a <= 1u64 { n } else { ((n + a - 1u64) / a) * a }
+}
+
+fn marrow_builtin_layout(b: BuiltinType) -> MarrowLayout {
+    match b {
+        BuiltinType.IntType => MarrowLayout { size: 8u64, align: 8u64, mode: "Copy" }
+        BuiltinType.FloatType => MarrowLayout { size: 8u64, align: 8u64, mode: "Copy" }
+        BuiltinType.BoolType => MarrowLayout { size: 1u64, align: 1u64, mode: "Copy" }
+        BuiltinType.TextType => MarrowLayout { size: 24u64, align: 8u64, mode: "Owned" }
+        BuiltinType.ListType => MarrowLayout { size: 24u64, align: 8u64, mode: "Owned" }
+        BuiltinType.HandlerType => MarrowLayout { size: 16u64, align: 8u64, mode: "Linear(handler)" }
     }
 }
 
-fn marrow_align_of(v: Value) -> u64 {
-    match v {
-        _ => 8u64
+fn marrow_typeref_layout(r: TypeRef, cb: Codebase, depth: u64) -> MarrowLayout {
+    match r {
+        TypeRef.TypeRefBuiltin(b) => marrow_builtin_layout(b)
+        TypeRef.TypeRefVar(_) => MarrowLayout { size: 8u64, align: 8u64, mode: "Param" }
+        TypeRef.TypeCon(name) => marrow_ref_layout(name, cb, depth + 1u64)
     }
 }
 
-fn marrow_mode_of(v: Value) -> str {
-    match v {
-        Value.VInt(_) => "Copy"
-        Value.VText(_) | Value.VFloat(_) => "Owned"
-        Value.VList(_) | Value.VMap(_) | Value.VConstruct { .. } => "Linear(collected)"
-        _ => "Owned"
+fn marrow_ref_layout(r: DefinitionRef, cb: Codebase, depth: u64) -> MarrowLayout {
+    if depth > 8u64 {
+        return MarrowLayout { size: 8u64, align: 8u64, mode: "Recursive" }
     }
+    match cb.lookup(r) {
+        .Some(d) => match d {
+            Definition.TypeDef(decl) => marrow_decl_layout(decl, cb, depth)
+            _ => MarrowLayout { size: 8u64, align: 8u64, mode: "Term" }
+        }
+        .None => MarrowLayout { size: 8u64, align: 8u64, mode: "Unknown" }
+    }
+}
+
+fn marrow_ctors_layout(mode: str, ctors: Vec<Constructor>, cb: Codebase, depth: u64) -> MarrowLayout {
+    let count = ctors.len()
+    let tagged = count > 1u64
+    let tag = if tagged { 8u64 } else { 0u64 }
+    let max_align: u64 = if tagged { 8u64 } else { 1u64 }
+    let max_size: u64 = 0u64
+    let i: u64 = 0
+    while i < count {
+        let args = ctors[i].args.clone()
+        let payload: u64 = 0u64
+        let j: u64 = 0
+        while j < args.len() {
+            let l = marrow_typeref_layout(args[j].clone(), cb, depth + 1u64)
+            payload += marrow_align_up(l.size, l.align)
+            if l.align > max_align { max_align = l.align }
+            j += 1
+        }
+        if payload > max_size { max_size = payload }
+        i += 1
+    }
+    MarrowLayout { size: marrow_align_up(tag + max_size, max_align), align: max_align, mode: mode.clone() }
+}
+
+fn marrow_decl_layout(decl: TypeDeclaration, cb: Codebase, depth: u64) -> MarrowLayout {
+    match decl {
+        TypeDeclaration.Structural { constructors, .. } => marrow_ctors_layout("Structural", constructors, cb, depth)
+        TypeDeclaration.Unique { constructors, .. } => marrow_ctors_layout("Unique(linear)", constructors, cb, depth)
+    }
+}
+
+fn marrow_type_layout_at(t: Type, cb: Codebase, depth: u64) -> MarrowLayout {
+    if depth > 8u64 {
+        return MarrowLayout { size: 8u64, align: 8u64, mode: "Recursive" }
+    }
+    match t {
+        Type.Builtin(b) => marrow_builtin_layout(b)
+        Type.App { name, .. } => marrow_ref_layout(name, cb, depth + 1u64)
+        Type.Fn { .. } => MarrowLayout { size: 16u64, align: 8u64, mode: "Fn" }
+        Type.TypeVar(_) => MarrowLayout { size: 8u64, align: 8u64, mode: "TypeVar" }
+        Type.AbilityVar(_) => MarrowLayout { size: 8u64, align: 8u64, mode: "AbilityVar" }
+    }
+}
+
+pub fn marrow_type_layout(t: Type, cb: Codebase) -> MarrowLayout {
+    marrow_type_layout_at(t, cb, 0u64)
+}
+
+// Blood's linearity: a handler must be consumed once, a function carrying
+// unsatisfied needs is a pending capability obligation, and a Unique type
+// declaration is linear by construction.
+fn marrow_type_is_linear_at(t: Type, cb: Codebase, depth: u64) -> bool {
+    if depth > 8u64 { return false }
+    match t {
+        Type.Builtin(b) => match b {
+            BuiltinType.HandlerType => true
+            _ => false
+        }
+        Type.Fn { reqs, .. } => reqs.abilities.len() > 0u64
+        Type.App { name, args } => {
+            let own = match cb.lookup(name) {
+                .Some(d) => match d {
+                    Definition.TypeDef(decl) => match decl {
+                        TypeDeclaration.Unique { .. } => true
+                        TypeDeclaration.Structural { .. } => false
+                    }
+                    _ => false
+                }
+                .None => false
+            }
+            if own { true } else {
+                let hit = false
+                let i: u64 = 0
+                while i < args.len() && !hit {
+                    if marrow_type_is_linear_at(args[i].clone(), cb, depth + 1u64) { hit = true }
+                    i += 1
+                }
+                hit
+            }
+        }
+        _ => false
+    }
+}
+
+pub fn marrow_type_is_linear(t: Type, cb: Codebase) -> bool {
+    marrow_type_is_linear_at(t, cb, 0u64)
+}
+
+// The compiler's own Type for a name defined in the session.
+pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
+    match state.repl.ctx.names.lookup(name) {
+        .Some(r) => match state.repl.codebase.lookup(r) {
+            .Some(d) => match d {
+                Definition.TermDef { typ, .. } => .Some(typ)
+                _ => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+fn marrow_define_type(state: MarrowState, line: str) -> Option<Type> {
+    let surf = try { parse_surface_expr(line)? } catch { _ => return .None }
+    let form = match as_define(surf) {
+        .Some(f) => f
+        .None => return .None
+    }
+    let elab = try { elaborate_term(form.value.clone(), state.repl.ctx.clone())? } catch { _ => return .None }
+    let t = try { infer_term(elab.term, state.repl.cache.clone())? } catch { _ => return .None }
+    .Some(t)
 }
 
 // :xray / :inspect operate on the real bound value in the live environment.
@@ -278,17 +411,50 @@ fn marrow_resume_with(state: MarrowState, handler: Value) -> MarrowResponse need
 
 // ReplState owns the real binding/undo/codebase state. Marrow adds escrow
 // and suspension around it, so :fork clones the whole state.
-fn marrow_linear_record(state: MarrowState, name: str) -> MarrowResponse {
+fn marrow_escrow_mark(state: MarrowState, name: str) -> MarrowResponse {
     let s = state.clone()
+    if name.is_empty() {
+        return marrow_err(s, "M0301: :linear needs a session binding name")
+    }
     let i: u64 = 0
     while i < s.escrow.len() {
-        if s.escrow[i].name == name && s.escrow[i].consumed_at == 0u64 {
+        if s.escrow[i].name == name {
             return marrow_err(s, "M0301: $name already escrowed at epoch ${s.escrow[i].epoch}")
         }
         i += 1
     }
-    s.escrow.push(MarrowBinding { name: name.clone(), epoch: s.epoch.clone(), consumed_at: 0u64 })
-    marrow_ok(s, "escrowed $name at epoch ${s.epoch}")
+    let defined = false
+    let j: u64 = 0
+    while j < s.repl.defined_names.len() {
+        if s.repl.defined_names[j] == name { defined = true }
+        j += 1
+    }
+    if !defined {
+        return marrow_err(s, "M0301: $name is not a session binding")
+    }
+    s.escrow.push(MarrowBinding { name: name.clone(), epoch: s.epoch.clone(), consumed_at: 0u64, discharged: false })
+    marrow_ok(s, "linear $name (created epoch ${s.epoch})")
+}
+
+fn marrow_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+fn marrow_mentions(line: str, name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || line.len() < n { return false }
+    let limit = line.len() - n
+    let i: u64 = 0
+    while i <= limit {
+        if line[i..i + n] == name {
+            let before_ok = if i == 0u64 { true } else { !marrow_ident_byte(line.byte(i - 1u64)) }
+            let after = i + n
+            let after_ok = if after >= line.len() { true } else { !marrow_ident_byte(line.byte(after)) }
+            if before_ok && after_ok { return true }
+        }
+        i += 1u64
+    }
+    false
 }
 
 pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
@@ -342,6 +508,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             if s.escrow[i].name == arg && s.escrow[i].consumed_at == 0u64 {
                 found = true
                 s.escrow[i].consumed_at = s.epoch.clone()
+                s.escrow[i].discharged = true
             }
             i += 1
         }
@@ -350,15 +517,36 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         }
         return marrow_ok(s, "discharged $arg")
     }
+    if cmd == ":linear" {
+        return marrow_escrow_mark(s, arg.clone())
+    }
     if cmd == ":escrow" {
-        return marrow_ok(s, "escrow=${s.escrow.len()} (M0301 guards double consumption)")
+        let rows = Vec.new<str>()
+        let i: u64 = 0
+        while i < s.escrow.len() {
+            let b = s.escrow[i].clone()
+            let st = if b.consumed_at == 0u64 {
+                "Live"
+            } else if b.discharged {
+                "Discharged(${b.consumed_at})"
+            } else {
+                "Moved(${b.consumed_at})"
+            }
+            rows.push("${b.name} ${st} created=${b.epoch}")
+            i += 1
+        }
+        if rows.is_empty() {
+            return marrow_ok(s, "escrow empty")
+        }
+        return marrow_ok(s, std.text.join(rows, "\n"))
     }
     if cmd == ":xray" || cmd == ":inspect" {
         let name = marrow_first_word(arg.clone())
-        if marrow_bound_value(s.clone(), name.clone()) is .Some(v) {
-            let line1 = "$name size=${marrow_size_of(v.clone())} align=${marrow_align_of(v.clone())} mode=${marrow_mode_of(v.clone())}"
-            let line2 = "  +0 ${cmd}: ${marrow_inspect(v, 2)}"
-            return marrow_ok(s, "$line1\n$line2")
+        if marrow_named_type(s.clone(), name.clone()) is .Some(nt) {
+            let l = marrow_type_layout(nt.clone(), s.repl.codebase.clone())
+            let lin = marrow_type_is_linear(nt.clone(), s.repl.codebase.clone())
+            let ty = pretty_print(nt)
+            return marrow_ok(s, "$name : $ty\n  size=${l.size} align=${l.align} mode=${l.mode} linear=${lin}")
         }
         let surf = try {
             parse_surface_expr(arg.clone())?
@@ -366,23 +554,41 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             ParseError { message, span } => return marrow_err(s, parse_error_text(message, span))
         }
         let elab = try {
-            elaborate_term(surf, default_host_eval_ctx())?
+            elaborate_term(surf, s.repl.ctx.clone())?
         } catch {
             e => return marrow_err(s, "elaborate error: ${describe(e)}")
         }
-        let _ = try {
-            infer_term(elab.term.clone(), default_type_cache())?
+        let t = try {
+            infer_term(elab.term.clone(), s.repl.cache.clone())?
         } catch {
             e => return marrow_err(s, "type error: ${describe_inference_error(e)}")
         }
+        let l = marrow_type_layout(t.clone(), s.repl.codebase.clone())
+        let lin = marrow_type_is_linear(t.clone(), s.repl.codebase.clone())
+        let ty = pretty_print(t)
         let v = try {
-            eval_term_host(elab.term, empty_env(), empty_codebase())?
+            eval_term_host(elab.term, empty_env(), s.repl.codebase.clone())?
         } catch {
             EvalError { message } => return marrow_err(s, "eval error: $message")
         }
-        let line1 = "expr size=${marrow_size_of(v.clone())} align=${marrow_align_of(v.clone())} mode=${marrow_mode_of(v.clone())}"
+        let line1 = "expr : $ty size=${l.size} align=${l.align} mode=${l.mode} linear=${lin}"
         let line2 = "  +0 ${cmd}: ${marrow_inspect(v, 2)}"
         return marrow_ok(s, "$line1\n$line2")
+    }
+
+    // A live linear binding is consumed exactly once, by the turn that
+    // mentions it. Mentioning a consumed one again is M0301 citing both epochs.
+    let pending = Vec.new<u64>()
+    let bi: u64 = 0
+    while bi < s.escrow.len() {
+        let b = s.escrow[bi].clone()
+        if b.consumed_at == 0u64 && marrow_mentions(line.clone(), b.name.clone()) {
+            pending.push(bi)
+        }
+        if b.consumed_at > 0u64 && marrow_mentions(line.clone(), b.name.clone()) {
+            return marrow_err(s, "M0301: ${b.name} already consumed at epoch ${b.consumed_at} (created epoch ${b.epoch})")
+        }
+        bi += 1u64
     }
 
     // Real REPL evaluation: parse -> elaborate -> infer -> evaluate.
@@ -401,9 +607,17 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     if outcome.quit {
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: outcome.output.clone(), err: "", quit: true }
     }
-    if outcome.kind == "def" || outcome.kind == "define" {
-        let w = marrow_defined_name(line.clone())
-        return marrow_linear_record(s, w)
+    if pending.len() > 0u64 {
+        let names = Vec.new<str>()
+        let pi: u64 = 0
+        while pi < pending.len() {
+            let idx = pending[pi]
+            s.escrow[idx].consumed_at = s.epoch.clone()
+            names.push(s.escrow[idx].name.clone())
+            pi += 1u64
+        }
+        let joined = std.text.join(names, ", ")
+        return marrow_ok(s, "${outcome.output.clone()} (consumed ${joined})")
     }
     marrow_ok(s, outcome.output.clone())
 }
@@ -446,7 +660,8 @@ test "marrow runs on the real ReplState and reports escrow and xray" {
         let r2 = marrow_turn(new_marrow(), ":xray (list 1 2)")
         assert r2.ok
         assert r2.output.contains("List[Int(1), Int(2)]")
-        assert r2.output.contains("size=40")
+        assert r2.output.contains("size=24")
+        assert r2.output.contains("mode=Owned")
     }
 }
 
@@ -455,15 +670,25 @@ test "M0301 blocks :quit and :reset while escrow holds a live binding" {
         let s0 = new_marrow()
         let r1 = marrow_turn(s0, "(define tok 1)")
         assert r1.ok
-        assert r1.prompt.contains("[linear: 1]")
-        let s1 = r1.state
+        let m = marrow_turn(r1.state.clone(), ":linear tok")
+        assert m.ok
+        assert m.prompt.contains("[linear: 1]")
+        let s1 = m.state.clone()
+        let use = marrow_turn(s1.clone(), "(+ tok 1)")
+        assert use.ok
+        assert use.output.contains("consumed tok")
+        assert use.prompt == "marrow> "
+        let again = marrow_turn(use.state.clone(), "(+ tok 1)")
+        assert !again.ok
+        assert again.err.contains("M0301")
+        assert again.err.contains("already consumed")
         let s2 = marrow_turn(s1.clone(), ":quit")
         assert !s2.ok
         assert s2.err.contains("M0301")
         let s3 = marrow_turn(s1.clone(), ":reset")
         assert !s3.ok
         assert s3.err.contains("M0301")
-        let r4 = marrow_turn(s1, ":discharge tok")
+        let r4 = marrow_turn(s1.clone(), ":discharge tok")
         assert r4.ok
         assert r4.prompt == "marrow> "
         let r5 = marrow_turn(r4.state, ":quit")
