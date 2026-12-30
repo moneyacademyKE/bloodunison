@@ -17,8 +17,9 @@
   a whole module can be formatted without shell argument-length limits. The corpus
   test `format --file is a fixed point over every .blood file in the package`
   calls `format_corpus_idempotence(".")` and fails on the first non-idempotent
-  file, so reverting the document formatter reddens the suite. Release metadata
-  for v0.2.8 is not yet cut; this entry names the contract for the next release.
+  file, so reverting the document formatter reddens the suite. v0.2.8 cuts the
+  matching release metadata across `main.blood`, `package.blood`, README, and the
+  site sources, with the 1,183,864-byte darwin-arm64 binary attached to the tag.
 
 ## v0.2.7 - 2026-12-29
 

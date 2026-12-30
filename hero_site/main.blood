@@ -72,7 +72,7 @@ priv fn draw_row(mut v: ui.View<Msg>, key: str, left: str, mid: str, right: str,
 
 priv fn draw_case_tab(s: Model, mut v: ui.View<Msg>, t: hero.theme.Theme) {
     let thesis = match s.highlight % 3u64 {
-        0u64 => "Zero-dependency native execution: 1,139 KB arm64 binary with sub-5ms startup — no BEAM VM, no Haskell runtime, no SQLite sidecar."
+        0u64 => "Zero-dependency native execution: 1,156 KB arm64 binary with sub-5ms startup — no BEAM VM, no Haskell runtime, no SQLite sidecar."
         1u64 => "Built for agents, not just compilers: trust policies, signers, turnstile admission checks, sandbox policy, and cryptographic evidence live in the kernel."
         _ => "100% Bankai parity delivered in Blood: BM25 ranking, LLM wire/budget/controls, metrics, TOML config, LSP diagnostics, and JSON-RPC 2.0 MCP stdio."
     }
@@ -83,9 +83,9 @@ priv fn draw_case_tab(s: Model, mut v: ui.View<Msg>, t: hero.theme.Theme) {
     }
     v.col("tab-case", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
         v.row("stats", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-            draw_stat_card(mut v, "s1", "1,139 KB", "Native arm64 Binary", "vs Erlang/OTP or Haskell ucm", 0.96, t)
-            draw_stat_card(mut v, "s2", "72 modules", "35,156 LOC in Blood", "Flat namespace, modular seams", 1.0, t)
-            draw_stat_card(mut v, "s3", "543 / 543", "Verified Test Suite", "0 failed · 0 skipped · 0 refused", 1.0, t)
+            draw_stat_card(mut v, "s1", "1,156 KB", "Native arm64 Binary", "vs Erlang/OTP or Haskell ucm", 0.96, t)
+            draw_stat_card(mut v, "s2", "72 modules", "36,078 LOC in Blood", "Flat namespace, modular seams", 1.0, t)
+            draw_stat_card(mut v, "s3", "544 / 544", "Verified Test Suite", "0 failed · 0 skipped · 0 refused", 1.0, t)
             draw_stat_card(mut v, "s4", "0 deps", "Pure Blood Stdlib", "Zero C sources, zero npm", 1.0, t)
         }
         hero.card(mut v, "case-card", t, hero.Card { padding: 18.0, gap: 10.0 }) { mut v =>
@@ -128,8 +128,8 @@ priv fn draw_arch_tab(s: Model, mut v: ui.View<Msg>, t: hero.theme.Theme) {
 
 priv fn draw_gap_tab(mut v: ui.View<Msg>, t: hero.theme.Theme) {
     v.col("tab-gap", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        draw_row(mut v, "gh", "Dimension", "bloodunison (v0.2.7)", "gleamunison  |  Unison 1.0", t, true)
-        draw_row(mut v, "g1", "Binary / Startup", "1,139 KB arm64, <5ms native", "BEAM VM boot  |  Haskell ucm + SQLite", t, false)
+        draw_row(mut v, "gh", "Dimension", "bloodunison (v0.2.8)", "gleamunison  |  Unison 1.0", t, true)
+        draw_row(mut v, "g1", "Binary / Startup", "1,156 KB arm64, <5ms native", "BEAM VM boot  |  Haskell ucm + SQLite", t, false)
         draw_row(mut v, "g2", "Content-Addressed", "Yes (immutable refs/patches)", "Yes  |  Yes (reference impl)", t, false)
         draw_row(mut v, "g3", "Trust / Evidence", "Built-in kernel + turnstile", "Built-in  |  Abilities only", t, false)
         draw_row(mut v, "g4", "Agent / MCP / LSP", "Built-in stdio MCP & LSP", "Built-in  |  External tooling", t, false)
@@ -153,7 +153,7 @@ priv fn draw_cli_tab(mut v: ui.View<Msg>, t: hero.theme.Theme) {
             v.row("cli-actions", ui.Box { gap: 10.0 }) { mut v =>
                 hero.button(mut v, "btn-install", "Open Install Guide", t, hero.Button { variant: .Primary, icon: .Some(.Download) }, Msg.OpenInstall)
                 hero.button(mut v, "btn-copy", "Copy Build Command", t, hero.Button { variant: .Secondary, icon: .Some(.Copy) }, Msg.CopyNotice)
-                hero.kbd(mut v, "k-hint", "v0.2.7", t)
+                hero.kbd(mut v, "k-hint", "v0.2.8", t)
             }
         }
     }
@@ -170,16 +170,16 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                             hero.hero_icon(mut v, "logo", .Cpu, 22.0, t.accent, "bloodunison")
                             let ts = heading_st(mut v, t, 20.0)
                             v.text("brand-t", "bloodunison", ts)
-                            hero.chip(mut v, "vchip", "v0.2.7", t, hero.Chip { color: .Accent, size: .Sm })
+                            hero.chip(mut v, "vchip", "v0.2.8", t, hero.Chip { color: .Accent, size: .Sm })
                             hero.chip(mut v, "bchip", "BloodHeroUI", t, hero.Chip { color: .Success, size: .Sm })
                         }
                         v.row("toggles", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                             hero.switch(mut v, "theme-sw", if s.dark { "Dark" } else { "Light" }, s.dark, t, hero.Choice { size: .Sm }, Msg.ToggleTheme)
-                            hero.button(mut v, "top-dl", "Install v0.2.7", t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Download) }, Msg.OpenInstall)
+                            hero.button(mut v, "top-dl", "Install v0.2.8", t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Download) }, Msg.OpenInstall)
                         }
                     }
                     let sub = muted_st(mut v, t, 14.0)
-                    v.text_box("subtitle", "Content-addressed functional runtime, trust/evidence kernel & agent/MCP surface — 1,139 KB native arm64, zero external deps.", .Fill, .Hug, sub)
+                    v.text_box("subtitle", "Content-addressed functional runtime, trust/evidence kernel & agent/MCP surface — 1,156 KB native arm64, zero external deps.", .Fill, .Hug, sub)
                     hero.tabs(mut v, "tabs", [
                         hero.Item { key: "case", label: "Case & Metrics" }
                         hero.Item { key: "arch", label: "Architecture" }
@@ -198,18 +198,18 @@ priv fn draw(s: Model, mut v: ui.View<Msg>) {
                         v.text("ftr-l", "Built with Blood v0.0.23 + BloodHeroUI v0.1.6  ·  github.com/moneyacademyKE/bloodunison", fs)
                         v.row("ftr-badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                             hero.progress_circle(mut v, "test-ring", "Tests", 1.0, t, hero.ProgressCircle { size: 22.0, thickness: 3.0, color: .Success })
-                            v.text("ftr-r", "543/543 passing", fs)
+                            v.text("ftr-r", "544/544 passing", fs)
                         }
                     }
                 }
             }
         }
         if s.install_open {
-            hero.modal(mut v, "install-modal", "Install bloodunison v0.2.7", t, hero.Panel { width: 520.0, header_icon: .Some(.Download) }, Msg.CloseInstall) { mut v =>
+            hero.modal(mut v, "install-modal", "Install bloodunison v0.2.8", t, hero.Panel { width: 520.0, header_icon: .Some(.Download) }, Msg.CloseInstall) { mut v =>
                 let ms = muted_st(mut v, t, 12.0)
                 v.col("mbody", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                    v.text("m1", "Download binary: github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.7", ms)
-                    v.text("m2", "Asset: bloodunison-v0.2.7-darwin-arm64 (1,139 KB Mach-O arm64)", ms)
+                    v.text("m1", "Download binary: github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.8", ms)
+                    v.text("m2", "Asset: bloodunison-v0.2.8-darwin-arm64 (1,156 KB Mach-O arm64)", ms)
                     v.text("m3", "Build from source: blood check && blood test && blood build bloodunison.main", ms)
                     v.row("mbtns", ui.Box { gap: 8.0 }) { mut v =>
                         hero.button(mut v, "mcopy", "Copy Command", t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Copy) }, Msg.CopyNotice)

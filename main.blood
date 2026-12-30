@@ -23,7 +23,7 @@ priv fn err_v(text: str) -> Verdict {
 }
 
 priv fn bu_version() -> str {
-    "0.2.7"
+    "0.2.8"
 }
 
 priv fn cli_verbs() -> str {
