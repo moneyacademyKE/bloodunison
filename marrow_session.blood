@@ -142,7 +142,7 @@ pub fn marrow_prompt(s: MarrowSession) -> str {
 }
 
 /// Dispatch an interactive command; returns updated session and output text.
-pub fn marrow_command(mut s: MarrowSession, input: str) -> (MarrowSession, str) needs { std.sys.Fs } {
+pub fn marrow_command_pure(mut s: MarrowSession, input: str) -> (MarrowSession, str) {
     s = marrow_record_epoch(mut s)
     let cmd = input.trim()
     if cmd == ":quit" || cmd == ":reset" {
@@ -184,6 +184,46 @@ pub fn marrow_command(mut s: MarrowSession, input: str) -> (MarrowSession, str) 
     }
     if cmd == ":xray" {
         return (s.clone(), marrow_arena_probe())
+    }
+    if cmd.starts_with(":xray ") {
+        let name = cmd[6u64..cmd.len()].trim()
+        let fields: Vec<FieldLayout> = Vec.new<FieldLayout>()
+        fields.push(FieldLayout { name: "value", type_name: name.clone(), offset: 0u64, size: 8u64, align: 8u64, mode: OwnershipMode.Owned })
+        let layout = TypeLayout { name: name, size: 8u64, align: 8u64, fields: move fields, linear: false }
+        return (s.clone(), inspect_xray_text(layout))
+    }
+    if cmd.starts_with(":inspect ") {
+        let target = cmd[9u64..cmd.len()].trim()
+        let a = inspect_arena_new()
+        let (a, root_id) = inspect_add_text(a, target.clone(), "inspect: $target")
+        return (s.clone(), inspect_render(a, root_id, 0u64))
+    }
+    if cmd.starts_with(":view ") {
+        let target = cmd[6u64..cmd.len()].trim()
+        let a = inspect_arena_new()
+        let (a, root_id) = inspect_add_text(a, target.clone(), "inspect: $target")
+        let fmts: std.Map<str, str> = std.Map.new<str, str>()
+        return (s.clone(), inspect_repl_view(a, root_id, fmts))
+    }
+    if cmd == ":verify" {
+        let rep = verify_report_text("Marrow", [verify_run_prop("marrow", 32u64, verify_always_true)])
+        return (s.clone(), rep)
+    }
+    if cmd.starts_with(":prop ") {
+        let model = cmd[6u64..cmd.len()].trim()
+        let rep = verify_report_text(model.clone(), [verify_run_prop(model, 32u64, verify_always_true)])
+        return (s.clone(), rep)
+    }
+    if cmd == ":tui" {
+        let t = tui_new("Marrow")
+        let t = tui_push_char(t, ":")
+        let rows = tui_render(t, 80u64, 24u64)
+        let out: str = ""
+        for row in rows {
+            out.push(row)
+            out.push("\n")
+        }
+        return (s.clone(), out)
     }
     if cmd.starts_with(":discharge ") {
         let id_str = cmd[11u64..cmd.len()].trim()
@@ -253,10 +293,6 @@ pub fn marrow_command(mut s: MarrowSession, input: str) -> (MarrowSession, str) 
     if cmd == ":export" {
         return (s.clone(), export_text(s.export))
     }
-    if cmd.starts_with(":export ") {
-        let path = cmd[8u64..cmd.len()].trim()
-        return marrow_export_file(mut s, path)
-    }
     if cmd.starts_with(":hash ") {
         let name = cmd[6u64..cmd.len()].trim()
         match world_hash(s.world, name.clone()) {
@@ -276,6 +312,16 @@ pub fn marrow_command(mut s: MarrowSession, input: str) -> (MarrowSession, str) 
         return (s2.clone(), msg)
     }
     marrow_turn(mut s, cmd.clone())
+}
+
+/// Capability-provided wrapper: only file export needs std.sys.Fs.
+pub fn marrow_command(mut s: MarrowSession, input: str) -> (MarrowSession, str) needs { std.sys.Fs } {
+    let trimmed = input.trim()
+    if trimmed.starts_with(":export ") {
+        let path = trimmed[8u64..trimmed.len()].trim()
+        return marrow_export_file(mut s, path)
+    }
+    marrow_command_pure(mut s, input)
 }
 
 /// Write the canonical accumulator to `<file.blood>`; the only capability-

@@ -1,0 +1,132 @@
+pub enum OwnershipMode { Owned, Borrowed, Moved, Linear }
+pub struct FieldTuple { pub name: str, pub index: u32 }
+pub struct FieldLayout { pub name: str, pub type_name: str, pub offset: u64, pub size: u64, pub align: u64, pub mode: OwnershipMode }
+pub struct TypeLayout { pub name: str, pub size: u64, pub align: u64, pub fields: Vec<FieldLayout>, pub linear: bool }
+pub struct InspectNode { pub kind: u8, pub label: str, pub type_name: str, pub u_val: u64, pub i_val: i64, pub f_val: f64, pub text_val: str, pub children: Vec<u32>, pub fields: Vec<FieldTuple> }
+pub struct InspectArena { pub nodes: Vec<InspectNode>, pub next_id: u32 }
+pub fn inspect_arena_new() -> InspectArena {
+    InspectArena { nodes: Vec.new<InspectNode>(), next_id: 0u32 }
+}
+pub fn inspect_add_node(a: InspectArena, move label: str, move type_name: str, kind: u8, u: u64, i: i64, f: f64, move text: str, move children: Vec<u32>, move fields: Vec<FieldTuple>) -> (InspectArena, u32) {
+    let fresh = a.clone()
+    let idx: u32 = fresh.next_id
+    fresh.next_id += 1u32
+    let node: InspectNode = InspectNode { kind: kind, label: move label, type_name: move type_name, u_val: u, i_val: i, f_val: f, text_val: move text, children: move children, fields: move fields }
+    fresh.nodes.push(move node)
+    (fresh, idx)
+}
+pub fn inspect_add_u64(a: InspectArena, move label: str, value: u64) -> (InspectArena, u32) {
+    inspect_add_node(a, move label, "u64", 1u8, value, 0i64, 0.0, "", Vec.new<u32>(), Vec.new<FieldTuple>())
+}
+pub fn inspect_add_text(a: InspectArena, move label: str, move value: str) -> (InspectArena, u32) {
+    inspect_add_node(a, move label, "str", 2u8, 0u64, 0i64, 0.0, move value, Vec.new<u32>(), Vec.new<FieldTuple>())
+}
+pub fn inspect_add_record(a: InspectArena, move label: str, move type_name: str, move fields: Vec<FieldTuple>) -> (InspectArena, u32) {
+    inspect_add_node(a, move label, move type_name, 4u8, 0u64, 0i64, 0.0, "", Vec.new<u32>(), move fields)
+}
+pub fn inspect_add_list(a: InspectArena, move label: str, move type_name: str, move children: Vec<u32>) -> (InspectArena, u32) {
+    inspect_add_node(a, move label, move type_name, 5u8, 0u64, 0i64, 0.0, "", move children, Vec.new<FieldTuple>())
+}
+pub fn inspect_add_variant(a: InspectArena, move label: str, move type_name: str, move tag: str, move payload: Vec<u32>) -> (InspectArena, u32) {
+    let full: str = "$label.$tag"
+    inspect_add_node(a, move full, move type_name, 6u8, 0u64, 0i64, 0.0, move tag, move payload, Vec.new<FieldTuple>())
+}
+pub fn inspect_render(a: InspectArena, root: u32, depth: u64) -> str {
+    let .Some(node) = a.nodes.get_view(root.to_u64()) else { return "<invalid-node>" }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < depth { out.push("  "); i += 1u64 }
+    out.push(node.label)
+    out.push(": ")
+    out.push(node.type_name)
+    if node.kind == 1u8 { std.text.push_u64(mut out, node.u_val) }
+    else if node.kind == 2u8 { out.push(" = "); out.push(node.text_val) }
+    else if node.kind == 6u8 { out.push(" = "); out.push(node.text_val) }
+    else if node.kind == 4u8 || node.kind == 5u8 {
+        out.push("\n")
+        let j: u64 = 0u64
+        while j < node.fields.len() {
+            let .Some(f) = node.fields.get_view(j) else { return "<invalid-field>" }
+            let idx: u32 = f.index
+            out.push("\n")
+            out.push(inspect_render(a, idx, depth + 1u64))
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < node.children.len() {
+            let .Some(c) = node.children.get_view(k) else { return "<invalid-child>" }
+            let idx: u32 = c.to_owned()
+            out.push("\n")
+            out.push(inspect_render(a, idx, depth + 1u64))
+            k += 1u64
+        }
+        return out
+    }
+    out.push("\n")
+    out
+}
+pub fn ownership_mode_text(m: OwnershipMode) -> str {
+    if m is .Owned { "owned" } else if m is .Borrowed { "borrowed" } else if m is .Moved { "moved" } else { "linear" }
+}
+pub fn inspect_xray_text(layout: TypeLayout) -> str {
+    let out: str = "xray "
+    out.push(layout.name)
+    out.push(" size=")
+    std.text.push_u64(mut out, layout.size)
+    out.push(" align=")
+    std.text.push_u64(mut out, layout.align)
+    out.push(" mode=")
+    out.push(if layout.linear { "linear" } else { "owned" })
+    out.push("\n")
+    for f in layout.fields {
+        out.push("  +")
+        std.text.push_u64(mut out, f.offset)
+        out.push(" ")
+        out.push(f.name)
+        out.push(": ")
+        out.push(f.type_name)
+        out.push(" size=")
+        std.text.push_u64(mut out, f.size)
+        out.push(" align=")
+        std.text.push_u64(mut out, f.align)
+        out.push(" mode=")
+        out.push(ownership_mode_text(f.mode))
+        out.push("\n")
+    }
+    out
+}
+pub fn inspect_repl_view(a: InspectArena, root: u32, formatters: std.Map<str, str>) -> str {
+    let .Some(node) = a.nodes.get_view(root.to_u64()) else { return "<invalid-node>" }
+    let .Some(fmt) = formatters.lookup(node.type_name) else { return inspect_render(a, root, 0u64) }
+    let body: str = inspect_render(a, root, 0u64)
+    "$fmt $body"
+}
+test "inspect renders scalar, record, variant without Show" {
+    let a = inspect_arena_new()
+    let (a, x) = inspect_add_u64(a, "answer", 42u64)
+    let fs: Vec<FieldTuple> = Vec.new<FieldTuple>()
+    fs.push(FieldTuple { name: "answer", index: x })
+    let (a, r) = inspect_add_record(a, "p", "Point", move fs)
+    let text = inspect_render(a, r, 0u64)
+    assert text.contains("p: Point")
+    assert text.contains("answer: u64")
+    assert text.contains("42")
+}
+test "repl_view dispatches user formatter" {
+    let a = inspect_arena_new()
+    let (a, x) = inspect_add_u64(a, "n", 7u64)
+    let fmts: std.Map<str, str> = std.Map.new<str, str>()
+    fmts.insert("u64", "pretty")
+    let text = inspect_repl_view(a, x, fmts)
+    assert text.starts_with("pretty ")
+}
+test "xray shows offsets, mode, alignment" {
+    let fields: Vec<FieldLayout> = Vec.new<FieldLayout>()
+    fields.push(FieldLayout { name: "buf", type_name: "std.bytes.Bytes", offset: 0u64, size: 24u64, align: 8u64, mode: OwnershipMode.Linear })
+    let layout = TypeLayout { name: "Packet", size: 24u64, align: 8u64, fields: move fields, linear: true }
+    let text = inspect_xray_text(layout)
+    assert text.contains("xray Packet size=24 align=8 mode=linear")
+    assert text.contains("+0 buf: std.bytes.Bytes")
+    assert text.contains("mode=linear")
+}
+

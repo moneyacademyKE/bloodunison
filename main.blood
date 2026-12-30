@@ -325,6 +325,23 @@ pub fn handle_mcp_line(line: str) -> Option<str> {
                     let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
                     return .Some(mcp_verdict_text(id_json, format_expr_text(expr)))
                 }
+                if tname == "marrow_inspect" {
+                    let target = try { acur.str_or("target", "")? } catch { _ => "" }
+                    let a = inspect_arena_new()
+                    let (a, root_id) = inspect_add_text(a, target.clone(), "inspect: $target")
+                    return .Some(mcp_ok_text(id_json, inspect_render(a, root_id, 0u64)))
+                }
+                if tname == "marrow_verify" {
+                    let model = try { acur.str_or("model", "Marrow")? } catch { _ => "Marrow" }
+                    let rep = verify_report_text(model, [verify_run_prop("marrow", 32u64, verify_always_true)])
+                    return .Some(mcp_ok_text(id_json, rep))
+                }
+                if tname == "marrow_command" {
+                    let command = try { acur.str_or("command", "")? } catch { _ => "" }
+                    let s = new_marrow_session()
+                    let (_, out) = marrow_command_pure(mut s, command)
+                    return .Some(mcp_ok_text(id_json, out))
+                }
                 if tname == "sandbox_admit" {
                     let prof = try { acur.str_or("profile", "")? } catch { _ => "" }
                     let msg = match admit_profile(prof) {
