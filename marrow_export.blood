@@ -1,0 +1,44 @@
+namespace bloodunison
+
+/// Pillar 5: canonical export. Every emitted line is zero-import,
+/// explicitly typed anomalyco/blood with no forbidden constructs.
+pub struct MarrowExport {
+    pub world_age: u64
+    pub lines: Vec<str>
+}
+
+pub fn new_marrow_export(age: u64) -> MarrowExport {
+    MarrowExport { world_age: age, lines: Vec.new<str>() }
+}
+
+pub fn export_append(mut e: MarrowExport, line: str) -> MarrowExport {
+    e.lines.push(line.clone())
+    e.clone()
+}
+
+pub fn export_text(e: MarrowExport) -> str {
+    let out = "// marrow canonical export world_age=${e.world_age}\n"
+    let i: u64 = 0u64
+    while i < e.lines.len() {
+        out = "${out}${e.lines[i]}\n"
+        i += 1u64
+    }
+    out
+}
+
+pub fn export_is_canonical(src: str) -> bool {
+    !(src.contains("std.Unsafe")
+        || src.contains("use ")
+        || src.contains("import ")
+        || src.contains("println_str")
+        || src.contains("deep handler")
+        || src.contains("resume(")
+        || src.contains("bridge \"C\""))
+}
+
+test "canonical export rejects forbidden constructs" {
+    assert export_is_canonical("pub fn f() -> u64 { 42u64 }")
+    assert !export_is_canonical("use std.Unsafe")
+    let e = export_append(mut new_marrow_export(3u64), "pub fn f() -> u64 { 42u64 }")
+    assert export_text(e).starts_with("// marrow canonical export world_age=3")
+}

@@ -1,0 +1,178 @@
+namespace bloodunison
+
+/// Pillar 2: linear resource escrow. Top-level linear bindings move into an
+/// EscrowTable; double consumption raises M0301 citing creation and
+/// consumption epochs, and :quit/:reset require explicit discharge.
+pub const MARROW_M0301: str = "M0301"
+pub const ESCROW_LIVE: u32 = 0u32
+pub const ESCROW_MOVED: u32 = 1u32
+pub const ESCROW_DISCHARGED: u32 = 2u32
+
+@derive(Eq)
+pub struct MarrowSpan {
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Eq)
+pub enum EscrowState {
+    Live { created_epoch: u64 }
+    Moved { created_epoch: u64, consumed_epoch: u64, at: MarrowSpan }
+    Discharged { created_epoch: u64, epoch: u64 }
+}
+
+@derive(Eq)
+pub struct EscrowEntry {
+    pub id: u32
+    pub name: str
+    pub state: EscrowState
+}
+
+@derive(Eq)
+pub struct EscrowTable {
+    pub epoch: u64
+    pub next_id: u32
+    pub entries: Vec<EscrowEntry>
+}
+
+@derive(Eq)
+pub enum EscrowOutcome {
+    Ok { id: u32 }
+    M0301 { id: u32, diagnostic: str }
+    NotFound { id: u32 }
+}
+
+pub fn new_escrow_table() -> EscrowTable {
+    EscrowTable { epoch: 0u64, next_id: 1u32, entries: Vec.new<EscrowEntry>() }
+}
+
+pub fn escrow_state_tag(state: EscrowState) -> u32 {
+    match state {
+        EscrowState.Live { .. } => ESCROW_LIVE
+        EscrowState.Moved { .. } => ESCROW_MOVED
+        EscrowState.Discharged { .. } => ESCROW_DISCHARGED
+    }
+}
+
+pub fn escrow_entry_index(t: EscrowTable, id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Insert a newly created top-level linear binding into escrow.
+pub fn escrow_insert(mut t: EscrowTable, name: str) -> (EscrowTable, u32) {
+    let id = t.next_id
+    t.next_id += 1u32
+    t.entries.push(EscrowEntry {
+        id: id
+        name: name.clone()
+        state: EscrowState.Live { created_epoch: t.epoch }
+    })
+    (t.clone(), id)
+}
+
+/// Consume a linear binding exactly once. A second consumption cites both
+/// creation and consumption epochs in diagnostic M0301.
+pub fn escrow_consume(mut t: EscrowTable, id: u32, span: MarrowSpan) -> (EscrowTable, EscrowOutcome) {
+    let idx = match escrow_entry_index(t, id) {
+        .Some(i) => i
+        .None => return (t.clone(), EscrowOutcome.NotFound { id: id })
+    }
+    let entry = t.entries[idx]
+    let tag = escrow_state_tag(entry.state)
+    if tag == ESCROW_LIVE {
+        let created = match entry.state {
+            EscrowState.Live { created_epoch } => created_epoch
+            _ => 0u64
+        }
+        t.entries[idx].state = EscrowState.Moved {
+            created_epoch: created
+            consumed_epoch: t.epoch
+            at: span.clone()
+        }
+        return (t.clone(), EscrowOutcome.Ok { id: id })
+    }
+    let created2 = match entry.state {
+        EscrowState.Live { created_epoch } => created_epoch
+        EscrowState.Moved { created_epoch, .. } => created_epoch
+        EscrowState.Discharged { created_epoch, .. } => created_epoch
+    }
+    let consumed = match entry.state {
+        EscrowState.Moved { consumed_epoch, .. } => consumed_epoch
+        EscrowState.Discharged { epoch, .. } => epoch
+        EscrowState.Live { .. } => 0u64
+    }
+    let diag = "${MARROW_M0301}: linear '${entry.name}' (#${id}) created at epoch #${created2} already consumed at epoch #${consumed}; double consumption rejected"
+    (t.clone(), EscrowOutcome.M0301 { id: id, diagnostic: diag })
+}
+
+pub fn escrow_discharge(mut t: EscrowTable, id: u32) -> (EscrowTable, EscrowOutcome) {
+    let idx = match escrow_entry_index(t, id) {
+        .Some(i) => i
+        .None => return (t.clone(), EscrowOutcome.NotFound { id: id })
+    }
+    let entry = t.entries[idx]
+    if escrow_state_tag(entry.state) != ESCROW_LIVE {
+        return escrow_consume(mut t, id, MarrowSpan { start: 0u32, end: 0u32 })
+    }
+    let created = match entry.state {
+        EscrowState.Live { created_epoch } => created_epoch
+        _ => 0u64
+    }
+    t.entries[idx].state = EscrowState.Discharged { created_epoch: created, epoch: t.epoch }
+    (t.clone(), EscrowOutcome.Ok { id: id })
+}
+
+pub fn escrow_live_count(t: EscrowTable) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if escrow_state_tag(t.entries[i].state) == ESCROW_LIVE {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+pub fn escrow_can_quit(t: EscrowTable) -> bool {
+    escrow_live_count(t) == 0u64
+}
+
+pub fn escrow_prompt_badge(t: EscrowTable) -> str {
+    let n = escrow_live_count(t)
+    if n == 0u64 { "" } else { "[linear: ${n}]" }
+}
+
+test "linear double consumption reports M0301 with epochs" {
+    let t0 = new_escrow_table()
+    let (t1, id) = escrow_insert(mut t0, "handle")
+    let (t2, first) = escrow_consume(mut t1, id, MarrowSpan { start: 1u32, end: 4u32 })
+    assert first is EscrowOutcome.Ok { .. }
+    let (t3, second) = escrow_consume(mut t2, id, MarrowSpan { start: 5u32, end: 8u32 })
+    match second {
+        EscrowOutcome.M0301 { diagnostic, .. } => {
+            assert diagnostic.starts_with("M0301:")
+            assert diagnostic.contains("epoch #0")
+        }
+        _ => assert false
+    }
+    assert escrow_can_quit(t3)
+}
+
+test "escrow blocks quit until explicit discharge" {
+    let t0 = new_escrow_table()
+    let (t1, id) = escrow_insert(mut t0, "fd")
+    assert !escrow_can_quit(t1)
+    assert escrow_prompt_badge(t1) == "[linear: 1]"
+    let (t2, res) = escrow_discharge(mut t1, id)
+    assert res is EscrowOutcome.Ok { .. }
+    assert escrow_can_quit(t2)
+    assert escrow_prompt_badge(t2) == ""
+}

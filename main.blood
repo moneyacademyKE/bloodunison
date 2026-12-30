@@ -27,11 +27,11 @@ priv fn bu_version() -> str {
 }
 
 priv fn cli_verbs() -> str {
-    "eval|type|hash|format|repl|mcp|version"
+    "eval|type|hash|format|repl|marrow|mcp|version"
 }
 
 priv fn cli_usage() -> str {
-    "bloodunison ${bu_version()} - usage: bloodunison <eval|type|hash|format> '<expr>' | bloodunison <repl|mcp> | grammar: prefix S-expressions ((+ 2 3)) plus infix sugar (2 + 3, json.encode 1; * and / bind tighter, left-associative, dotted names fold to the hyphenated ones) | exit status: 0 accepted, 1 failed, 2 stdout write failed"
+    "bloodunison ${bu_version()} - usage: bloodunison <eval|type|hash|format> '<expr>' | bloodunison <repl|marrow|mcp> | grammar: prefix S-expressions ((+ 2 3)) plus infix sugar (2 + 3, json.encode 1; * and / bind tighter, left-associative, dotted names fold to the hyphenated ones) | exit status: 0 accepted, 1 failed, 2 stdout write failed"
 }
 
 pub fn eval_expr_host_text(expr: str) -> Verdict needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -390,6 +390,45 @@ priv fn emit_repl_bad_tag(inp: ReplInput) needs { std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out(out_bytes.view_of())?
 }
 
+/// Interactive Marrow loop: prompt, dispatch through the five pillars, emit
+/// the living prompt (including [linear: N] and needs[S]>), and echo output.
+priv fn run_marrow_stdio() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let session = new_marrow_session()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let carry = ""
+    let done = false
+    while !done {
+        let prompt = std.bytes.of_str(marrow_prompt(session))
+        std.sys.Stdio.write_out(prompt.view_of())?
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf, 4096)?
+        if n == 0 {
+            done = true
+        } else {
+            let combined = "$carry${buf.to_str()?}"
+            let lines = combined.lines()
+            let ends_nl = combined.ends_with("\n")
+            let count = lines.len()
+            let limit = if ends_nl { count } else if count > 0 { count - 1 } else { 0 }
+            carry = if !ends_nl && count > 0 { lines[count - 1].clone() } else { "" }
+            let i: u64 = 0
+            while i < limit && !done {
+                let line = lines[i].trim()
+                if !line.is_empty() {
+                    let (next, out) = marrow_command(mut session, line)
+                    session = next
+                    let answer = std.bytes.of_str("${out}\n")
+                    std.sys.Stdio.write_out(answer.view_of())?
+                    if line == ":quit" || line == ":exit" {
+                        done = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
 priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let state = new_host_repl()
     let pending = ""
@@ -507,6 +546,13 @@ pub fn main() -> u8 {
                 err_v("error: eval: usage: bloodunison eval '<expr>'")
             }
             write_verdict(res)
+        } else if args.len() >= 1 && args[0] == "marrow" {
+            try {
+                run_marrow_stdio()?
+                0u8
+            } catch {
+                _ => 1u8
+            }
         } else if args.len() >= 1 && args[0] == "repl" {
             let json_mode = args.len() >= 2 && args[1] == "--json"
             try {

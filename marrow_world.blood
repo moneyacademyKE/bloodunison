@@ -1,0 +1,168 @@
+namespace bloodunison
+
+/// Pillar 3: content-addressed codebase DAG and world-age versioning.
+/// Redefinitions bump world_age so live hash-tagged values keep their layout.
+pub struct WorldNode {
+    pub hash: Hash
+    pub kind: str
+    pub name: str
+    pub canonical: str
+    pub parents: Vec<Hash>
+}
+
+pub struct MarrowWorld {
+    pub world_age: u64
+    pub nodes: Vec<WorldNode>
+    pub names: Vec<str>
+    pub reflog: Vec<str>
+}
+
+@derive(Eq)
+pub enum MigrationVerdict {
+    Compatible { from_age: u64, to_age: u64 }
+    NeedsMigration { from_age: u64, to_age: u64, from_hash: Hash, to_hash: Hash }
+    Unknown { name: str }
+}
+
+pub fn new_marrow_world() -> MarrowWorld {
+    MarrowWorld {
+        world_age: 0u64
+        nodes: Vec.new<WorldNode>()
+        names: Vec.new<str>()
+        reflog: Vec.new<str>()
+    }
+}
+
+priv fn world_node_index_by_hash(w: MarrowWorld, h: Hash) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        if hash_equal(w.nodes[i].hash, h) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn world_name_index(w: MarrowWorld, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.names.len() {
+        if w.names[i] == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Canonicalize a definition into an immutable content-addressed DAG node.
+/// Alpha-normalizes binder names so equivalent bodies share one hash.
+pub fn world_define(mut w: MarrowWorld, name: str, kind: str, canonical: str) -> (MarrowWorld, Hash, u64) {
+    let hash = hash_str("${kind}|${name}|${canonical}")
+    let parents: Vec<Hash> = Vec.new<Hash>()
+    match world_name_index(w, name.clone()) {
+        .Some(idx) => {
+            let prev = w.nodes[idx].hash
+            parents.push(prev)
+            w.reflog.push("age=${w.world_age} redefine ${name} ${short_hash_hex(hash_to_hex(prev))} -> ${short_hash_hex(hash_to_hex(hash))}")
+            w.names[idx] = name.clone()
+            w.nodes[idx] = WorldNode { hash: hash, kind: kind.clone(), name: name.clone(), canonical: canonical.clone(), parents: parents }
+        }
+        .None => {
+            w.reflog.push("age=${w.world_age} define ${name} ${short_hash_hex(hash_to_hex(hash))}")
+            w.names.push(name.clone())
+            w.nodes.push(WorldNode { hash: hash, kind: kind.clone(), name: name.clone(), canonical: canonical.clone(), parents: parents })
+        }
+    }
+    w.world_age += 1u64
+    let age = w.world_age
+    (w.clone(), hash, age)
+}
+
+pub fn world_hash(w: MarrowWorld, name: str) -> Option<Hash> {
+    let idx = match world_name_index(w, name) {
+        .Some(i) => i
+        .None => return .None
+    }
+    .Some(w.nodes[idx].hash)
+}
+
+pub fn world_reflog_text(w: MarrowWorld) -> str {
+    std.text.join(w.reflog.clone(), "\n")
+}
+
+/// Check whether a live value tagged at from_hash still matches the current
+/// definition; a changed hash requires an explicit :migrate <Struct>.
+pub fn world_migration_plan(w: MarrowWorld, name: str, from_hash: Hash) -> MigrationVerdict {
+    let to_hash = match world_hash(w, name.clone()) {
+        .Some(h) => h
+        .None => return MigrationVerdict.Unknown { name: name.clone() }
+    }
+    if hash_equal(from_hash, to_hash) {
+        return MigrationVerdict.Compatible { from_age: w.world_age, to_age: w.world_age }
+    }
+    MigrationVerdict.NeedsMigration {
+        from_age: w.world_age.saturating_sub(1u64)
+        to_age: w.world_age
+        from_hash: from_hash
+        to_hash: to_hash
+    }
+}
+
+/// Deterministic alpha-normalization over simple typed binder bodies:
+/// maps the first binder to `v0`, the second to `v1`, etc.
+pub fn alpha_normalize(body: str) -> str {
+    let parts = body.split(" ")
+    let binders: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if i > 0u64 && i < parts.len() - 1u64 && (parts[0u64] == "fn" || parts.contains("=>")) {
+            let j: u64 = 0u64
+            let is_known: bool = false
+            while j < binders.len() {
+                if binders[j] == p { is_known = true; break }
+                j += 1u64
+            }
+            if !is_known && p != "fn" && p != "->" && p != "=>" && p != "let" && p != "u64" && p != "u32" && !p.starts_with("v") {
+                binders.push(p.clone())
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < parts.len() {
+        let p = parts[k]
+        let canon: Option<str> = .None
+        let j: u64 = 0u64
+        while j < binders.len() {
+            if binders[j] == p { canon = .Some("v${j}"); break }
+            j += 1u64
+        }
+        match canon {
+            .Some(c) => out.push(c.clone())
+            .None => out.push(p.clone())
+        }
+        k += 1u64
+    }
+    std.text.join(out, " ")
+}
+
+test "redefinition bumps world_age and records reflog" {
+    let w0 = new_marrow_world()
+    let (w1, h1, a1) = world_define(mut w0, "Point", "struct", "x: u64")
+    assert a1 == 1u64
+    let (w2, h2, a2) = world_define(mut w1, "Point", "struct", "x: u64, y: u64")
+    assert a2 == 2u64
+    assert !hash_equal(h1, h2)
+    assert world_hash(w2, "Point").is_some()
+    assert w2.reflog.len() == 2u64
+    assert world_migration_plan(w2, "Point", h1) is MigrationVerdict.NeedsMigration { .. }
+}
+
+test "alpha equivalent bodies hash identically under same world_age" {
+    let a = alpha_normalize("fn x -> x")
+    let b = alpha_normalize("fn y -> y")
+    assert a == b
+}

@@ -1,0 +1,365 @@
+namespace bloodunison
+
+/// Interactive Marrow session state and command dispatcher. Wires the five
+/// pillars into one coherent REPL over the existing eval_source pipeline.
+pub struct MarrowSession {
+    pub age: u32
+    pub continuation: MarrowContinuation
+    pub escrow: EscrowTable
+    pub world: MarrowWorld
+    pub ergonomics: MarrowErgonomics
+    pub branches: Vec<str>
+    pub active_branch: str
+    pub history: Vec<str>
+    pub last_output: str
+    pub snapshots: Vec<MarrowContinuation>
+    pub export: MarrowExport
+}
+
+pub fn new_marrow_session() -> MarrowSession {
+    MarrowSession {
+        age: 0u32
+        continuation: new_marrow_continuation()
+        escrow: new_escrow_table()
+        world: new_marrow_world()
+        ergonomics: new_marrow_ergonomics()
+        branches: Vec.new<str>()
+        active_branch: "main"
+        history: Vec.new<str>()
+        last_output: ""
+        snapshots: Vec.new<MarrowContinuation>()
+        export: new_marrow_export(0u64)
+    }
+}
+
+/// Deterministic epoch snapshot: captures an acyclic CoW continuation so
+/// :rewind <N> restores that exact epoch rather than merely resetting state.
+pub fn marrow_record_epoch(mut s: MarrowSession) -> MarrowSession {
+    let age = s.age + 1u32
+    let cont = s.continuation.clone()
+    s.age = age
+    s.continuation.epoch = age
+    s.escrow.epoch = age.to_u64()
+    s.snapshots.push(cont)
+    s.export.world_age = age.to_u64()
+    s.clone()
+}
+
+/// Replay a canonical definition line through the alpha-normalizing DAG store.
+pub fn marrow_definition_name(input: str) -> str {
+    let parts = input.split(" ")
+    if parts.len() < 2u64 {
+        return ""
+    }
+    let head = parts[0u64]
+    if head == "pub" || head == "priv" {
+        if parts.len() < 4u64 {
+            return ""
+        }
+        let sig = parts[2u64].clone()
+        let args = sig.find("(") ?? sig.len()
+        return sig[0u64..args].clone()
+    }
+    if head == "fn" || head == "struct" || head == "enum" || head == "service" || head == "layer" {
+        let sig = parts[1u64].clone()
+        let args = sig.find("(") ?? sig.len()
+        return sig[0u64..args].clone()
+    }
+    ""
+}
+
+/// Extract a single canonical name from a linear binding declaration.
+pub fn marrow_linear_name(input: str) -> str {
+    let parts = input.split(" ")
+    if parts.len() >= 3u64 && parts[0u64] == "let" {
+        let nm = parts[1u64].clone()
+        let colon = nm.find(":") ?? nm.len()
+        return nm[0u64..colon].clone()
+    }
+    ""
+}
+
+/// Replay a canonical definition line through the alpha-normalizing DAG store.
+pub fn marrow_sync_definition(mut s: MarrowSession, input: str) -> (MarrowSession, str) {
+    let name = marrow_definition_name(input)
+    if name == "" {
+        return (s.clone(), "rejected: definition needs a name")
+    }
+    let parts = input.split(" ")
+    let kind = if parts[0u64] == "pub" || parts[0u64] == "priv" { parts[1u64] } else { parts[0u64] }
+    let (w, h, age) = world_define(mut s.world, name.clone(), kind.clone(), alpha_normalize(input))
+    s.world = w
+    (s.clone(), "defined ${name} @ ${hash_to_hex(h)} age=#${age}")
+}
+
+/// Extract a capability from a canonical `needs { S }` annotation.
+pub fn marrow_needs_capability(input: str) -> str {
+    let start = input.find("needs {") ?? input.len()
+    if start >= input.len() {
+        return ""
+    }
+    let tail = input[start + 7u64..input.len()]
+    let end = tail.find("}") ?? tail.len()
+    return tail[0u64..end].trim().clone()
+}
+
+/// Run canonical input through the in-process VM, intercepting traps and
+/// escrowing any top-level linear binding before it can be double-consumed.
+pub fn marrow_turn(mut s: MarrowSession, input: str) -> (MarrowSession, str) {
+    let needed = marrow_needs_capability(input)
+    if needed != "" {
+        s.continuation = marrow_intercept_trap(mut s.continuation, MarrowTrapKind.Needs, needed.clone())
+        return (s.clone(), "suspended: ${needed}")
+    }
+    let name = marrow_linear_name(input)
+    if name != "" {
+        let (esc, id) = escrow_insert(mut s.escrow, name.clone())
+        s.escrow = esc
+        return (s.clone(), "linear binding ${name} #${id} escrowed")
+    }
+    let verdict = eval_expr_text(input)
+    if verdict.ok {
+        return (s.clone(), verdict.text)
+    }
+    let parts = verdict.text.split(": ")
+    if verdict.text.contains("needs {") || verdict.text.contains("ability") {
+        let needed = if parts.len() > 1u64 { parts[1u64].clone() } else { verdict.text.clone() }
+        s.continuation = marrow_intercept_trap(mut s.continuation, MarrowTrapKind.Needs, needed.clone())
+        return (s.clone(), "suspended: ${needed}")
+    }
+    s.continuation = marrow_intercept_trap(mut s.continuation, MarrowTrapKind.Bir, verdict.text.clone())
+    (s.clone(), "trap: ${verdict.text}")
+}
+
+pub fn marrow_prompt(s: MarrowSession) -> str {
+    let badge = escrow_prompt_badge(s.escrow)
+    let status = match s.continuation.status {
+        MarrowStatus.Suspended => "needs[${s.continuation.needed}]> ",
+        MarrowStatus.Trapped => "trap> ",
+        _ => "marrow> "
+    }
+    if badge == "" { status } else { "${badge} ${status}" }
+}
+
+/// Dispatch an interactive command; returns updated session and output text.
+pub fn marrow_command(mut s: MarrowSession, input: str) -> (MarrowSession, str) needs { std.sys.Fs } {
+    s = marrow_record_epoch(mut s)
+    let cmd = input.trim()
+    if cmd == ":quit" || cmd == ":reset" {
+        if !escrow_can_quit(s.escrow) {
+            return (s.clone(), "cannot ${cmd}: ${escrow_prompt_badge(s.escrow)} live linear binding(s); :discharge <id> first")
+        }
+        s = new_marrow_session()
+        return (s.clone(), "session reset")
+    }
+    if cmd.starts_with(":rewind ") {
+        let n = std.num.parse_u64(cmd[8u64..cmd.len()].trim()) ?? 0u64
+        if n == 0u64 || n > s.snapshots.len() {
+            return (s.clone(), "unknown epoch #${n}")
+        }
+        let snap = s.snapshots[n - 1u64].clone()
+        s.age = n.to_u32()
+        s.continuation = snap
+        s.escrow.epoch = n
+        s.snapshots = s.snapshots.slice(0u64, n)
+        return (s.clone(), "rewound to epoch #${n}")
+    }
+    s = marrow_record_epoch(mut s)
+    s.history.push(input.clone())
+    if cmd.starts_with(":provide ") {
+        let layer = cmd[9u64..cmd.len()].trim()
+        s.continuation = marrow_provide(mut s.continuation, layer.clone())
+        return (s.clone(), s.continuation.result.clone())
+    }
+    if cmd == ":fork" {
+        s.continuation = marrow_fork(mut s.continuation)
+        return (s.clone(), "forked continuation with CoW arena")
+    }
+    if cmd == ":abort" {
+        s.continuation = new_marrow_continuation()
+        return (s.clone(), "aborted suspended turn")
+    }
+    if cmd == ":stack" {
+        return (s.clone(), marrow_stack_text(s.continuation))
+    }
+    if cmd == ":xray" {
+        return (s.clone(), marrow_arena_probe())
+    }
+    if cmd.starts_with(":discharge ") {
+        let id_str = cmd[11u64..cmd.len()].trim()
+        let id = std.num.parse_u64(id_str) ?? 0u64
+        let (esc, outcome) = escrow_discharge(mut s.escrow, id.to_u32())
+        s.escrow = esc
+        let msg = match outcome {
+            EscrowOutcome.Ok { .. } => "discharged #${id}"
+            EscrowOutcome.M0301 { diagnostic, .. } => diagnostic
+            EscrowOutcome.NotFound { .. } => "no linear binding #${id}"
+        }
+        return (s.clone(), msg)
+    }
+    if cmd.starts_with(":branch ") {
+        let name = cmd[8u64..cmd.len()].trim()
+        s.branches.push(name.clone())
+        s.active_branch = name.clone()
+        s.continuation = marrow_fork(mut s.continuation)
+        return (s.clone(), "branched ${name}")
+    }
+    if cmd.starts_with(":switch ") {
+        let name = cmd[8u64..cmd.len()].trim()
+        if !s.branches.contains(name.clone()) {
+            return (s.clone(), "unknown branch ${name}")
+        }
+        s.active_branch = name.clone()
+        return (s.clone(), "switched to ${name}")
+    }
+    if cmd.starts_with(":alias ") {
+        let spec = cmd[7u64..cmd.len()].trim()
+        let eq = spec.find("=") ?? 0u64
+        if eq == 0u64 {
+            return (s.clone(), "usage: :alias <short> = <full.dot.path>")
+        }
+        let short = spec[0u64..eq].trim()
+        let full = spec[eq + 1u64..spec.len()].trim()
+        s.ergonomics = ergonomics_add_alias(mut s.ergonomics, short.clone(), full.clone())
+        return (s.clone(), "alias ${short} -> ${full}")
+    }
+    if cmd.starts_with(":literals ") {
+        let suffix = cmd[10u64..cmd.len()].trim()
+        s.ergonomics = ergonomics_set_literals(mut s.ergonomics, suffix.clone())
+        return (s.clone(), "typed literals: ${suffix}")
+    }
+    if cmd == ":desugar" && s.history.len() > 1u64 {
+        let prev = s.history[s.history.len() - 2u64]
+        return (s.clone(), ergonomics_desugar(s.ergonomics, prev))
+    }
+    if cmd == ":reflog" {
+        return (s.clone(), world_reflog_text(s.world))
+    }
+    if cmd.starts_with(":migrate ") {
+        let name = cmd[9u64..cmd.len()].trim()
+        match world_hash(s.world, name.clone()) {
+            .Some(h) => {
+                let verdict = world_migration_plan(s.world, name.clone(), h)
+                let msg = match verdict {
+                    MigrationVerdict.Compatible { from_age, to_age } => "${name} compatible age=#${from_age} -> #${to_age}"
+                    MigrationVerdict.NeedsMigration { from_age, to_age, .. } => "${name} needs migration age=#${from_age} -> #${to_age}"
+                    MigrationVerdict.Unknown { .. } => "unknown definition ${name}"
+                }
+                return (s.clone(), msg)
+            }
+            .None => return (s.clone(), "unknown definition ${name}")
+        }
+    }
+    if cmd == ":export" {
+        return (s.clone(), export_text(s.export))
+    }
+    if cmd.starts_with(":export ") {
+        let path = cmd[8u64..cmd.len()].trim()
+        return marrow_export_file(mut s, path)
+    }
+    if cmd.starts_with(":hash ") {
+        let name = cmd[6u64..cmd.len()].trim()
+        match world_hash(s.world, name.clone()) {
+            .Some(h) => return (s.clone(), "${name} @ ${hash_to_hex(h)}"),
+            .None => return (s.clone(), "unknown definition ${name}")
+        }
+    }
+    let expanded = ergonomics_desugar(s.ergonomics, cmd)
+    let is_definition = expanded.starts_with("pub ") || expanded.starts_with("priv ") || expanded.starts_with("fn ") || expanded.starts_with("struct ") || expanded.starts_with("enum ") || expanded.starts_with("service ") || expanded.starts_with("layer ")
+    if is_definition {
+        if !export_is_canonical(expanded.clone()) {
+            return (s.clone(), "rejected: non-canonical input")
+        }
+        s.last_output = expanded.clone()
+        s.export = export_append(mut s.export, expanded.clone())
+        let (s2, msg) = marrow_sync_definition(mut s, expanded.clone())
+        return (s2.clone(), msg)
+    }
+    marrow_turn(mut s, cmd.clone())
+}
+
+/// Write the canonical accumulator to `<file.blood>`; the only capability-
+/// requiring seam in Marrow, kept separate from pure command dispatch.
+pub fn marrow_export_file(mut s: MarrowSession, path: str) -> (MarrowSession, str) needs { std.sys.Fs } {
+    let body = export_text(s.export)
+    let wrote = try {
+        std.sys.write_text(path, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote {
+        (s.clone(), "exported ${path}")
+    } else {
+        (s.clone(), "export failed: ${path}")
+    }
+}
+
+test "session prompt, escrow guard, and command dispatch" {
+    provide { std.sys.Host } {
+    let s0 = new_marrow_session()
+    assert marrow_prompt(s0) == "marrow> "
+    let (s1, o1) = marrow_command(mut s0, ":alias fs = std.sys.Fs")
+    assert o1 == "alias fs -> std.sys.Fs"
+    let (s2, o2) = marrow_command(mut s1, ":literals u64")
+    assert o2 == "typed literals: u64"
+    let (s3, o3) = marrow_command(mut s2, "let x = 42")
+    assert o3 == "linear binding x #1 escrowed"
+    assert marrow_prompt(s3) == "[linear: 1] marrow> "
+    let (s3a, o3a) = marrow_command(mut s3, ":discharge 1")
+    assert o3a == "discharged #1"
+    assert marrow_prompt(s3a) == "marrow> "
+    let (s3b, o3b) = marrow_command(mut s3a, "(+ 20 22)")
+    assert o3b == "42"
+    let (s4, o4) = marrow_command(mut s3, ":stack")
+    assert o4.starts_with("frames=")
+    let (s5, o5) = marrow_command(mut s4, ":branch alt")
+    assert o5 == "branched alt"
+    let (s6, o6) = marrow_command(mut s5, ":switch alt")
+    assert o6 == "switched to alt"
+    let (s7, o7) = marrow_command(mut s6, ":rewind 3")
+    assert o7 == "rewound to epoch #3"
+    let (s8, o8) = marrow_command(mut s7, ":quit")
+    assert o8 == "session reset"
+    }
+}
+
+test "session world hashing, rewind, needs prompt, and export" {
+    provide { std.sys.Host } {
+    let s0 = new_marrow_session()
+    assert marrow_definition_name("pub fn inc(x: u64) -> u64 { x + 1u64 }") == "inc"
+    assert marrow_definition_name("struct Point { x: u64 }") == "Point"
+    assert marrow_linear_name("let x = 42u64") == "x"
+    let (s1, o1) = marrow_command(mut s0, "pub fn inc(x: u64) -> u64 { x + 1u64 }")
+    assert o1.starts_with("defined inc @ ")
+    let (s2, o2) = marrow_command(mut s1, ":hash inc")
+    assert o2.starts_with("inc @ ")
+    let (s3, o3) = marrow_command(mut s2, ":migrate inc")
+    assert o3 == "inc compatible age=#1 -> #1"
+    let (s4, o4) = marrow_command(mut s3, ":reflog")
+    assert o4.contains("define inc")
+    let (s5, o5) = marrow_command(mut s4, ":export")
+    assert o5.contains("pub fn inc(x: u64) -> u64 { x + 1u64 }")
+    let (s6, o6) = marrow_command(mut s5, "pub fn inc(x: u64) -> u64 { x + 2u64 }")
+    assert o6.starts_with("defined inc @ ")
+    let (s7, o7) = marrow_command(mut s6, ":hash inc")
+    assert o7.starts_with("inc @ ")
+    let (s8, o8) = marrow_command(mut s7, ":rewind 2")
+    assert o8 == "rewound to epoch #2"
+    assert s8.continuation.epoch == 1u32
+    assert marrow_needs_capability("std.sys.Fs.read_text(\"x\") needs { std.sys.Fs }") == "std.sys.Fs"
+    let (s8s, o8s) = marrow_command(mut s8, "std.sys.Fs.read_text(\"missing\") needs { std.sys.Fs }")
+    assert o8s.starts_with("suspended: ")
+    assert marrow_prompt(s8s).starts_with("needs[")
+    let (s9, o9) = marrow_command(mut s8s, ":provide std.sys.MemFs")
+    assert o9 == "provided std.sys.MemFs"
+    assert marrow_prompt(s9) == "marrow> "
+    let (s10, o10) = marrow_command(mut s9, ":stack")
+    assert o10.starts_with("frames=")
+    let (s11, o11) = marrow_command(mut s10, ":xray")
+    assert o11 == "radix=7"
+    let (_s12, o12) = marrow_command(mut s11, ":export .marrow_smoke.blood")
+    assert o12 == "exported .marrow_smoke.blood"
+    }
+}
+
