@@ -49,8 +49,12 @@ pub struct MarrowResponse {
 }
 
 pub fn new_marrow() -> MarrowState {
-    MarrowState { repl: new_host_repl(), escrow: Vec.new<MarrowBinding>(), suspended: .None,
-        epoch: 0u64 }
+    let ops = Vec.new<str>()
+    ops.push("get")
+    ops.push("put")
+    let repl = new_host_repl()
+    repl.ctx = repl.ctx.with_ability("State", name_ref("State"), ops)
+    MarrowState { repl: repl, escrow: Vec.new<MarrowBinding>(), suspended: .None, epoch: 0u64 }
 }
 
 fn marrow_ok(state: MarrowState, move output: str) -> MarrowResponse {
@@ -457,6 +461,39 @@ fn marrow_mentions(line: str, name: str) -> bool {
     false
 }
 
+// The checker decides linearity, not the operator: a binding whose inferred
+// Type is linear enters escrow automatically on the turn that defines it.
+// `:linear` stays as a manual override for values the operator wants guarded
+// even though their type is copyable.
+fn marrow_new_linear_names(s: MarrowState, before: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < s.repl.defined_names.len() {
+        let name = s.repl.defined_names[i].clone()
+        let seen = false
+        let j: u64 = 0
+        while j < before.len() {
+            if before[j] == name { seen = true }
+            j += 1
+        }
+        let escrowed = false
+        let k: u64 = 0
+        while k < s.escrow.len() {
+            if s.escrow[k].name == name { escrowed = true }
+            k += 1
+        }
+        if !seen && !escrowed {
+            if marrow_named_type(s, name) is .Some(t) {
+                if marrow_type_is_linear(t, s.repl.codebase) {
+                    out.push(name)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
 pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let cmd = marrow_split_command(line.clone())
     let arg = marrow_arg(line.clone())
@@ -592,6 +629,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     }
 
     // Real REPL evaluation: parse -> elaborate -> infer -> evaluate.
+    let before = s.repl.defined_names.clone()
     let outcome = repl_eval_line_host(mut s.repl, line.clone())
     s.epoch += 1u64
     if !outcome.ok {
@@ -607,6 +645,18 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     if outcome.quit {
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: outcome.output.clone(), err: "", quit: true }
     }
+    let fresh = marrow_new_linear_names(s.clone(), before)
+    let fi: u64 = 0
+    while fi < fresh.len() {
+        s.escrow.push(MarrowBinding { name: fresh[fi].clone(), epoch: s.epoch.clone(),
+            consumed_at: 0u64, discharged: false })
+        fi += 1
+    }
+    let extra = if fresh.len() > 0u64 {
+        " [linear: ${std.text.join(fresh, ", ")} escrowed: inferred linear]"
+    } else {
+        ""
+    }
     if pending.len() > 0u64 {
         let names = Vec.new<str>()
         let pi: u64 = 0
@@ -617,9 +667,9 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             pi += 1u64
         }
         let joined = std.text.join(names, ", ")
-        return marrow_ok(s, "${outcome.output.clone()} (consumed ${joined})")
+        return marrow_ok(s, "${outcome.output.clone()} (consumed ${joined})${extra}")
     }
-    marrow_ok(s, outcome.output.clone())
+    marrow_ok(s, "${outcome.output.clone()}${extra}")
 }
 
 pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
@@ -693,5 +743,35 @@ test "M0301 blocks :quit and :reset while escrow holds a live binding" {
         assert r4.prompt == "marrow> "
         let r5 = marrow_turn(r4.state, ":quit")
         assert r5.quit
+    }
+}
+
+test "inferred linear types enter escrow without the operator asking" {
+    provide { std.sys.Host } {
+        // The checker sees an unsatisfied State obligation on this function's
+        // Type, so the binding is escrowed the moment it is defined.
+        let r1 = marrow_turn(new_marrow(), "(define f (lam (s) (do State get)))")
+        assert r1.ok
+        assert r1.output.contains("escrowed: inferred linear")
+        assert r1.prompt.contains("[linear: 1]")
+        let x = marrow_turn(r1.state.clone(), ":xray f")
+        assert x.ok
+        assert x.output.contains("linear=true")
+        let q = marrow_turn(r1.state.clone(), ":quit")
+        assert !q.ok
+        assert q.err.contains("M0301")
+        let d = marrow_turn(r1.state.clone(), ":discharge f")
+        assert d.ok
+        let q2 = marrow_turn(d.state, ":quit")
+        assert q2.quit
+        // A copyable function is nobody's hostage: no escrow, no block.
+        let p1 = marrow_turn(new_marrow(), "(define g (lam (x) (+ x 1)))")
+        assert p1.ok
+        assert !p1.output.contains("escrowed")
+        assert p1.prompt == "marrow> "
+        let e = marrow_turn(p1.state.clone(), ":escrow")
+        assert e.output.contains("escrow empty")
+        let p2 = marrow_turn(p1.state, ":quit")
+        assert p2.quit
     }
 }
