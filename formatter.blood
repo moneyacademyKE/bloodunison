@@ -127,7 +127,7 @@ pub fn format_source(input: str) -> str fails { ParseError, BudgetError } {
         if forms.exprs.is_empty() && chunk.comments.is_empty() {
             continue
         }
-        let lines = merge(move chunk.comments, forms.exprs, forms.closers)
+        let lines = merge(chunk.comments.clone(), forms.exprs, forms.closers)
         let body = std.text.join(lines, "\n")
         if !first {
             if chunk.blank_before {

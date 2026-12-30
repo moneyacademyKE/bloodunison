@@ -220,20 +220,20 @@ pub fn to_json(tape: Tape) -> str {
         let e = tape.entries[i]
         if raw_by_seq.lookup(e.seq) is .Some(raw) {
             parts.push(std.json.encode(RawAuditEntry {
-                ability: e.ability,
+                ability: e.ability.clone(),
                 op: e.op,
-                args: e.args_repr,
-                result: e.result_repr,
+                args: e.args_repr.clone(),
+                result: e.result_repr.clone(),
                 seq: e.seq,
                 args_b64: encode_text(raw.args),
                 result_b64: encode_text(raw.result),
             }))
         } else {
             parts.push(std.json.encode(AuditEntry {
-                ability: e.ability,
+                ability: e.ability.clone(),
                 op: e.op,
-                args: e.args_repr,
-                result: e.result_repr,
+                args: e.args_repr.clone(),
+                result: e.result_repr.clone(),
                 seq: e.seq,
             }))
         }
