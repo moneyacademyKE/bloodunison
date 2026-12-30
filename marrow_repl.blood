@@ -15,6 +15,10 @@ namespace bloodunison
 //      releases it without consumption.
 //   3. Fork of a suspended state: :fork returns the cloned whole-state as the
 //      live session, so an alternate capability handler can be tested.
+// Escrow names its authority instead of conflating two of them:
+// `unique declaration` is Blood's own verdict (a type declared unique, which
+// :declare can introduce), while `unsatisfied needs` is only a standing
+// capability obligation. They are not the same claim and never printed as one.
 // Moldable structural :xray / :inspect renders any Value from its own shape.
 
 pub struct MarrowBinding {
@@ -260,44 +264,73 @@ pub fn marrow_type_layout(t: Type, cb: Codebase) -> MarrowLayout {
     marrow_type_layout_at(t, cb, 0u64)
 }
 
-// Blood's linearity: a handler must be consumed once, a function carrying
-// unsatisfied needs is a pending capability obligation, and a Unique type
-// declaration is linear by construction.
-fn marrow_type_is_linear_at(t: Type, cb: Codebase, depth: u64) -> bool {
-    if depth > 8u64 { return false }
+// Linearity has two very different sources and Marrow must not conflate
+// them. "decl" is Blood's real answer: the type is declared `unique`, so a
+// value of it is linear by construction. "need" is a standing, unsatisfied
+// capability obligation — worth escrowing, but it is not the same claim, and
+// reporting it as linearity would be a lie about what the checker decided.
+fn marrow_linearity_at(t: Type, cb: Codebase, depth: u64) -> str {
+    if depth > 8u64 { return "copyable" }
     match t {
         Type.Builtin(b) => match b {
-            BuiltinType.HandlerType => true
-            _ => false
+            BuiltinType.HandlerType => "decl"
+            _ => "copyable"
         }
-        Type.Fn { reqs, .. } => reqs.abilities.len() > 0u64
+        Type.Fn { reqs, .. } => if reqs.abilities.len() > 0u64 { "need" } else { "copyable" }
         Type.App { name, args } => {
             let own = match cb.lookup(name) {
                 .Some(d) => match d {
                     Definition.TypeDef(decl) => match decl {
-                        TypeDeclaration.Unique { .. } => true
-                        TypeDeclaration.Structural { .. } => false
+                        TypeDeclaration.Unique { .. } => "decl"
+                        TypeDeclaration.Structural { .. } => "copyable"
                     }
-                    _ => false
+                    _ => "copyable"
                 }
-                .None => false
+                .None => "copyable"
             }
-            if own { true } else {
-                let hit = false
+            if own != "copyable" {
+                own
+            } else {
+                let best = "copyable"
                 let i: u64 = 0
-                while i < args.len() && !hit {
-                    if marrow_type_is_linear_at(args[i].clone(), cb, depth + 1u64) { hit = true }
+                while i < args.len() && best != "decl" {
+                    let r = marrow_linearity_at(args[i].clone(), cb, depth + 1u64)
+                    if r == "decl" { best = "decl" }
+                    if r == "need" && best == "copyable" { best = "need" }
                     i += 1
                 }
-                hit
+                best
             }
         }
-        _ => false
+        _ => "copyable"
     }
 }
 
 pub fn marrow_type_is_linear(t: Type, cb: Codebase) -> bool {
-    marrow_type_is_linear_at(t, cb, 0u64)
+    let v = marrow_linearity_at(t, cb, 0u64)
+    v == "decl" || v == "need"
+}
+
+// The sentence Marrow is allowed to print: it names WHICH authority fired.
+pub fn marrow_linear_source(t: Type, cb: Codebase) -> str {
+    match marrow_linearity_at(t, cb, 0u64) {
+        "decl" => "unique declaration"
+        "need" => "unsatisfied needs"
+        _ => ""
+    }
+}
+
+fn marrow_linear_sources(s: MarrowState, fresh: Vec<str>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < fresh.len() {
+        if marrow_named_type(s, fresh[i].clone()) is .Some(t) {
+            let src = marrow_linear_source(t, s.repl.codebase)
+            if !src.is_empty() { parts.push(src) }
+        }
+        i += 1u64
+    }
+    if parts.is_empty() { "inferred linear" } else { std.text.join(parts, ", ") }
 }
 
 // The compiler's own Type for a name defined in the session.
@@ -306,6 +339,7 @@ pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
         .Some(r) => match state.repl.codebase.lookup(r) {
             .Some(d) => match d {
                 Definition.TermDef { typ, .. } => .Some(typ)
+                Definition.TypeDef(_) => .Some(Type.App { name: r, args: Vec.new<Type>() })
                 _ => .None
             }
             .None => .None
@@ -314,27 +348,58 @@ pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
     }
 }
 
-fn marrow_define_type(state: MarrowState, line: str) -> Option<Type> {
-    let surf = try { parse_surface_expr(line)? } catch { _ => return .None }
-    let form = match as_define(surf) {
-        .Some(f) => f
-        .None => return .None
-    }
-    let elab = try { elaborate_term(form.value.clone(), state.repl.ctx.clone())? } catch { _ => return .None }
-    let t = try { infer_term(elab.term, state.repl.cache.clone())? } catch { _ => return .None }
-    .Some(t)
+// A `unique` declaration is Blood's own linearity verdict, but the REPL
+// surface language has no way to introduce a type declaration, so the checker
+// never had one to give. :declare registers a real TypeDeclaration.Unique /
+// .Structural in the session Codebase and binds the name in ElabCtx, which
+// puts the compiler's answer on the path :xray and escrow already read.
+fn marrow_register_decl(move s: MarrowState, name: str, decl: TypeDeclaration, label: str) -> MarrowResponse {
+    let r = s.repl.codebase.insert(Definition.TypeDef(decl.clone()))
+    let ty = Type.App { name: r, args: Vec.new<Type>() }
+    s.repl.cache.put_term(r, ty)
+    s.repl.ctx = s.repl.ctx.with_name(name, r)
+    s.repl.defined_names.push(name.clone())
+    let lin = marrow_linear_source(ty, s.repl.codebase)
+    let note = if lin == "unique declaration" { "linear by declaration" } else { "copyable" }
+    marrow_ok(s, "declared $name ($label): $note")
 }
 
-// :xray / :inspect operate on the real bound value in the live environment.
-fn marrow_bound_value(state: MarrowState, name: str) -> Option<Value> {
-    let i: u64 = 0
-    while i < state.repl.defined_names.len() {
-        if state.repl.defined_names[i] == name {
-            return .Some(Value.VText(state.repl.defined_sources[i].clone()))
-        }
-        i += 1
+fn marrow_declare(state: MarrowState, spec: str) -> MarrowResponse {
+    let s = state.clone()
+    let words = spec.split(" ")
+    if words.len() < 2u64 {
+        return marrow_err(s, "M0301: :declare needs `:declare unique|structural <Name>`")
     }
-    .None
+    let kind = words[0].trim()
+    let name = words[1].trim()
+    if name.is_empty() {
+        return marrow_err(s, "M0301: :declare needs a type name")
+    }
+    if s.repl.ctx.names.lookup(name.clone()) is .Some(_) {
+        return marrow_err(s, "M0301: $name is already bound in this session")
+    }
+    if kind == "unique" {
+        let ctors = Vec.new<Constructor>()
+        ctors.push(Constructor { name: LocalVar { index: 0 }, args: Vec.new<TypeRef>() })
+        let decl = TypeDeclaration.Unique {
+            name: LocalVar { index: 0 }
+            guid: "marrow:$name"
+            parameters: Vec.new<LocalVar>()
+            constructors: ctors
+        }
+        return marrow_register_decl(s, name, decl, "unique")
+    }
+    if kind == "structural" {
+        let ctors = Vec.new<Constructor>()
+        ctors.push(Constructor { name: LocalVar { index: 0 }, args: Vec.new<TypeRef>() })
+        let decl = TypeDeclaration.Structural {
+            name: LocalVar { index: 0 }
+            parameters: Vec.new<LocalVar>()
+            constructors: ctors
+        }
+        return marrow_register_decl(s, name, decl, "structural")
+    }
+    marrow_err(s, "M0301: :declare kind must be `unique` or `structural`")
 }
 
 // The evaluator reports an unsatisfied capability as "unhandled ability
@@ -641,6 +706,9 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     if cmd == ":linear" {
         return marrow_escrow_mark(s, arg.clone())
     }
+    if cmd == ":declare" {
+        return marrow_declare(s.clone(), arg.clone())
+    }
     if cmd == ":escrow" {
         let rows = Vec.new<str>()
         let i: u64 = 0
@@ -737,7 +805,8 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         fi += 1
     }
     let extra = if fresh.len() > 0u64 {
-        " [linear: ${std.text.join(fresh, ", ")} escrowed: inferred linear]"
+        let why = marrow_linear_sources(s.clone(), fresh.clone())
+        " [linear: ${std.text.join(fresh, ", ")} escrowed: $why]"
     } else {
         ""
     }
@@ -836,7 +905,7 @@ test "inferred linear types enter escrow without the operator asking" {
         // Type, so the binding is escrowed the moment it is defined.
         let r1 = marrow_turn(new_marrow(), "(define f (lam (s) (do State get)))")
         assert r1.ok
-        assert r1.output.contains("escrowed: inferred linear")
+        assert r1.output.contains("escrowed: unsatisfied needs")
         assert r1.prompt.contains("[linear: 1]")
         let x = marrow_turn(r1.state.clone(), ":xray f")
         assert x.ok
@@ -876,5 +945,28 @@ test "needs[State]> arms live and :provide resumes the suspended term" {
         assert r2.ok
         assert r2.output.contains("resumed: Int(40)")
         assert r2.prompt == "marrow> "
+    }
+}
+
+test "the two linearity authorities are reported as different claims" {
+    provide { std.sys.Host } {
+        // Blood's real verdict: a `unique` declaration is linear by construction.
+        let d = marrow_turn(new_marrow(), ":declare unique Ticket")
+        assert d.ok
+        assert d.output.contains("linear by declaration")
+        // The negative control: a structural declaration is registered but is
+        // nobody's hostage, so the checker must not call it linear.
+        let e = marrow_turn(d.state.clone(), ":declare structural Copyable")
+        assert e.ok
+        assert e.output.contains("copyable")
+        assert !e.output.contains("linear by declaration")
+        // Redeclaring a bound name is refused rather than silently shadowed.
+        let dup = marrow_turn(e.state.clone(), ":declare unique Ticket")
+        assert !dup.ok
+        assert dup.err.contains("M0301")
+        assert dup.err.contains("already bound")
+        let bad = marrow_turn(e.state.clone(), ":declare liquid Nope")
+        assert !bad.ok
+        assert bad.err.contains("unique")
     }
 }
