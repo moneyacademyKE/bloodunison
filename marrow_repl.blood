@@ -3,9 +3,11 @@ namespace bloodunison
 // Marrow: the three ideas worth keeping, seated directly inside bloodunison's
 // real stateful REPL. No second language, no parallel codebase, no string
 // scraping. It is one MarrowState around ReplState plus:
-//   1. True capability suspension: when evaluation returns an unhandled
-//      ability error, the evaluated Term.Do suspends with a needs[Ability]>
-//      prompt. :provide supplies a real handler and resumes that exact Term.
+//   1. True capability suspension: when evaluation reports an unhandled
+//      ability, the mangled runtime name resolves back through the session's
+//      capability registry to the declared name and real DefinitionRef; the
+//      Term suspends behind a needs[Ability]> prompt and :provide installs a
+//      real handler that resumes that exact Term.
 //   2. Linear escrow: `:linear <name>` marks a session binding Live with its
 //      creation epoch. Exactly one later turn consuming it moves it to
 //      Moved(epoch); a second reference is M0301 citing both epochs.
@@ -24,6 +26,7 @@ pub struct MarrowBinding {
 
 pub struct MarrowSuspension {
     pub ability: str
+    pub ability_ref: DefinitionRef
     pub operation: str
     pub term: Term
     pub env: EvalEnv
@@ -334,18 +337,91 @@ fn marrow_bound_value(state: MarrowState, name: str) -> Option<Value> {
     .None
 }
 
-// Parse the real evaluator's "unhandled ability <Ability>.<op>" message.
+// The evaluator reports an unsatisfied capability as "unhandled ability
+// <m_...>", possibly wrapped in the REPL's "eval error: " prefix. Extract
+// the runtime module identity token from anywhere in the message.
 fn marrow_unhandled_ability(err: str) -> Option<str> {
-    if !err.starts_with("unhandled ability ") {
+    let at = try {
+        err.find("unhandled ability ")?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let rest = err[at + 18u64..err.len()].clone()
+    let t = rest.trim()
+    let end = t.find(" ") ?? t.len()
+    if end == 0u64 { .None } else { .Some(t[0u64..end].clone()) }
+}
+
+// The mangled identity is only a display form. The declared name and the
+// real DefinitionRef live in the session's own capability registry, so the
+// suspension carries the ref the evaluator will actually match against.
+priv struct MarrowAbilityHit {
+    pub name: str
+    pub ability_ref: DefinitionRef
+}
+
+fn marrow_lookup_ability(state: MarrowState, mangled: str) -> Option<MarrowAbilityHit> {
+    let names = state.repl.ctx.abilities.keys_view().to_vec()
+    let i: u64 = 0
+    while i < names.len() {
+        if state.repl.ctx.abilities.lookup(names[i].clone()) is .Some(r) {
+            if runtime_module_name(r) == mangled {
+                return .Some(MarrowAbilityHit { name: names[i].clone(), ability_ref: r })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct MarrowDoSite {
+    pub op_index: i64
+}
+
+// Acyclic structural walk (depth-bounded) for the first unhandled Do.
+fn marrow_find_do(term: Term, want: DefinitionRef, depth: u64) -> Option<MarrowDoSite> {
+    if depth > 16u64 {
         return .None
     }
-    let rest = err[18u64..err.len()].clone()
-    let dot = rest.find(".") ?? rest.len()
-    if dot > 0u64 && dot < rest.len() {
-        .Some(rest[0u64..dot].clone())
-    } else {
-        .Some(rest.clone())
+    match term {
+        Term.Located { inner, .. } => marrow_find_do(inner, want, depth + 1u64)
+        Term.Do { ability, operation, .. } => if ability == want {
+            .Some(MarrowDoSite { op_index: operation.index })
+        } else {
+            .None
+        }
+        Term.Apply { function, arg } => {
+            match marrow_find_do(function, want, depth + 1u64) {
+                .Some(site) => .Some(site)
+                .None => marrow_find_do(arg, want, depth + 1u64)
+            }
+        }
+        Term.Lambda { body, .. } => marrow_find_do(body, want, depth + 1u64)
+        Term.Let { value, body, .. } => {
+            match marrow_find_do(value, want, depth + 1u64) {
+                .Some(site) => .Some(site)
+                .None => marrow_find_do(body, want, depth + 1u64)
+            }
+        }
+        _ => .None
     }
+}
+
+fn marrow_lookup_op(state: MarrowState, ability: str, idx: i64) -> str {
+    let keys = state.repl.ctx.ops.keys_view().to_vec()
+    let prefix = "$ability."
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i].starts_with(prefix) {
+            if state.repl.ctx.ops.lookup(keys[i].clone()) is .Some(v) {
+                if v == idx {
+                    return keys[i][prefix.len()..keys[i].len()].clone()
+                }
+            }
+        }
+        i += 1u64
+    }
+    "?"
 }
 
 fn marrow_do_term(line: str, ctx: ElabCtx) -> Option<Term> {
@@ -363,20 +439,24 @@ fn marrow_do_term(line: str, ctx: ElabCtx) -> Option<Term> {
 }
 
 fn marrow_suspend_from_error(state: MarrowState, line: str, err: str) -> Option<MarrowSuspension> {
-    if marrow_unhandled_ability(err) is .None {
-        return .None
+    let mangled = match marrow_unhandled_ability(err) {
+        .Some(m) => m
+        .None => return .None
     }
-    let ability = marrow_unhandled_ability(err).unwrap_or("?")
-    let term = match marrow_do_term(line.clone(), default_host_eval_ctx()) {
+    let hit = match marrow_lookup_ability(state.clone(), mangled) {
+        .Some(h) => h
+        .None => return .None
+    }
+    let term = match marrow_do_term(line.clone(), state.repl.ctx.clone()) {
         .Some(t) => t
         .None => return .None
     }
-    let fname = match term {
-        Term.Do { ability, .. } => ability
-        _ => name_ref("?")
+    let op = match marrow_find_do(term.clone(), hit.ability_ref.clone(), 0u64) {
+        .Some(site) => marrow_lookup_op(state.clone(), hit.name.clone(), site.op_index)
+        .None => return .None
     }
-    .Some(MarrowSuspension { ability: ability, operation: ability_key(fname), term: term,
-        env: empty_env(), cb: state.repl.codebase.clone(),
+    .Some(MarrowSuspension { ability: hit.name, ability_ref: hit.ability_ref, operation: op,
+        term: term, env: empty_env(), cb: state.repl.codebase.clone(),
         handlers: Vec.new<ActiveHandler>(), epoch: state.epoch.clone() })
 }
 
@@ -384,17 +464,21 @@ fn marrow_resume_with(state: MarrowState, handler: Value) -> MarrowResponse need
     if state.clone().suspended is .None {
         return marrow_err(state, "nothing suspended")
     }
-    let susp = state.clone().suspended.unwrap_or(MarrowSuspension { ability: "?", operation: "?",
+    let susp = state.clone().suspended.unwrap_or(MarrowSuspension { ability: "?", ability_ref: name_ref("?"), operation: "?",
         term: Term.Int(0), env: empty_env(), cb: empty_codebase(),
         handlers: Vec.new<ActiveHandler>(), epoch: 0u64 })
     let hs2 = susp.handlers.clone()
-    hs2.push(ActiveHandler { ability: name_ref(susp.ability.clone()), handler: handler.clone() })
+    hs2.push(ActiveHandler { ability: susp.ability_ref.clone(), handler: handler.clone() })
     let v = try {
         eval_term_with(susp.term.clone(), susp.env.clone(), susp.cb.clone(), hs2)?
     } catch {
         EvalError { message } => {
             if marrow_unhandled_ability(message.clone()) is .Some(next_ab) {
-                let new_susp = MarrowSuspension { ability: next_ab, operation: susp.operation.clone(),
+                let next_name = match marrow_lookup_ability(state.clone(), next_ab.clone()) {
+                    .Some(h) => h.name
+                    .None => next_ab
+                }
+                let new_susp = MarrowSuspension { ability: next_name, ability_ref: susp.ability_ref.clone(), operation: susp.operation.clone(),
                     term: susp.term.clone(), env: susp.env.clone(), cb: susp.cb.clone(),
                     handlers: hs2, epoch: state.epoch.clone() }
                 let next_state = state.clone()
@@ -501,8 +585,8 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
 
     if s.clone().suspended is .Some(susp) {
         if cmd == ":provide" {
-            let h = match marrow_do_term(arg.clone(), default_host_eval_ctx()) {
-                .Some(t) => eval_term(t, empty_env(), empty_codebase()) ?? Value.VInt(0)
+            let h = match marrow_do_term(arg.clone(), s.repl.ctx.clone()) {
+                .Some(t) => eval_term(t, empty_env(), s.repl.codebase.clone()) ?? Value.VInt(0)
                 .None => return marrow_err(s, "provide expects a handler expression")
             }
             return marrow_resume_with(s, h)
@@ -773,5 +857,24 @@ test "inferred linear types enter escrow without the operator asking" {
         assert e.output.contains("escrow empty")
         let p2 = marrow_turn(p1.state, ":quit")
         assert p2.quit
+    }
+}
+
+test "needs[State]> arms live and :provide resumes the suspended term" {
+    provide { std.sys.Host } {
+        let r1 = marrow_turn(new_marrow(), "(do State get)")
+        assert r1.ok
+        assert r1.output.contains("suspended on needs[State]>")
+        assert r1.prompt.starts_with("needs[State]>")
+        let st = marrow_turn(r1.state.clone(), ":stack")
+        assert st.ok
+        assert st.output.contains("get")
+        let ab = marrow_turn(r1.state.clone(), ":abort")
+        assert ab.ok
+        assert ab.prompt == "marrow> "
+        let r2 = marrow_turn(r1.state.clone(), ":provide (lam (op args) 40)")
+        assert r2.ok
+        assert r2.output.contains("resumed: Int(40)")
+        assert r2.prompt == "marrow> "
     }
 }
