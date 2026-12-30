@@ -1,0 +1,181 @@
+namespace bloodunison
+
+// The layout and linearity pass over Blood's own Type and TypeDeclaration inside a
+// Codebase. It lives beside the type representation, not inside the REPL module:
+// size, alignment, and whether a type is linear by declaration are questions about
+// the language. Marrow's :xray is only one caller of them.
+
+// Layout and linearity come from Blood's own Type/TypeDeclaration in the
+// codebase. No guessing from the runtime Value's shape.
+pub struct Layout {
+    pub size: u64
+    pub align: u64
+    pub mode: str
+}
+
+fn align_up(n: u64, a: u64) -> u64 {
+    if a <= 1u64 { n } else { ((n + a - 1u64) / a) * a }
+}
+
+fn builtin_layout(b: BuiltinType) -> Layout {
+    match b {
+        BuiltinType.IntType => Layout { size: 8u64, align: 8u64, mode: "Copy" }
+        BuiltinType.FloatType => Layout { size: 8u64, align: 8u64, mode: "Copy" }
+        BuiltinType.BoolType => Layout { size: 1u64, align: 1u64, mode: "Copy" }
+        BuiltinType.TextType => Layout { size: 24u64, align: 8u64, mode: "Owned" }
+        BuiltinType.ListType => Layout { size: 24u64, align: 8u64, mode: "Owned" }
+        BuiltinType.HandlerType => Layout { size: 16u64, align: 8u64, mode: "Linear(handler)" }
+    }
+}
+
+fn typeref_layout(r: TypeRef, cb: Codebase, depth: u64) -> Layout {
+    match r {
+        TypeRef.TypeRefBuiltin(b) => builtin_layout(b)
+        TypeRef.TypeRefVar(_) => Layout { size: 8u64, align: 8u64, mode: "Param" }
+        TypeRef.TypeCon(name) => ref_layout(name, cb, depth + 1u64)
+    }
+}
+
+fn ref_layout(r: DefinitionRef, cb: Codebase, depth: u64) -> Layout {
+    if depth > 8u64 {
+        return Layout { size: 8u64, align: 8u64, mode: "Recursive" }
+    }
+    match cb.lookup(r) {
+        .Some(d) => match d {
+            Definition.TypeDef(decl) => decl_layout(decl, cb, depth)
+            _ => Layout { size: 8u64, align: 8u64, mode: "Term" }
+        }
+        .None => Layout { size: 8u64, align: 8u64, mode: "Unknown" }
+    }
+}
+
+fn ctors_layout(mode: str, ctors: Vec<Constructor>, cb: Codebase, depth: u64) -> Layout {
+    let count = ctors.len()
+    let tagged = count > 1u64
+    let tag = if tagged { 8u64 } else { 0u64 }
+    let max_align: u64 = if tagged { 8u64 } else { 1u64 }
+    let max_size: u64 = 0u64
+    let i: u64 = 0
+    while i < count {
+        let args = ctors[i].args.clone()
+        let payload: u64 = 0u64
+        let j: u64 = 0
+        while j < args.len() {
+            let l = typeref_layout(args[j].clone(), cb, depth + 1u64)
+            payload += align_up(l.size, l.align)
+            if l.align > max_align { max_align = l.align }
+            j += 1
+        }
+        if payload > max_size { max_size = payload }
+        i += 1
+    }
+    Layout { size: align_up(tag + max_size, max_align), align: max_align, mode: mode.clone() }
+}
+
+fn decl_layout(decl: TypeDeclaration, cb: Codebase, depth: u64) -> Layout {
+    match decl {
+        TypeDeclaration.Structural { constructors, .. } => ctors_layout("Structural", constructors, cb, depth)
+        TypeDeclaration.Unique { constructors, .. } => ctors_layout("Unique(linear)", constructors, cb, depth)
+    }
+}
+
+fn type_layout_at(t: Type, cb: Codebase, depth: u64) -> Layout {
+    if depth > 8u64 {
+        return Layout { size: 8u64, align: 8u64, mode: "Recursive" }
+    }
+    match t {
+        Type.Builtin(b) => builtin_layout(b)
+        Type.App { name, .. } => ref_layout(name, cb, depth + 1u64)
+        Type.Fn { .. } => Layout { size: 16u64, align: 8u64, mode: "Fn" }
+        Type.TypeVar(_) => Layout { size: 8u64, align: 8u64, mode: "TypeVar" }
+        Type.AbilityVar(_) => Layout { size: 8u64, align: 8u64, mode: "AbilityVar" }
+    }
+}
+
+pub fn type_layout(t: Type, cb: Codebase) -> Layout {
+    type_layout_at(t, cb, 0u64)
+}
+
+// Linearity has two very different sources and Marrow must not conflate
+// them. "decl" is Blood's real answer: the type is declared `unique`, so a
+// value of it is linear by construction. "need" is a standing, unsatisfied
+// capability obligation — worth escrowing, but it is not the same claim, and
+// reporting it as linearity would be a lie about what the checker decided.
+fn linearity_at(t: Type, cb: Codebase, depth: u64) -> str {
+    if depth > 8u64 { return "copyable" }
+    match t {
+        Type.Builtin(b) => match b {
+            BuiltinType.HandlerType => "decl"
+            _ => "copyable"
+        }
+        Type.Fn { reqs, .. } => if reqs.abilities.len() > 0u64 { "need" } else { "copyable" }
+        Type.App { name, args } => {
+            let own = match cb.lookup(name) {
+                .Some(d) => match d {
+                    Definition.TypeDef(decl) => match decl {
+                        TypeDeclaration.Unique { .. } => "decl"
+                        TypeDeclaration.Structural { .. } => "copyable"
+                    }
+                    _ => "copyable"
+                }
+                .None => "copyable"
+            }
+            if own != "copyable" {
+                own
+            } else {
+                let best = "copyable"
+                let i: u64 = 0
+                while i < args.len() && best != "decl" {
+                    let r = linearity_at(args[i].clone(), cb, depth + 1u64)
+                    if r == "decl" { best = "decl" }
+                    if r == "need" && best == "copyable" { best = "need" }
+                    i += 1
+                }
+                best
+            }
+        }
+        _ => "copyable"
+    }
+}
+
+pub fn type_is_linear(t: Type, cb: Codebase) -> bool {
+    let v = linearity_at(t, cb, 0u64)
+    v == "decl" || v == "need"
+}
+
+// The sentence Marrow is allowed to print: it names WHICH authority fired.
+pub fn linear_source(t: Type, cb: Codebase) -> str {
+    match linearity_at(t, cb, 0u64) {
+        "decl" => "unique declaration"
+        "need" => "unsatisfied needs"
+        _ => ""
+    }
+}
+test "the layout pass reads the type, not a value shape" {
+    provide { std.sys.Host } {
+        let cb = empty_codebase()
+        let i = type_layout(Type.Builtin(BuiltinType.IntType), cb)
+        assert i.size == 8u64
+        assert i.mode == "Copy"
+        let b = type_layout(Type.Builtin(BuiltinType.BoolType), cb)
+        assert b.size == 1u64
+        assert b.align == 1u64
+        let s = type_layout(Type.Builtin(BuiltinType.TextType), cb)
+        assert s.mode == "Owned"
+        // An unregistered name is nobody's resource: no declaration, no verdict.
+        let u = type_layout(Type.App { name: name_ref("nope"), args: Vec.new<Type>() }, cb)
+        assert u.mode == "Unknown"
+        assert !type_is_linear(Type.App { name: name_ref("nope"), args: Vec.new<Type>() }, cb)
+        assert linear_source(Type.Builtin(BuiltinType.IntType), cb) == ""
+    }
+}
+
+test "layout arithmetic lives in one module only" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("marrow_repl.blood")?
+        // Absence gate: the REPL reports the pass, it does not re-derive it.
+        assert !src.contains("struct MarrowLayout")
+        assert !src.contains("size: 8u64, align: 8u64")
+        assert src.contains("type_layout(")
+    }
+}

@@ -173,159 +173,13 @@ pub fn marrow_inspect(v: Value, depth: u64) -> str {
     pad
 }
 
-// Layout and linearity come from Blood's own Type/TypeDeclaration in the
-// codebase. No guessing from the runtime Value's shape.
-pub struct MarrowLayout {
-    pub size: u64
-    pub align: u64
-    pub mode: str
-}
-
-fn marrow_align_up(n: u64, a: u64) -> u64 {
-    if a <= 1u64 { n } else { ((n + a - 1u64) / a) * a }
-}
-
-fn marrow_builtin_layout(b: BuiltinType) -> MarrowLayout {
-    match b {
-        BuiltinType.IntType => MarrowLayout { size: 8u64, align: 8u64, mode: "Copy" }
-        BuiltinType.FloatType => MarrowLayout { size: 8u64, align: 8u64, mode: "Copy" }
-        BuiltinType.BoolType => MarrowLayout { size: 1u64, align: 1u64, mode: "Copy" }
-        BuiltinType.TextType => MarrowLayout { size: 24u64, align: 8u64, mode: "Owned" }
-        BuiltinType.ListType => MarrowLayout { size: 24u64, align: 8u64, mode: "Owned" }
-        BuiltinType.HandlerType => MarrowLayout { size: 16u64, align: 8u64, mode: "Linear(handler)" }
-    }
-}
-
-fn marrow_typeref_layout(r: TypeRef, cb: Codebase, depth: u64) -> MarrowLayout {
-    match r {
-        TypeRef.TypeRefBuiltin(b) => marrow_builtin_layout(b)
-        TypeRef.TypeRefVar(_) => MarrowLayout { size: 8u64, align: 8u64, mode: "Param" }
-        TypeRef.TypeCon(name) => marrow_ref_layout(name, cb, depth + 1u64)
-    }
-}
-
-fn marrow_ref_layout(r: DefinitionRef, cb: Codebase, depth: u64) -> MarrowLayout {
-    if depth > 8u64 {
-        return MarrowLayout { size: 8u64, align: 8u64, mode: "Recursive" }
-    }
-    match cb.lookup(r) {
-        .Some(d) => match d {
-            Definition.TypeDef(decl) => marrow_decl_layout(decl, cb, depth)
-            _ => MarrowLayout { size: 8u64, align: 8u64, mode: "Term" }
-        }
-        .None => MarrowLayout { size: 8u64, align: 8u64, mode: "Unknown" }
-    }
-}
-
-fn marrow_ctors_layout(mode: str, ctors: Vec<Constructor>, cb: Codebase, depth: u64) -> MarrowLayout {
-    let count = ctors.len()
-    let tagged = count > 1u64
-    let tag = if tagged { 8u64 } else { 0u64 }
-    let max_align: u64 = if tagged { 8u64 } else { 1u64 }
-    let max_size: u64 = 0u64
-    let i: u64 = 0
-    while i < count {
-        let args = ctors[i].args.clone()
-        let payload: u64 = 0u64
-        let j: u64 = 0
-        while j < args.len() {
-            let l = marrow_typeref_layout(args[j].clone(), cb, depth + 1u64)
-            payload += marrow_align_up(l.size, l.align)
-            if l.align > max_align { max_align = l.align }
-            j += 1
-        }
-        if payload > max_size { max_size = payload }
-        i += 1
-    }
-    MarrowLayout { size: marrow_align_up(tag + max_size, max_align), align: max_align, mode: mode.clone() }
-}
-
-fn marrow_decl_layout(decl: TypeDeclaration, cb: Codebase, depth: u64) -> MarrowLayout {
-    match decl {
-        TypeDeclaration.Structural { constructors, .. } => marrow_ctors_layout("Structural", constructors, cb, depth)
-        TypeDeclaration.Unique { constructors, .. } => marrow_ctors_layout("Unique(linear)", constructors, cb, depth)
-    }
-}
-
-fn marrow_type_layout_at(t: Type, cb: Codebase, depth: u64) -> MarrowLayout {
-    if depth > 8u64 {
-        return MarrowLayout { size: 8u64, align: 8u64, mode: "Recursive" }
-    }
-    match t {
-        Type.Builtin(b) => marrow_builtin_layout(b)
-        Type.App { name, .. } => marrow_ref_layout(name, cb, depth + 1u64)
-        Type.Fn { .. } => MarrowLayout { size: 16u64, align: 8u64, mode: "Fn" }
-        Type.TypeVar(_) => MarrowLayout { size: 8u64, align: 8u64, mode: "TypeVar" }
-        Type.AbilityVar(_) => MarrowLayout { size: 8u64, align: 8u64, mode: "AbilityVar" }
-    }
-}
-
-pub fn marrow_type_layout(t: Type, cb: Codebase) -> MarrowLayout {
-    marrow_type_layout_at(t, cb, 0u64)
-}
-
-// Linearity has two very different sources and Marrow must not conflate
-// them. "decl" is Blood's real answer: the type is declared `unique`, so a
-// value of it is linear by construction. "need" is a standing, unsatisfied
-// capability obligation — worth escrowing, but it is not the same claim, and
-// reporting it as linearity would be a lie about what the checker decided.
-fn marrow_linearity_at(t: Type, cb: Codebase, depth: u64) -> str {
-    if depth > 8u64 { return "copyable" }
-    match t {
-        Type.Builtin(b) => match b {
-            BuiltinType.HandlerType => "decl"
-            _ => "copyable"
-        }
-        Type.Fn { reqs, .. } => if reqs.abilities.len() > 0u64 { "need" } else { "copyable" }
-        Type.App { name, args } => {
-            let own = match cb.lookup(name) {
-                .Some(d) => match d {
-                    Definition.TypeDef(decl) => match decl {
-                        TypeDeclaration.Unique { .. } => "decl"
-                        TypeDeclaration.Structural { .. } => "copyable"
-                    }
-                    _ => "copyable"
-                }
-                .None => "copyable"
-            }
-            if own != "copyable" {
-                own
-            } else {
-                let best = "copyable"
-                let i: u64 = 0
-                while i < args.len() && best != "decl" {
-                    let r = marrow_linearity_at(args[i].clone(), cb, depth + 1u64)
-                    if r == "decl" { best = "decl" }
-                    if r == "need" && best == "copyable" { best = "need" }
-                    i += 1
-                }
-                best
-            }
-        }
-        _ => "copyable"
-    }
-}
-
-pub fn marrow_type_is_linear(t: Type, cb: Codebase) -> bool {
-    let v = marrow_linearity_at(t, cb, 0u64)
-    v == "decl" || v == "need"
-}
-
-// The sentence Marrow is allowed to print: it names WHICH authority fired.
-pub fn marrow_linear_source(t: Type, cb: Codebase) -> str {
-    match marrow_linearity_at(t, cb, 0u64) {
-        "decl" => "unique declaration"
-        "need" => "unsatisfied needs"
-        _ => ""
-    }
-}
 
 fn marrow_linear_sources(s: MarrowState, fresh: Vec<str>) -> str {
     let parts = Vec.new<str>()
     let i: u64 = 0
     while i < fresh.len() {
         if marrow_named_type(s, fresh[i].clone()) is .Some(t) {
-            let src = marrow_linear_source(t, s.repl.codebase)
+            let src = linear_source(t, s.repl.codebase)
             if !src.is_empty() { parts.push(src) }
         }
         i += 1u64
@@ -421,7 +275,7 @@ fn marrow_register_decl(move s: MarrowState, name: str, decl: TypeDeclaration, l
     s.repl.cache.put_term(cr.clone(), ty)
     s.repl.ctx = s.repl.ctx.with_name(name, cr)
     s.repl.defined_names.push(name.clone())
-    let lin = marrow_linear_source(ty, s.repl.codebase)
+    let lin = linear_source(ty, s.repl.codebase)
     let note = if lin == "unique declaration" { "linear by declaration" } else { "copyable" }
     marrow_ok(s, "declared $name ($label): $note")
 }
@@ -739,7 +593,7 @@ fn marrow_new_linear_names(s: MarrowState, before: Vec<str>) -> Vec<str> {
         }
         if !seen && !escrowed {
             if marrow_named_type(s, name) is .Some(t) {
-                if marrow_type_is_linear(t, s.repl.codebase) {
+                if type_is_linear(t, s.repl.codebase) {
                     out.push(name)
                 }
             }
@@ -838,8 +692,8 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     if cmd == ":xray" || cmd == ":inspect" {
         let name = marrow_first_word(arg.clone())
         if marrow_named_type(s.clone(), name.clone()) is .Some(nt) {
-            let l = marrow_type_layout(nt.clone(), s.repl.codebase.clone())
-            let lin = marrow_type_is_linear(nt.clone(), s.repl.codebase.clone())
+            let l = type_layout(nt.clone(), s.repl.codebase.clone())
+            let lin = type_is_linear(nt.clone(), s.repl.codebase.clone())
             let ty = marrow_type_display(s.clone(), nt)
             return marrow_ok(s, "$name : $ty\n  size=${l.size} align=${l.align} mode=${l.mode} linear=${lin}")
         }
@@ -858,8 +712,8 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         } catch {
             e => return marrow_err(s, "type error: ${describe_inference_error(e)}")
         }
-        let l = marrow_type_layout(t.clone(), s.repl.codebase.clone())
-        let lin = marrow_type_is_linear(t.clone(), s.repl.codebase.clone())
+        let l = type_layout(t.clone(), s.repl.codebase.clone())
+        let lin = type_is_linear(t.clone(), s.repl.codebase.clone())
         let ty = marrow_type_display(s.clone(), t.clone())
         let v = try {
             eval_term_host(elab.term, empty_env(), s.repl.codebase.clone())?
