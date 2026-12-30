@@ -334,6 +334,58 @@ fn marrow_linear_sources(s: MarrowState, fresh: Vec<str>) -> str {
 }
 
 // The compiler's own Type for a name defined in the session.
+// A declared type is an identity with a session name. Printing it as a bare
+// content hash drops that name exactly where :xray is trying to report a verdict.
+pub fn marrow_type_display(state: MarrowState, t: Type) -> str {
+    let raw = pretty_print(t.clone())
+    match t {
+        Type.App { name, args } => {
+            let d = marrow_decl_name(state.clone(), name)
+            if d == "" {
+                raw
+            } else if args.len() == 0u64 {
+                d
+            } else {
+                let parts = Vec.new<str>()
+                let i: u64 = 0
+                while i < args.len() {
+                    parts.push(marrow_type_display(state.clone(), args[i].clone()))
+                    i += 1
+                }
+                "$d<${std.text.join(parts, ", ")}>"
+            }
+        }
+        _ => raw
+    }
+}
+
+fn marrow_decl_name(state: MarrowState, want: DefinitionRef) -> str {
+    let names = state.repl.defined_names.clone()
+    let i: u64 = 0
+    while i < names.len() {
+        if state.repl.ctx.names.lookup(names[i].clone()) is .Some(bound) {
+            if marrow_decl_for(bound, want.clone(), state.repl.codebase) {
+                return names[i].clone()
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+fn marrow_decl_for(bound: DefinitionRef, want: DefinitionRef, cb: Codebase) -> bool {
+    match cb.lookup(bound) {
+        .Some(d) => match d {
+            Definition.TermDef { term, .. } => match term {
+                Term.Construct { ctor_ref, args } => ctor_ref == want && args.len() == 0u64
+                _ => false
+            }
+            _ => false
+        }
+        .None => false
+    }
+}
+
 pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
     match state.repl.ctx.names.lookup(name) {
         .Some(r) => match state.repl.codebase.lookup(r) {
@@ -353,34 +405,45 @@ pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
 // never had one to give. :declare registers a real TypeDeclaration.Unique /
 // .Structural in the session Codebase and binds the name in ElabCtx, which
 // puts the compiler's answer on the path :xray and escrow already read.
+// A declaration nothing can inhabit is a verdict with no case to apply it to.
+// Marrow registers both halves: the TypeDeclaration (the compiler's linearity
+// answer) and a nullary constructor term bound to the name, so the name denotes
+// a real value instead of dying as "eval error: ref is not a TermDef".
 fn marrow_register_decl(move s: MarrowState, name: str, decl: TypeDeclaration, label: str) -> MarrowResponse {
     let r = s.repl.codebase.insert(Definition.TypeDef(decl.clone()))
-    let ty = Type.App { name: r, args: Vec.new<Type>() }
-    s.repl.cache.put_term(r, ty)
-    s.repl.ctx = s.repl.ctx.with_name(name, r)
+    let ty = Type.App { name: r.clone(), args: Vec.new<Type>() }
+    s.repl.cache.put_term(r.clone(), ty.clone())
+    let ctor = Definition.TermDef {
+        term: Term.Construct { ctor_ref: r, args: Vec.new<Term>() }
+        typ: ty.clone()
+    }
+    let cr = s.repl.codebase.insert(ctor)
+    s.repl.cache.put_term(cr.clone(), ty)
+    s.repl.ctx = s.repl.ctx.with_name(name, cr)
     s.repl.defined_names.push(name.clone())
     let lin = marrow_linear_source(ty, s.repl.codebase)
     let note = if lin == "unique declaration" { "linear by declaration" } else { "copyable" }
     marrow_ok(s, "declared $name ($label): $note")
 }
 
-fn marrow_declare(state: MarrowState, spec: str) -> MarrowResponse {
+pub struct MarrowDeclForm {
+    pub kind: str
+    pub name: str
+}
+
+// Shared by the `:declare` command and the surface `(unique Name)` form, so the
+// two can never disagree about what a declaration does.
+fn marrow_declare_kind(state: MarrowState, kind: str, name: str) -> MarrowResponse {
     let s = state.clone()
-    let words = spec.split(" ")
-    if words.len() < 2u64 {
-        return marrow_err(s, "M0301: :declare needs `:declare unique|structural <Name>`")
-    }
-    let kind = words[0].trim()
-    let name = words[1].trim()
-    if name.is_empty() {
-        return marrow_err(s, "M0301: :declare needs a type name")
+    if !marrow_valid_type_name(name) {
+        return marrow_err(s, "M0301: not a type name: $name")
     }
     if s.repl.ctx.names.lookup(name.clone()) is .Some(_) {
         return marrow_err(s, "M0301: $name is already bound in this session")
     }
+    let ctors = Vec.new<Constructor>()
+    ctors.push(Constructor { name: LocalVar { index: 0 }, args: Vec.new<TypeRef>() })
     if kind == "unique" {
-        let ctors = Vec.new<Constructor>()
-        ctors.push(Constructor { name: LocalVar { index: 0 }, args: Vec.new<TypeRef>() })
         let decl = TypeDeclaration.Unique {
             name: LocalVar { index: 0 }
             guid: "marrow:$name"
@@ -390,8 +453,6 @@ fn marrow_declare(state: MarrowState, spec: str) -> MarrowResponse {
         return marrow_register_decl(s, name, decl, "unique")
     }
     if kind == "structural" {
-        let ctors = Vec.new<Constructor>()
-        ctors.push(Constructor { name: LocalVar { index: 0 }, args: Vec.new<TypeRef>() })
         let decl = TypeDeclaration.Structural {
             name: LocalVar { index: 0 }
             parameters: Vec.new<LocalVar>()
@@ -399,7 +460,52 @@ fn marrow_declare(state: MarrowState, spec: str) -> MarrowResponse {
         }
         return marrow_register_decl(s, name, decl, "structural")
     }
-    marrow_err(s, "M0301: :declare kind must be `unique` or `structural`")
+    marrow_err(s, "M0301: declaration kind must be `unique` or `structural`")
+}
+
+fn marrow_valid_type_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if !marrow_ident_byte(name.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// (unique Ticket) and (structural Copyable) are the language's own declaration
+// forms. Marrow reads them ahead of the evaluator: the surface parser has no
+// type-declaration rule, so it would report the head as an undefined name.
+// :declare is now an alias onto this same door, not a side channel around it.
+pub fn marrow_surface_decl(line: str) -> Option<MarrowDeclForm> {
+    let t = line.trim()
+    if !t.starts_with("(") || !t.ends_with(")") {
+        return .None
+    }
+    let inner = t[1u64..t.len() - 1u64].trim()
+    let sp = inner.find(" ") ?? inner.len()
+    let kind = inner[0u64..sp].trim()
+    let name = inner[sp..inner.len()].trim()
+    if kind != "unique" && kind != "structural" {
+        return .None
+    }
+    if !marrow_valid_type_name(name) {
+        return .None
+    }
+    .Some(MarrowDeclForm { kind: kind, name: name })
+}
+
+fn marrow_declare(state: MarrowState, spec: str) -> MarrowResponse {
+    let s = state.clone()
+    let words = spec.split(" ")
+    if words.len() < 2u64 {
+        return marrow_err(s, "M0301: :declare needs `:declare unique|structural <Name>`")
+    }
+    marrow_declare_kind(s, words[0].trim(), words[1].trim())
 }
 
 // The evaluator reports an unsatisfied capability as "unhandled ability
@@ -734,7 +840,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         if marrow_named_type(s.clone(), name.clone()) is .Some(nt) {
             let l = marrow_type_layout(nt.clone(), s.repl.codebase.clone())
             let lin = marrow_type_is_linear(nt.clone(), s.repl.codebase.clone())
-            let ty = pretty_print(nt)
+            let ty = marrow_type_display(s.clone(), nt)
             return marrow_ok(s, "$name : $ty\n  size=${l.size} align=${l.align} mode=${l.mode} linear=${lin}")
         }
         let surf = try {
@@ -754,7 +860,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         }
         let l = marrow_type_layout(t.clone(), s.repl.codebase.clone())
         let lin = marrow_type_is_linear(t.clone(), s.repl.codebase.clone())
-        let ty = pretty_print(t)
+        let ty = marrow_type_display(s.clone(), t.clone())
         let v = try {
             eval_term_host(elab.term, empty_env(), s.repl.codebase.clone())?
         } catch {
@@ -778,6 +884,10 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             return marrow_err(s, "M0301: ${b.name} already consumed at epoch ${b.consumed_at} (created epoch ${b.epoch})")
         }
         bi += 1u64
+    }
+
+    if marrow_surface_decl(line.clone()) is .Some(d) {
+        return marrow_declare_kind(s, d.kind.clone(), d.name.clone())
     }
 
     // Real REPL evaluation: parse -> elaborate -> infer -> evaluate.
@@ -968,5 +1078,42 @@ test "the two linearity authorities are reported as different claims" {
         let bad = marrow_turn(e.state.clone(), ":declare liquid Nope")
         assert !bad.ok
         assert bad.err.contains("unique")
+    }
+}
+
+test "unique and structural are surface declaration forms with inhabitants" {
+    provide { std.sys.Host } {
+        // No `:` command involved: the language declares the type itself.
+        let r1 = marrow_turn(new_marrow(), "(unique Ticket)")
+        assert r1.ok
+        assert r1.output.contains("declared Ticket (unique)")
+        // A verdict with nothing to apply it to is decoration. The name denotes
+        // a real value, so the old dead end must not come back.
+        let r2 = marrow_turn(r1.state.clone(), "(Ticket)")
+        assert r2.ok
+        assert !r2.err.contains("not a TermDef")
+        // And the report keeps the session name instead of the content hash.
+        let r3 = marrow_turn(r2.state.clone(), ":xray (Ticket)")
+        assert r3.ok
+        assert r3.output.contains(": Ticket")
+        assert r3.output.contains("linear=true")
+        // structural inhabits too, and stays nobody's hostage.
+        let c1 = marrow_turn(new_marrow(), "(structural Copy)")
+        assert c1.ok
+        assert c1.output.contains("copyable")
+        let c2 = marrow_turn(c1.state.clone(), "(Copy)")
+        assert c2.ok
+        let c3 = marrow_turn(c2.state.clone(), ":xray (Copy)")
+        assert c3.ok
+        assert c3.output.contains("linear=false")
+        // A redeclaration is refused, not silently shadowed.
+        let dup = marrow_turn(r3.state.clone(), "(unique Ticket)")
+        assert !dup.ok
+        assert dup.err.contains("M0301")
+        // A shape that only LOOKS like a declaration is left for the evaluator
+        // rather than being swallowed as one.
+        let notdecl = marrow_turn(new_marrow(), "(unique two names)")
+        assert !notdecl.ok
+        assert !notdecl.err.contains("M0301")
     }
 }
