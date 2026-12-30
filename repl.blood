@@ -225,7 +225,66 @@ priv fn repl_define_line(mut state: ReplState, form: DefineForm) -> str {
     state.cache.put_term(r, typ.clone())
     state.ctx = state.ctx.with_name(form.name.clone(), r)
     record_defined_name(mut state, form.name.clone())
-    "defined ${form.name} : ${pretty_print(typ)}"
+    "defined ${form.name} : ${repl_type_display(state, typ)}"
+}
+
+/// The session-aware type renderer, and the only one.
+/// pretty_print alone turns a declared type into its content hash, which drops
+/// the name exactly where a report is trying to state a verdict. Every path that
+/// prints a session type for a human goes through here, so the define report and
+/// an inspector can never disagree about what a type is called.
+pub fn repl_type_display(state: ReplState, t: Type) -> str {
+    let raw = pretty_print(t.clone())
+    match t {
+        Type.App { name, args } => {
+            let d = repl_decl_name(state, name)
+            if d.is_empty() {
+                raw
+            } else if args.len() == 0u64 {
+                d
+            } else {
+                let parts = Vec.new<str>()
+                let i: u64 = 0
+                while i < args.len() {
+                    parts.push(repl_type_display(state, args[i].clone()))
+                    i += 1
+                }
+                let inner = std.text.join(parts, ", ")
+                "$d<$inner>"
+            }
+        }
+        _ => raw
+    }
+}
+
+/// The session name bound to a declared type, or empty when it is anonymous.
+priv fn repl_decl_name(state: ReplState, want: DefinitionRef) -> str {
+    let i: u64 = 0
+    while i < state.defined_names.len() {
+        let nm = state.defined_names[i].clone()
+        if state.ctx.names.lookup(nm.clone()) is .Some(bound) {
+            if repl_decl_for(bound, want.clone(), state.codebase) {
+                return nm
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// A session name denotes a declared type when it binds that type's nullary
+/// constructor, the term a declaration hangs off its TypeDeclaration.
+priv fn repl_decl_for(bound: DefinitionRef, want: DefinitionRef, cb: Codebase) -> bool {
+    match cb.lookup(bound) {
+        .Some(d) => match d {
+            Definition.TermDef { term, .. } => match term {
+                Term.Construct { ctor_ref, args } => ctor_ref == want && args.len() == 0u64
+                _ => false
+            }
+            _ => false
+        }
+        .None => false
+    }
 }
 
 priv fn repl_vars_line(state: ReplState) -> str {
@@ -396,7 +455,7 @@ pub fn repl_eval_line_host(mut state: ReplState, line: str) -> ReplOutcome needs
         } catch {
             e => return err_outcome("define", "type error: ${describe_inference_error(e)}")
         }
-        let t_str = pretty_print(typ.clone())
+        let t_str = repl_type_display(state, typ.clone())
         let def = Definition.TermDef { term: term, typ: typ.clone() }
         let hx = ref_hex(DefinitionRef { hash: hash_of_definition(def.clone()) })
         push_undo(mut state)

@@ -39,11 +39,21 @@ pub struct MarrowSuspension {
     pub epoch: u64
 }
 
+// One addressable point in the session's branch history: everything a turn
+// could resume from, captured before the child went its own way.
+pub struct MarrowFork {
+    pub repl: ReplState
+    pub escrow: Vec<MarrowBinding>
+    pub suspended: Option<MarrowSuspension>
+    pub epoch: u64
+}
+
 pub struct MarrowState {
     pub repl: ReplState
     pub escrow: Vec<MarrowBinding>
     pub suspended: Option<MarrowSuspension>
     pub epoch: u64
+    pub forks: Vec<MarrowFork>
 }
 
 pub struct MarrowResponse {
@@ -55,13 +65,56 @@ pub struct MarrowResponse {
     pub quit: bool
 }
 
+// Branch lineage belongs to the session, not to the suspended prompt, so both
+// commands answer the same way whether or not a turn is parked on needs[State]>.
+fn marrow_back(move s: MarrowState) -> MarrowResponse {
+    let parent = try {
+        s.forks.pop()?
+    } catch {
+        std.NotFound { .. } => return marrow_err(s, "M0301: no parent branch to return to")
+    }
+    let pab = match parent.suspended {
+        .Some(x) => x.ability.clone()
+        .None => "trunk"
+    }
+    let pepoch = parent.epoch.clone()
+    let depth = s.forks.len()
+    let back = MarrowState { repl: parent.repl, escrow: parent.escrow, suspended: parent.suspended,
+        epoch: parent.epoch, forks: s.forks.clone() }
+    return marrow_ok(back, "returned to parent branch (epoch ${pepoch}, needs[${pab}], ${depth} above trunk)")
+}
+
+fn marrow_branches(move s: MarrowState) -> MarrowResponse {
+    if s.forks.is_empty() {
+        return marrow_ok(s, "no parent branches: this is the trunk")
+    }
+    let rows = Vec.new<str>()
+    let fi: u64 = 0
+    while fi < s.forks.len() {
+        let f = s.forks[fi].clone()
+        let fab = match f.suspended {
+            .Some(x) => x.ability.clone()
+            .None => "trunk"
+        }
+        rows.push("branch ${fi + 1u64}: epoch ${f.epoch} needs[${fab}]")
+        fi += 1u64
+    }
+    return marrow_ok(s, std.text.join(rows, "\n"))
+}
+
+pub fn marrow_fork_of(state: MarrowState) -> MarrowFork {
+    MarrowFork { repl: state.repl.clone(), escrow: state.escrow.clone(),
+        suspended: state.suspended.clone(), epoch: state.epoch.clone() }
+}
+
 pub fn new_marrow() -> MarrowState {
     let ops = Vec.new<str>()
     ops.push("get")
     ops.push("put")
     let repl = new_host_repl()
     repl.ctx = repl.ctx.with_ability("State", name_ref("State"), ops)
-    MarrowState { repl: repl, escrow: Vec.new<MarrowBinding>(), suspended: .None, epoch: 0u64 }
+    MarrowState { repl: repl, escrow: Vec.new<MarrowBinding>(), suspended: .None, epoch: 0u64,
+        forks: Vec.new<MarrowFork>() }
 }
 
 fn marrow_ok(state: MarrowState, move output: str) -> MarrowResponse {
@@ -187,57 +240,11 @@ fn marrow_linear_sources(s: MarrowState, fresh: Vec<str>) -> str {
     if parts.is_empty() { "inferred linear" } else { std.text.join(parts, ", ") }
 }
 
-// The compiler's own Type for a name defined in the session.
-// A declared type is an identity with a session name. Printing it as a bare
-// content hash drops that name exactly where :xray is trying to report a verdict.
+// One session-aware type renderer, owned by the REPL (repl_type_display): the
+// define report and :xray both call it, so neither can print a declared type as
+// a bare content hash while the other keeps its name.
 pub fn marrow_type_display(state: MarrowState, t: Type) -> str {
-    let raw = pretty_print(t.clone())
-    match t {
-        Type.App { name, args } => {
-            let d = marrow_decl_name(state.clone(), name)
-            if d == "" {
-                raw
-            } else if args.len() == 0u64 {
-                d
-            } else {
-                let parts = Vec.new<str>()
-                let i: u64 = 0
-                while i < args.len() {
-                    parts.push(marrow_type_display(state.clone(), args[i].clone()))
-                    i += 1
-                }
-                "$d<${std.text.join(parts, ", ")}>"
-            }
-        }
-        _ => raw
-    }
-}
-
-fn marrow_decl_name(state: MarrowState, want: DefinitionRef) -> str {
-    let names = state.repl.defined_names.clone()
-    let i: u64 = 0
-    while i < names.len() {
-        if state.repl.ctx.names.lookup(names[i].clone()) is .Some(bound) {
-            if marrow_decl_for(bound, want.clone(), state.repl.codebase) {
-                return names[i].clone()
-            }
-        }
-        i += 1
-    }
-    ""
-}
-
-fn marrow_decl_for(bound: DefinitionRef, want: DefinitionRef, cb: Codebase) -> bool {
-    match cb.lookup(bound) {
-        .Some(d) => match d {
-            Definition.TermDef { term, .. } => match term {
-                Term.Construct { ctor_ref, args } => ctor_ref == want && args.len() == 0u64
-                _ => false
-            }
-            _ => false
-        }
-        .None => false
-    }
+    repl_type_display(state.repl, t)
 }
 
 pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
@@ -625,14 +632,23 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             return marrow_ok(s, "needs[${susp.ability}]> ${susp.operation} (epoch ${susp.epoch})")
         }
         if cmd == ":fork" {
-            let fork = s.clone()
-            return MarrowResponse { state: fork, ok: true, prompt: marrow_prompt(fork.clone()),
-                output: "forked suspended state (ability ${susp.ability}, epoch ${susp.epoch})", err: "", quit: false }
+            let from = susp.epoch.clone()
+            let ab = susp.ability.clone()
+            s.forks.push(marrow_fork_of(state.clone()))
+            s.epoch += 1u64
+            let n = s.forks.len()
+            return marrow_ok(s, "forked branch ${n} of needs[${ab}] (parent epoch ${from}): :back returns, :branches lists")
+        }
+        if cmd == ":back" {
+            return marrow_back(s)
+        }
+        if cmd == ":branches" {
+            return marrow_branches(s)
         }
         if cmd == ":quit" {
             return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
         }
-        return marrow_err(s, "needs[${susp.ability}]>: use :provide, :fork, :abort, or :stack")
+        return marrow_err(s, "needs[${susp.ability}]>: use :provide, :fork, :back, :branches, :abort, or :stack")
     }
 
     if cmd == ":quit" {
@@ -640,6 +656,12 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             return marrow_err(s, "M0301: ${marrow_live_escrow(s.clone())} linear binding(s) must be consumed or :discharge before :quit")
         }
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
+    }
+    if cmd == ":back" {
+        return marrow_back(s)
+    }
+    if cmd == ":branches" {
+        return marrow_branches(s)
     }
     if cmd == ":reset" {
         if marrow_live_escrow(s.clone()) > 0u64 {
@@ -909,6 +931,37 @@ test "needs[State]> arms live and :provide resumes the suspended term" {
         assert r2.ok
         assert r2.output.contains("resumed: Int(40)")
         assert r2.prompt == "marrow> "
+    }
+}
+
+test ":fork retains the parent branch and :back returns to it" {
+    provide { std.sys.Host } {
+        let r0 = marrow_turn(new_marrow(), "(do State get)")
+        assert r0.prompt.contains("needs[State]")
+        let f = marrow_turn(r0.state.clone(), ":fork")
+        assert f.ok
+        assert f.output.contains("forked branch 1")
+        assert !f.state.forks.is_empty()
+        let ls = marrow_turn(f.state.clone(), ":branches")
+        assert ls.ok
+        assert ls.output.contains("branch 1")
+        let p = marrow_turn(f.state.clone(), ":provide (lam (op args) 41)")
+        assert p.ok
+        assert p.output.contains("resumed: Int(41)")
+        // Before this, :fork cloned the state, returned the clone as live, and
+        // dropped the original: the message claimed a branch, nothing branched,
+        // and there was no way back. :back restores the parent suspension.
+        let b = marrow_turn(f.state.clone(), ":back")
+        assert b.ok
+        assert b.output.contains("returned to parent branch")
+        assert b.state.forks.is_empty()
+        assert b.state.suspended.is_some()
+        let none = marrow_turn(b.state.clone(), ":back")
+        assert !none.ok
+        assert none.err.contains("M0301")
+        let trunk = marrow_turn(new_marrow(), ":branches")
+        assert trunk.ok
+        assert trunk.output.contains("trunk")
     }
 }
 
