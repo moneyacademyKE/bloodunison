@@ -1,0 +1,10 @@
+{:toolchain "0.0.28"
+ ;; A `port:` commit is the tax a Blood toolchain bump charges this tree.
+ ;; Cap it: above these numbers the port stopped being a seam and became a
+ ;; rewrite, and port_check fails so that is a decision, not a surprise.
+ :max-port-lines 40
+ :max-port-files 8
+ ;; The one hand-resolved bump this budget was set against, for context.
+ :baseline {:commit "ac32104"
+            :note "build clean on Blood 0.0.28 (clone borrowed for-loop parts)"
+            :files 3 :lines 15}}
