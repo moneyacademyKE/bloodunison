@@ -436,9 +436,6 @@ pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process
     }
 }
 
-
-}
-
 test "marrow runs on the real ReplState and reports escrow and xray" {
     provide { std.sys.Host } {
         let r1 = marrow_turn(new_marrow(), "(+ 2 3)")
