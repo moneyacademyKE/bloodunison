@@ -122,6 +122,36 @@ priv fn unify_with(
         Type.Fn { params: e_params, result: e_result, reqs: e_reqs } => match actual_t.clone() {
             Type.Fn { params: a_params, result: a_result, reqs: a_reqs } => {
                 if e_params.len() != a_params.len() {
+                    if e_params.len() == 1 && a_params.len() > 1 {
+                        let rest_a = Vec.new<Type>()
+                        let k: u64 = 1
+                        while k < a_params.len() {
+                            rest_a.push(a_params[k].clone())
+                            k += 1
+                        }
+                        let curried_a = Type.Fn {
+                            params: rest_a
+                            result: a_result.clone()
+                            reqs: a_reqs.clone()
+                        }
+                        let next = unify_with(e_params[0].clone(), a_params[0].clone(), bindings, offset)?
+                        return unify_with(e_result, curried_a, next, offset)?
+                    }
+                    if a_params.len() == 1 && e_params.len() > 1 {
+                        let rest_e = Vec.new<Type>()
+                        let k: u64 = 1
+                        while k < e_params.len() {
+                            rest_e.push(e_params[k].clone())
+                            k += 1
+                        }
+                        let curried_e = Type.Fn {
+                            params: rest_e
+                            result: e_result.clone()
+                            reqs: e_reqs.clone()
+                        }
+                        let next = unify_with(e_params[0].clone(), a_params[0].clone(), bindings, offset)?
+                        return unify_with(curried_e, a_result, next, offset)?
+                    }
                     fail UnifyMismatch {
                         expected: Type.Fn {
                             params: e_params.clone()

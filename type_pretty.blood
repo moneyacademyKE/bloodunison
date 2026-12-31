@@ -88,8 +88,12 @@ pub fn type_to_doc(t: Type) -> Doc {
     }
 }
 
-priv fn app_doc(name_ref: DefinitionRef, args: Vec<Type>) -> Doc {
-    let name_doc = text("#${short_ref_hex(name_ref)}")
+priv fn app_doc(r: DefinitionRef, args: Vec<Type>) -> Doc {
+    let name_doc = if r == name_ref("List") {
+        text("List")
+    } else {
+        text("#${short_ref_hex(r)}")
+    }
     if args.len() == 0 {
         name_doc
     } else {

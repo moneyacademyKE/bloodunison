@@ -91,8 +91,10 @@ priv fn sig_int() -> Type {
     Type.Builtin(BuiltinType.IntType)
 }
 
-priv fn sig_list() -> Type {
-    Type.Builtin(BuiltinType.ListType)
+priv fn sig_list_of(move elem: Type) -> Type {
+    let args = Vec.new<Type>()
+    args.push(elem)
+    Type.App { name: name_ref("List"), args: args }
 }
 
 priv fn sig_of(move params: Vec<Type>, move result: Type) -> Type {
@@ -124,36 +126,41 @@ priv fn sig3(move a: Type, move b: Type, move c: Type, move r: Type) -> Type {
 /// `default_type_cache()`.
 ///
 /// Every entry below is read off the argument guards in `eval_stdlib_ext`
-/// (`stdlib_ext.blood`) and `builtin_value` (`eval.blood`) rather than guessed.
-/// Names whose result is not expressible honestly in this type language are
-/// deliberately absent -- `nth` (element type unknown), the higher-order
-/// `list-map`/`list-filter`/`list-fold` (no way to tie the callback to the
-/// element type), the `map-*` family (no map type in `BuiltinType`), and every
-/// host effect. An absent name keeps rendering as `?`, which is the truth.
+/// (`stdlib_ext.blood`) and `eval_term_with` (`eval.blood`) rather than
+/// guessed. Collection operations use `List[a]` (`Type.App` on `name_ref("List")`)
+/// so polymorphic element types flow through unification (e.g. `(nth (list 1 2) 0)`
+/// infers `Int` and `(nth 42 0)` fails typecheck). Names whose result is still
+/// not expressible honestly in this type language remain absent -- the `map-*`
+/// family (no map type in `BuiltinType`) and every host effect. An absent name
+/// keeps rendering as `?`, which is the truth.
 pub fn builtin_signature(r: DefinitionRef) -> Option<Type> {
     if r == name_ref("json-parse") { return .Some(sig1(sig_text(), sig_any())) }
     if r == name_ref("json-encode") { return .Some(sig1(sig_any(), sig_text())) }
-    if r == name_ref("str-split") { return .Some(sig2(sig_text(), sig_text(), sig_list())) }
-    if r == name_ref("str-join") { return .Some(sig2(sig_list(), sig_text(), sig_text())) }
+    if r == name_ref("str-split") { return .Some(sig2(sig_text(), sig_text(), sig_list_of(sig_text()))) }
+    if r == name_ref("str-join") { return .Some(sig2(sig_list_of(sig_text()), sig_text(), sig_text())) }
     if r == name_ref("str-trim") { return .Some(sig1(sig_text(), sig_text())) }
     if r == name_ref("str-contains?") { return .Some(sig2(sig_text(), sig_text(), sig_int())) }
     if r == name_ref("str-replace") { return .Some(sig3(sig_text(), sig_text(), sig_text(), sig_text())) }
     if r == name_ref("str-lower") { return .Some(sig1(sig_text(), sig_text())) }
     if r == name_ref("str-upper") { return .Some(sig1(sig_text(), sig_text())) }
-    if r == name_ref("list-append") { return .Some(sig2(sig_list(), sig_any(), sig_list())) }
-    if r == name_ref("list-concat") { return .Some(sig2(sig_list(), sig_list(), sig_list())) }
-    if r == name_ref("list-reverse") { return .Some(sig1(sig_list(), sig_list())) }
-    if r == name_ref("range") { return .Some(sig2(sig_int(), sig_int(), sig_list())) }
+    if r == name_ref("nth") { return .Some(sig2(sig_list_of(Type.TypeVar(0)), sig_int(), Type.TypeVar(0))) }
+    if r == name_ref("list-append") { return .Some(sig2(sig_list_of(Type.TypeVar(0)), Type.TypeVar(0), sig_list_of(Type.TypeVar(0)))) }
+    if r == name_ref("list-concat") { return .Some(sig2(sig_list_of(Type.TypeVar(0)), sig_list_of(Type.TypeVar(0)), sig_list_of(Type.TypeVar(0)))) }
+    if r == name_ref("list-reverse") { return .Some(sig1(sig_list_of(Type.TypeVar(0)), sig_list_of(Type.TypeVar(0)))) }
+    if r == name_ref("range") { return .Some(sig2(sig_int(), sig_int(), sig_list_of(sig_int()))) }
+    if r == name_ref("list-map") { return .Some(sig2(sig1(Type.TypeVar(0), Type.TypeVar(1)), sig_list_of(Type.TypeVar(0)), sig_list_of(Type.TypeVar(1)))) }
+    if r == name_ref("list-filter") { return .Some(sig2(sig1(Type.TypeVar(0), sig_int()), sig_list_of(Type.TypeVar(0)), sig_list_of(Type.TypeVar(0)))) }
+    if r == name_ref("list-fold") { return .Some(sig3(sig1(Type.TypeVar(1), sig1(Type.TypeVar(0), Type.TypeVar(1))), Type.TypeVar(1), sig_list_of(Type.TypeVar(0)), Type.TypeVar(1))) }
     .None
 }
 
 test "stdlib builtins carry signatures read off their argument guards" {
     assert builtin_signature(name_ref("str-upper")) == .Some(sig1(sig_text(), sig_text()))
     assert builtin_signature(name_ref("json-encode")) == .Some(sig1(sig_any(), sig_text()))
-    assert builtin_signature(name_ref("range")) == .Some(sig2(sig_int(), sig_int(), sig_list()))
+    assert builtin_signature(name_ref("range")) == .Some(sig2(sig_int(), sig_int(), sig_list_of(sig_int())))
     assert builtin_signature(name_ref("str-replace")) == .Some(sig3(sig_text(), sig_text(), sig_text(), sig_text()))
-    assert builtin_signature(name_ref("nth")) == .None
-    assert builtin_signature(name_ref("list-map")) == .None
+    assert builtin_signature(name_ref("nth")) == .Some(sig2(sig_list_of(Type.TypeVar(0)), sig_int(), Type.TypeVar(0)))
+    assert builtin_signature(name_ref("list-map")) == .Some(sig2(sig1(Type.TypeVar(0), Type.TypeVar(1)), sig_list_of(Type.TypeVar(0)), sig_list_of(Type.TypeVar(1))))
     assert builtin_signature(name_ref("map-get")) == .None
 }
 
@@ -232,7 +239,7 @@ pub fn infer_term(term: Term, cache: TypeCache) -> Type fails { InferenceError }
                 }
                 i += 1
             }
-            Type.Builtin(BuiltinType.ListType)
+            sig_list_of(first_t)
         }
         Term.LocalVarRef(lv) => Type.TypeVar(lv.index)
         Term.Lambda { binder, body } => {
@@ -501,4 +508,60 @@ test "inference solves curried application, rejects type mismatch, and tracks ha
         e => describe_inference_error(e)
     }
     assert ab_err == "ability argument type mismatch: expected Int, got Text"
+}
+
+priv fn infer_expr_pretty(src: str) -> str {
+    let cache = default_type_cache()
+    let ctx = default_eval_ctx()
+    let t = try { parse_and_elaborate(src, ctx)? } catch { _ => return "elab-error" }
+    try {
+        pretty_print(infer_term(t, cache)?)
+    } catch {
+        e => "type-error: ${describe_inference_error(e)}"
+    }
+}
+
+test "nth derives element type from list argument and rejects ill-typed calls" {
+    // Positive: element type flows out of List[a] -> Int -> a
+    assert infer_expr_pretty("(nth (list 1 2 3) 0)") == "Int"
+    assert infer_expr_pretty("(nth (list \"a\" \"b\") 0)") == "Text"
+    assert infer_expr_pretty("(+ (nth (list 10 20) 1) 5)") == "Int"
+    assert infer_expr_pretty("(nth (nth (list (list 1 2) (list 3 4)) 0) 1)") == "Int"
+    assert infer_expr_pretty("(nth (list) 0)") == "a"
+
+    // Negative: non-list collection, non-int index, and downstream element mismatch
+    assert infer_expr_pretty("(nth 42 0)") == "type-error: argument type mismatch: expected List[a], got Int"
+    assert infer_expr_pretty("(nth (list 1 2) \"bad\")") == "type-error: argument type mismatch: expected Int, got Text"
+    assert infer_expr_pretty("(concat (nth (list 1 2) 0) \"x\")") == "type-error: argument type mismatch: expected Text, got Int"
+}
+
+test "polymorphic list builtins preserve element types and reject mismatches" {
+    // list-reverse, list-append, list-concat, range, str-split, str-join
+    assert infer_expr_pretty("(list-reverse (list 1 2 3))") == "List[Int]"
+    assert infer_expr_pretty("(nth (list-reverse (list 1 2 3)) 0)") == "Int"
+    assert infer_expr_pretty("(list-reverse 42)") == "type-error: argument type mismatch: expected List[a], got Int"
+
+    assert infer_expr_pretty("(list-append (list 1 2) 3)") == "List[Int]"
+    assert infer_expr_pretty("(list-append (list) 42)") == "List[Int]"
+    assert infer_expr_pretty("(list-append (list 1 2) \"bad\")") == "type-error: argument type mismatch: expected Int, got Text"
+
+    assert infer_expr_pretty("(list-concat (list 1 2) (list 3 4))") == "List[Int]"
+    assert infer_expr_pretty("(list-concat (list 1 2) (list \"a\"))") == "type-error: argument type mismatch: expected List[Int], got List[Text]"
+
+    assert infer_expr_pretty("(range 0 5)") == "List[Int]"
+    assert infer_expr_pretty("(nth (range 0 5) 2)") == "Int"
+    assert infer_expr_pretty("(nth (str-split \"a,b\" \",\") 0)") == "Text"
+    assert infer_expr_pretty("(str-join (list \"a\" \"b\") \",\")") == "Text"
+    assert infer_expr_pretty("(str-join (list 1 2) \",\")") == "type-error: argument type mismatch: expected List[Text], got List[Int]"
+
+    // Higher-order list-map, list-filter, list-fold
+    assert infer_expr_pretty("(list-map str-upper (list \"a\" \"b\"))") == "List[Text]"
+    assert infer_expr_pretty("(list-map str-upper (list 1 2))") == "type-error: argument type mismatch: expected List[Text], got List[Int]"
+    assert infer_expr_pretty("(list-map (lam (x) (* x 2)) (list 1 2 3))") == "List[Int]"
+    assert infer_expr_pretty("(list-filter (lam (x) (> x 1)) (list 1 2 3))") == "List[Int]"
+    assert infer_expr_pretty("(list-filter (lam (x) \"bad\") (list 1 2 3))") == "type-error: argument type mismatch: expected a -> Int, got a -> Text"
+    assert infer_expr_pretty("(list-fold concat \"\" (list \"a\" \"b\"))") == "Text"
+    assert infer_expr_pretty("(list-fold (lam (acc x) (+ acc x)) 0 (list 1 2 3))") == "Int"
+    assert infer_expr_pretty("(list-fold concat 0 (list \"a\" \"b\"))") == "type-error: argument type mismatch: expected Text, got Int"
+    assert infer_expr_pretty("(list-fold concat \"\" (list 1 2))") == "type-error: argument type mismatch: expected List[Text], got List[Int]"
 }
