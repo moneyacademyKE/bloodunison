@@ -46,6 +46,8 @@ pub struct MarrowFork {
     pub escrow: Vec<MarrowBinding>
     pub suspended: Option<MarrowSuspension>
     pub epoch: u64
+    pub provenance: Map<str, str>
+    pub breakpoints: Vec<str>
 }
 
 pub struct MarrowState {
@@ -54,6 +56,8 @@ pub struct MarrowState {
     pub suspended: Option<MarrowSuspension>
     pub epoch: u64
     pub forks: Vec<MarrowFork>
+    pub provenance: Map<str, str>
+    pub breakpoints: Vec<str>
 }
 
 pub struct MarrowResponse {
@@ -80,7 +84,8 @@ fn marrow_back(move s: MarrowState) -> MarrowResponse {
     let pepoch = parent.epoch.clone()
     let depth = s.forks.len()
     let back = MarrowState { repl: parent.repl, escrow: parent.escrow, suspended: parent.suspended,
-        epoch: parent.epoch, forks: s.forks.clone() }
+        epoch: parent.epoch, forks: s.forks.clone(), provenance: parent.provenance,
+        breakpoints: parent.breakpoints }
     return marrow_ok(back, "returned to parent branch (epoch ${pepoch}, needs[${pab}], ${depth} above trunk)")
 }
 
@@ -104,7 +109,8 @@ fn marrow_branches(move s: MarrowState) -> MarrowResponse {
 
 pub fn marrow_fork_of(state: MarrowState) -> MarrowFork {
     MarrowFork { repl: state.repl.clone(), escrow: state.escrow.clone(),
-        suspended: state.suspended.clone(), epoch: state.epoch.clone() }
+        suspended: state.suspended.clone(), epoch: state.epoch.clone(),
+        provenance: state.provenance.clone(), breakpoints: state.breakpoints.clone() }
 }
 
 pub fn new_marrow() -> MarrowState {
@@ -114,7 +120,8 @@ pub fn new_marrow() -> MarrowState {
     let repl = new_host_repl()
     repl.ctx = repl.ctx.with_ability("State", name_ref("State"), ops)
     MarrowState { repl: repl, escrow: Vec.new<MarrowBinding>(), suspended: .None, epoch: 0u64,
-        forks: Vec.new<MarrowFork>() }
+        forks: Vec.new<MarrowFork>(), provenance: Map.new<str, str>(),
+        breakpoints: Vec.new<str>() }
 }
 
 fn marrow_ok(state: MarrowState, move output: str) -> MarrowResponse {
@@ -610,6 +617,298 @@ fn marrow_new_linear_names(s: MarrowState, before: Vec<str>) -> Vec<str> {
     out
 }
 
+fn marrow_defined_name_from_output(out: str) -> str {
+    if !out.starts_with("defined ") {
+        return ""
+    }
+    let rest = out[8u64..out.len()].trim()
+    let sp = rest.find(" ") ?? rest.len()
+    rest[0u64..sp].clone()
+}
+
+fn marrow_escrow_status(s: MarrowState, sym: str, typ: Option<Type>) -> str {
+    let i: u64 = 0
+    while i < s.escrow.len() {
+        let b = s.escrow[i].clone()
+        if b.name == sym {
+            if b.consumed_at == 0u64 {
+                return "escrowed (Live, epoch ${b.epoch})"
+            }
+            if b.discharged {
+                return "escrowed (Discharged(${b.consumed_at}), epoch ${b.epoch})"
+            }
+            return "escrowed (Moved(${b.consumed_at}), epoch ${b.epoch})"
+        }
+        i += 1u64
+    }
+    if typ is .Some(t) {
+        if type_is_linear(t.clone(), s.repl.codebase.clone()) {
+            let src = linear_source(t, s.repl.codebase.clone())
+            if src.is_empty() { return "linear" }
+            return "linear ($src)"
+        }
+    }
+    "copyable"
+}
+
+fn marrow_doc(move s: MarrowState, arg: str) -> MarrowResponse {
+    let sym = marrow_first_word(arg.clone())
+    if sym.is_empty() {
+        return marrow_err(s, "M0301: :doc needs a symbol name")
+    }
+    let r = match s.repl.ctx.names.lookup(sym.clone()) {
+        .Some(found) => found
+        .None => return marrow_err(s, "M0301: unknown symbol: $sym")
+    }
+    let typ_opt: Option<Type> = match marrow_named_type(s.clone(), sym.clone()) {
+        .Some(t) => .Some(t)
+        .None => try {
+            .Some(infer_term(Term.RefTo(r.clone()), s.repl.cache.clone())?)
+        } catch {
+            _ => .None
+        }
+    }
+    let ty_str = match typ_opt.clone() {
+        .Some(t) => marrow_type_display(s.clone(), t)
+        .None => "<unknown>"
+    }
+    let hx = ref_hex(r.clone())
+    let lin = marrow_escrow_status(s.clone(), sym.clone(), typ_opt)
+    let prov = match s.provenance.lookup(sym.clone()) {
+        .Some(p) => p
+        .None => "<session>"
+    }
+    marrow_ok(s, "$sym : $ty_str\n  hash: $hx\n  linearity: $lin\n  provenance: $prov")
+}
+
+fn marrow_where(move s: MarrowState, arg: str) -> MarrowResponse {
+    let sym = marrow_first_word(arg.clone())
+    if sym.is_empty() {
+        return marrow_err(s, "M0301: :where needs a symbol name")
+    }
+    let r = match s.repl.ctx.names.lookup(sym.clone()) {
+        .Some(found) => found
+        .None => return marrow_err(s, "M0301: unknown symbol: $sym")
+    }
+    let prov = match s.provenance.lookup(sym.clone()) {
+        .Some(p) => "file: $p"
+        .None => "session"
+    }
+    let hx = ref_hex(r)
+    marrow_ok(s, "$sym: $prov (hash: $hx)")
+}
+
+fn marrow_callers(move s: MarrowState, arg: str) -> MarrowResponse {
+    let sym = marrow_first_word(arg.clone())
+    if sym.is_empty() {
+        return marrow_err(s, "M0301: :callers needs a symbol name")
+    }
+    let tref = match s.repl.ctx.names.lookup(sym.clone()) {
+        .Some(found) => found
+        .None => return marrow_err(s, "M0301: unknown symbol: $sym")
+    }
+    let callers = Vec.new<str>()
+    let i: u64 = 0
+    while i < s.repl.defined_names.len() {
+        let def_name = s.repl.defined_names[i].clone()
+        if s.repl.ctx.names.lookup(def_name.clone()) is .Some(dref) {
+            if s.repl.codebase.lookup(dref) is .Some(def) {
+                let refs = refs_of_definition(def)
+                if refs.contains(tref.clone()) && !callers.contains(def_name.clone()) {
+                    callers.push(def_name)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if callers.is_empty() {
+        return marrow_ok(s, "no callers of $sym")
+    }
+    callers.sort()
+    marrow_ok(s, std.text.join(callers, "\n"))
+}
+
+fn marrow_load(move s: MarrowState, arg: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = arg.trim()
+    if path.is_empty() {
+        return marrow_err(s, "M0301: :load needs a file path")
+    }
+    let src = try {
+        host_read_file(path.clone())?
+    } catch {
+        HostIoError { message } => return marrow_err(s, "load error: $message")
+    }
+    let forms = split_top_level_forms(src)
+    let loaded_names = Vec.new<str>()
+    let forms_count: u64 = 0
+    let i: u64 = 0
+    while i < forms.len() {
+        let f = forms[i].trim()
+        if !f.is_empty() {
+            if marrow_surface_decl(f.clone()) is .Some(d) {
+                let dresp = marrow_declare_kind(s.clone(), d.kind.clone(), d.name.clone())
+                if !dresp.ok {
+                    return marrow_err(s, "load error in ${path} form #${i + 1u64}: ${dresp.err}")
+                }
+                s = dresp.state
+                s.provenance.insert(d.name.clone(), path.clone())
+                if !loaded_names.contains(d.name.clone()) {
+                    loaded_names.push(d.name)
+                }
+            } else {
+                let before = s.repl.defined_names.clone()
+                let sub = repl_eval_line_host(mut s.repl, f.clone())
+                if !sub.ok {
+                    return marrow_err(s, "load error in ${path} form #${i + 1u64}: ${sub.err}")
+                }
+                if sub.kind == "define" {
+                    let def_name = marrow_defined_name_from_output(sub.output.clone())
+                    if !def_name.is_empty() {
+                        s.provenance.insert(def_name.clone(), path.clone())
+                        if !loaded_names.contains(def_name.clone()) {
+                            loaded_names.push(def_name)
+                        }
+                    }
+                    let fresh = marrow_new_linear_names(s.clone(), before)
+                    let fi: u64 = 0
+                    while fi < fresh.len() {
+                        s.escrow.push(MarrowBinding { name: fresh[fi].clone(), epoch: s.epoch + 1u64,
+                            consumed_at: 0u64, discharged: false })
+                        fi += 1u64
+                    }
+                }
+            }
+            forms_count += 1u64
+        }
+        i += 1u64
+    }
+    s.epoch += 1u64
+    if loaded_names.len() > 0u64 {
+        let joined = std.text.join(loaded_names.clone(), ", ")
+        return marrow_ok(s, "loaded ${path} (${loaded_names.len()} defs: ${joined})")
+    }
+    marrow_ok(s, "loaded ${path} (${forms_count} forms, 0 defs)")
+}
+
+fn marrow_breaks_list(move s: MarrowState) -> MarrowResponse {
+    if s.breakpoints.is_empty() {
+        return marrow_ok(s, "no breakpoints armed")
+    }
+    marrow_ok(s, std.text.join(s.breakpoints.clone(), "\n"))
+}
+
+fn marrow_break(move s: MarrowState, arg: str) -> MarrowResponse {
+    let sym = marrow_first_word(arg.clone())
+    if sym.is_empty() {
+        return marrow_breaks_list(s)
+    }
+    if s.breakpoints.contains(sym.clone()) {
+        return marrow_ok(s, "breakpoint already armed: $sym")
+    }
+    s.breakpoints.push(sym.clone())
+    marrow_ok(s, "breakpoint armed: $sym")
+}
+
+fn marrow_unbreak(move s: MarrowState, arg: str) -> MarrowResponse {
+    let sym = marrow_first_word(arg.clone())
+    if sym.is_empty() {
+        let n = s.breakpoints.len()
+        s.breakpoints.clear()
+        return marrow_ok(s, "cleared ${n} breakpoint(s)")
+    }
+    let next = Vec.new<str>()
+    let removed = false
+    let i: u64 = 0
+    while i < s.breakpoints.len() {
+        if s.breakpoints[i] == sym {
+            removed = true
+        } else {
+            next.push(s.breakpoints[i].clone())
+        }
+        i += 1u64
+    }
+    if !removed {
+        return marrow_err(s, "M0301: no breakpoint armed for $sym")
+    }
+    s.breakpoints = next
+    marrow_ok(s, "breakpoint removed: $sym")
+}
+
+priv fn marrow_is_define_surface(surf: SurfaceTerm) -> bool {
+    if surf is SurfaceTerm.SList(items) {
+        if items.len() == 3u64 {
+            if items[0] is SurfaceTerm.SVar(head) {
+                return head == "define"
+            }
+        }
+    }
+    false
+}
+
+fn marrow_hit_breakpoints(state: MarrowState, line: str) -> Vec<str> {
+    let hits = Vec.new<str>()
+    if state.breakpoints.is_empty() {
+        return hits
+    }
+    let surf = try {
+        parse_surface_expr(line)?
+    } catch {
+        _ => return hits
+    }
+    if marrow_is_define_surface(surf.clone()) {
+        return hits
+    }
+    let elab = try {
+        elaborate_term(surf, state.repl.ctx.clone())?
+    } catch {
+        _ => return hits
+    }
+    let queue = refs_of_term(elab.term)
+    let reached = Vec.new<DefinitionRef>()
+    let qi: u64 = 0
+    while qi < queue.len() && reached.len() < 128u64 {
+        let cur = queue[qi].clone()
+        qi += 1u64
+        if !reached.contains(cur.clone()) {
+            reached.push(cur.clone())
+            if state.repl.codebase.lookup(cur) is .Some(Definition.TermDef { term, .. }) {
+                let sub = refs_of_term(term)
+                let si: u64 = 0
+                while si < sub.len() {
+                    if !reached.contains(sub[si].clone()) {
+                        queue.push(sub[si].clone())
+                    }
+                    si += 1u64
+                }
+            }
+        }
+    }
+    let bi: u64 = 0
+    while bi < state.breakpoints.len() {
+        let bp = state.breakpoints[bi].clone()
+        if state.repl.ctx.names.lookup(bp.clone()) is .Some(bref) {
+            if reached.contains(bref) {
+                let ty = match marrow_named_type(state.clone(), bp.clone()) {
+                    .Some(t) => marrow_type_display(state.clone(), t)
+                    .None => "?"
+                }
+                hits.push("[break] hit: $bp ($ty)")
+            }
+        }
+        bi += 1u64
+    }
+    hits
+}
+
+pub fn marrow_turn_json(resp: MarrowResponse) -> str {
+    let ok_s = if resp.ok { "true" } else { "false" }
+    let out_j = json_escape_str(resp.output.clone())
+    let err_j = json_escape_str(resp.err.clone())
+    let prompt_j = json_escape_str(resp.prompt.clone())
+    let escrow_n = marrow_live_escrow(resp.state.clone())
+    "{\"ok\":$ok_s,\"output\":$out_j,\"error\":$err_j,\"prompt\":$prompt_j,\"escrow\":$escrow_n}"
+}
+
 pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let cmd = marrow_split_command(line.clone())
     let arg = marrow_arg(line.clone())
@@ -691,6 +990,27 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     if cmd == ":declare" {
         return marrow_declare(s.clone(), arg.clone())
     }
+    if cmd == ":doc" {
+        return marrow_doc(s, arg.clone())
+    }
+    if cmd == ":where" {
+        return marrow_where(s, arg.clone())
+    }
+    if cmd == ":callers" {
+        return marrow_callers(s, arg.clone())
+    }
+    if cmd == ":load" {
+        return marrow_load(s, arg.clone())
+    }
+    if cmd == ":break" {
+        return marrow_break(s, arg.clone())
+    }
+    if cmd == ":breaks" {
+        return marrow_breaks_list(s)
+    }
+    if cmd == ":unbreak" {
+        return marrow_unbreak(s, arg.clone())
+    }
     if cmd == ":escrow" {
         let rows = Vec.new<str>()
         let i: u64 = 0
@@ -767,6 +1087,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     }
 
     // Real REPL evaluation: parse -> elaborate -> infer -> evaluate.
+    let bp_hits = marrow_hit_breakpoints(s.clone(), line.clone())
     let before = s.repl.defined_names.clone()
     let outcome = repl_eval_line_host(mut s.repl, line.clone())
     s.epoch += 1u64
@@ -782,6 +1103,17 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     }
     if outcome.quit {
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: outcome.output.clone(), err: "", quit: true }
+    }
+    if outcome.kind == "define" {
+        let def_name = marrow_defined_name_from_output(outcome.output.clone())
+        if !def_name.is_empty() {
+            let _ = s.provenance.remove(def_name)
+        }
+    }
+    let bp_prefix = if bp_hits.len() > 0u64 {
+        "${std.text.join(bp_hits, "\n")}\n"
+    } else {
+        ""
     }
     let fresh = marrow_new_linear_names(s.clone(), before)
     let fi: u64 = 0
@@ -806,9 +1138,50 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
             pi += 1u64
         }
         let joined = std.text.join(names, ", ")
-        return marrow_ok(s, "${outcome.output.clone()} (consumed ${joined})${extra}")
+        return marrow_ok(s, "${bp_prefix}${outcome.output.clone()} (consumed ${joined})${extra}")
     }
-    marrow_ok(s, "${outcome.output.clone()}${extra}")
+    marrow_ok(s, "${bp_prefix}${outcome.output.clone()}${extra}")
+}
+
+pub fn marrow_run_json_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let state = new_marrow()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let carry = ""
+    let done = false
+    while !done {
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf, 4096) ?? 0u64
+        if n == 0u64 {
+            if !carry.trim().is_empty() {
+                let resp = marrow_turn(move state, carry.clone())
+                let line_out = "${marrow_turn_json(resp.clone())}\n"
+                let bs = std.bytes.of_str(line_out)
+                std.sys.Stdio.write_out(bs.view_of()) ?? ()
+                state = resp.state
+            }
+            done = true
+        } else {
+            let chunk = buf.to_str() ?? ""
+            let combined = "$carry$chunk"
+            let lines = combined.lines()
+            let ends_nl = combined.ends_with("\n")
+            let count = lines.len()
+            let limit = if ends_nl { count } else if count > 0u64 { count - 1u64 } else { 0u64 }
+            carry = if !ends_nl && count > 0u64 { lines[count - 1u64].clone() } else { "" }
+            let i: u64 = 0
+            while i < limit && !done {
+                if !lines[i].trim().is_empty() {
+                    let resp = marrow_turn(move state, lines[i].clone())
+                    let line_out = "${marrow_turn_json(resp.clone())}\n"
+                    let bs = std.bytes.of_str(line_out)
+                    std.sys.Stdio.write_out(bs.view_of()) ?? ()
+                    state = resp.state
+                    if resp.quit { done = true }
+                }
+                i += 1u64
+            }
+        }
+    }
 }
 
 pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
@@ -1024,3 +1397,221 @@ test "unique and structural are surface declaration forms with inhabitants" {
         assert !notdecl.err.contains("M0301")
     }
 }
+
+test "marrow :doc and :where report type, hash, linearity, and provenance" {
+    provide { std.sys.Host } {
+        let r1 = marrow_turn(new_marrow(), "(define inc (lam (x) (+ x 1)))")
+        assert r1.ok
+        let d = marrow_turn(r1.state.clone(), ":doc inc")
+        assert d.ok
+        assert d.output.contains("inc : ")
+        assert d.output.contains("hash: ")
+        assert d.output.contains("linearity: copyable")
+        assert d.output.contains("provenance: <session>")
+
+        let w = marrow_turn(r1.state.clone(), ":where inc")
+        assert w.ok
+        assert w.output.contains("inc: session")
+        assert w.output.contains("hash: ")
+
+        // Unknown symbol returns clean M0301 error.
+        let miss_d = marrow_turn(r1.state.clone(), ":doc nope")
+        assert !miss_d.ok
+        assert miss_d.err.contains("M0301")
+        let miss_w = marrow_turn(r1.state.clone(), ":where nope")
+        assert !miss_w.ok
+        assert miss_w.err.contains("M0301")
+
+        // Escrowed linear binding shows escrow status in :doc.
+        let lin = marrow_turn(r1.state.clone(), ":linear inc")
+        assert lin.ok
+        let d_lin = marrow_turn(lin.state.clone(), ":doc inc")
+        assert d_lin.ok
+        assert d_lin.output.contains("escrowed (Live")
+    }
+}
+
+test "marrow :callers walks defined terms and returns sorted callers" {
+    provide { std.sys.Host } {
+        let r1 = marrow_turn(new_marrow(), "(define f (lam (x) (+ x 1)))")
+        assert r1.ok
+        let c0 = marrow_turn(r1.state.clone(), ":callers f")
+        assert c0.ok
+        assert c0.output == "no callers of f"
+
+        let r2 = marrow_turn(r1.state.clone(), "(define z_caller (lam (x) (f x)))")
+        assert r2.ok
+        let r3 = marrow_turn(r2.state.clone(), "(define a_caller (lam (x) (+ (f x) 2)))")
+        assert r3.ok
+        let r4 = marrow_turn(r3.state.clone(), "(define unrelated (lam (x) (* x 3)))")
+        assert r4.ok
+
+        let c1 = marrow_turn(r4.state.clone(), ":callers f")
+        assert c1.ok
+        assert c1.output == "a_caller\nz_caller"
+
+        let miss = marrow_turn(r4.state.clone(), ":callers nonexistent")
+        assert !miss.ok
+        assert miss.err.contains("M0301")
+    }
+}
+
+test "marrow :load evaluates file forms and records file provenance" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/mem/marrow")?
+            std.sys.write_text("/mem/marrow/lib.bu", "(define add1 (lam (x) (+ x 1)))\n(define add2 (lam (x) (add1 (add1 x))))\n")?
+            let l = marrow_turn(new_marrow(), ":load /mem/marrow/lib.bu")
+            assert l.ok
+            assert l.output.contains("loaded /mem/marrow/lib.bu (2 defs: add1, add2)")
+
+            let w = marrow_turn(l.state.clone(), ":where add1")
+            assert w.ok
+            assert w.output.contains("file: /mem/marrow/lib.bu")
+
+            let d = marrow_turn(l.state.clone(), ":doc add1")
+            assert d.ok
+            assert d.output.contains("provenance: /mem/marrow/lib.bu")
+
+            let c = marrow_turn(l.state.clone(), ":callers add1")
+            assert c.ok
+            assert c.output == "add2"
+
+            let ev = marrow_turn(l.state.clone(), "(add2 40)")
+            assert ev.ok
+            assert ev.output == "42"
+
+            // Missing file returns clean load error.
+            let bad = marrow_turn(l.state.clone(), ":load /mem/marrow/missing.bu")
+            assert !bad.ok
+            assert bad.err.contains("load error")
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
+}
+
+test "marrow :break, :breaks, :unbreak arm breakpoints and trace hits" {
+    provide { std.sys.Host } {
+        let s0 = new_marrow()
+        let b0 = marrow_turn(s0, ":breaks")
+        assert b0.ok
+        assert b0.output == "no breakpoints armed"
+
+        let r1 = marrow_turn(b0.state.clone(), "(define step (lam (x) (+ x 1)))")
+        assert r1.ok
+        let r2 = marrow_turn(r1.state.clone(), "(define run_step (lam (x) (step x)))")
+        assert r2.ok
+
+        let arm = marrow_turn(r2.state.clone(), ":break step")
+        assert arm.ok
+        assert arm.output.contains("breakpoint armed: step")
+
+        // Deduped arming.
+        let arm2 = marrow_turn(arm.state.clone(), ":break step")
+        assert arm2.ok
+        assert arm2.state.breakpoints.len() == 1u64
+
+        // :break alone lists armed breakpoints.
+        let ls = marrow_turn(arm2.state.clone(), ":break")
+        assert ls.ok
+        assert ls.output == "step"
+
+        // Direct call triggers breakpoint trace.
+        let hit1 = marrow_turn(ls.state.clone(), "(step 41)")
+        assert hit1.ok
+        assert hit1.output.contains("[break] hit: step (")
+        assert hit1.output.contains("42")
+
+        // Transitive call through run_step also triggers breakpoint trace.
+        let hit2 = marrow_turn(ls.state.clone(), "(run_step 9)")
+        assert hit2.ok
+        assert hit2.output.contains("[break] hit: step (")
+        assert hit2.output.contains("10")
+
+        // Unrelated expression does NOT trigger breakpoint.
+        let clean = marrow_turn(ls.state.clone(), "(+ 1 2)")
+        assert clean.ok
+        assert !clean.output.contains("[break]")
+        assert clean.output == "3"
+
+        // :unbreak <sym> removes one; :unbreak clears all.
+        let rm = marrow_turn(ls.state.clone(), ":unbreak step")
+        assert rm.ok
+        assert rm.output.contains("breakpoint removed: step")
+        let after_rm = marrow_turn(rm.state.clone(), "(step 41)")
+        assert after_rm.ok
+        assert !after_rm.output.contains("[break]")
+        assert after_rm.output == "42"
+
+        let rearm1 = marrow_turn(rm.state.clone(), ":break step")
+        let rearm2 = marrow_turn(rearm1.state.clone(), ":break run_step")
+        let clr = marrow_turn(rearm2.state.clone(), ":unbreak")
+        assert clr.ok
+        assert clr.output.contains("cleared 2 breakpoint(s)")
+        assert clr.state.breakpoints.is_empty()
+    }
+}
+
+test "marrow_turn_json formats ok, error, prompt, and escrow as single-line JSON" {
+    provide { std.sys.Host } {
+        let r1 = marrow_turn(new_marrow(), "(+ 20 22)")
+        let j1 = marrow_turn_json(r1)
+        assert !j1.contains("\n")
+        assert j1.contains("\"ok\":true")
+        assert j1.contains("\"output\":\"42\"")
+        assert j1.contains("\"error\":\"\"")
+        assert j1.contains("\"prompt\":\"marrow> \"")
+        assert j1.contains("\"escrow\":0")
+
+        let r2 = marrow_turn(new_marrow(), ":doc missing_sym")
+        let j2 = marrow_turn_json(r2)
+        assert !j2.contains("\n")
+        assert j2.contains("\"ok\":false")
+        assert j2.contains("\"output\":\"\"")
+        assert j2.contains("M0301")
+    }
+}
+
+test "marrow pure helpers (:doc, :where, :callers, :break, json) run in VM" {
+    let s = new_marrow()
+    let _ = repl_eval_line(mut s.repl, "(define f (lam (x) (+ x 1)))")
+    let _ = repl_eval_line(mut s.repl, "(define g (lam (x) (f x)))")
+    s.provenance.insert("f", "/virtual/f.bu")
+
+    let d = marrow_doc(s.clone(), "f")
+    assert d.ok
+    assert d.output.contains("f : ")
+    assert d.output.contains("provenance: /virtual/f.bu")
+    assert d.output.contains("linearity: copyable")
+
+    let w = marrow_where(s.clone(), "f")
+    assert w.ok
+    assert w.output.contains("file: /virtual/f.bu")
+
+    let wg = marrow_where(s.clone(), "g")
+    assert wg.ok
+    assert wg.output.contains("g: session")
+
+    let c = marrow_callers(s.clone(), "f")
+    assert c.ok
+    assert c.output == "g"
+
+    let b1 = marrow_break(s.clone(), "f")
+    assert b1.ok
+    let hits = marrow_hit_breakpoints(b1.state.clone(), "(g 10)")
+    assert hits.len() == 1u64
+    assert hits[0].contains("[break] hit: f (")
+
+    let ub = marrow_unbreak(b1.state.clone(), "f")
+    assert ub.ok
+    assert ub.state.breakpoints.is_empty()
+
+    let j = marrow_turn_json(d)
+    assert !j.contains("\n")
+    assert j.contains("\"ok\":true")
+    assert j.contains("\"escrow\":0")
+}
+

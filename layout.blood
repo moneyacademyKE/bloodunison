@@ -85,7 +85,11 @@ fn type_layout_at(t: Type, cb: Codebase, depth: u64) -> Layout {
     }
     match t {
         Type.Builtin(b) => builtin_layout(b)
-        Type.App { name, .. } => ref_layout(name, cb, depth + 1u64)
+        Type.App { name, .. } => if name == name_ref("List") {
+            builtin_layout(BuiltinType.ListType)
+        } else {
+            ref_layout(name, cb, depth + 1u64)
+        }
         Type.Fn { .. } => Layout { size: 16u64, align: 8u64, mode: "Fn" }
         Type.TypeVar(_) => Layout { size: 8u64, align: 8u64, mode: "TypeVar" }
         Type.AbilityVar(_) => Layout { size: 8u64, align: 8u64, mode: "AbilityVar" }
