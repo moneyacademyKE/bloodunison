@@ -491,7 +491,7 @@ priv fn write_verdict(res: Verdict) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn marrow_usage() -> str {
-    "bloodunison marrow ${bu_version()} - usage: bloodunison marrow [-e '<expr>' | --json | --version | --help] | commands: :doc <sym>, :where <sym>, :callers <sym>, :load <file>, :break [sym], :breaks, :unbreak [sym], :xray <expr|sym>, :linear <sym>, :escrow, :discharge <sym>, :declare unique|structural <Name>, :fork, :back, :branches, :provide <handler>, :stack, :abort, :reset, :quit"
+    "bloodunison marrow ${bu_version()} - usage: bloodunison marrow [-e '<expr>' | --json | --version | --help] | commands: :doc <sym>, :where <sym>, :callers <sym>, :deps <sym>, :apropos <query>, :load <file>, :reload [file], :break [sym], :breaks, :unbreak [sym], :xray <expr|sym>, :linear <sym>, :escrow, :discharge <sym>, :declare unique|structural <Name>, :fork, :back, :branches, :diff, :provide <handler>, :stack, :abort, :undo, :reset, :help, :quit"
 }
 
 priv fn run_marrow_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {

@@ -944,10 +944,16 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         if cmd == ":branches" {
             return marrow_branches(s)
         }
+        if cmd == ":diff" {
+            return marrow_diff(s)
+        }
+        if cmd == ":help" || cmd == ":h" {
+            return marrow_help(s)
+        }
         if cmd == ":quit" {
             return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
         }
-        return marrow_err(s, "needs[${susp.ability}]>: use :provide, :fork, :back, :branches, :abort, or :stack")
+        return marrow_err(s, "needs[${susp.ability}]>: use :provide, :fork, :back, :branches, :diff, :abort, :stack, or :help")
     }
 
     if cmd == ":quit" {
@@ -956,11 +962,24 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         }
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
     }
+    if cmd == ":help" || cmd == ":h" {
+        return marrow_help(s)
+    }
+    if cmd == ":fork" {
+        let from = s.epoch.clone()
+        s.forks.push(marrow_fork_of(state.clone()))
+        s.epoch += 1u64
+        let n = s.forks.len()
+        return marrow_ok(s, "forked branch ${n} of trunk (parent epoch ${from}): :back returns, :branches lists")
+    }
     if cmd == ":back" {
         return marrow_back(s)
     }
     if cmd == ":branches" {
         return marrow_branches(s)
+    }
+    if cmd == ":diff" {
+        return marrow_diff(s)
     }
     if cmd == ":reset" {
         if marrow_live_escrow(s.clone()) > 0u64 {
@@ -999,8 +1018,17 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     if cmd == ":callers" {
         return marrow_callers(s, arg.clone())
     }
+    if cmd == ":deps" {
+        return marrow_deps(s, arg.clone())
+    }
+    if cmd == ":apropos" {
+        return marrow_apropos(s, arg.clone())
+    }
     if cmd == ":load" {
         return marrow_load(s, arg.clone())
+    }
+    if cmd == ":reload" {
+        return marrow_reload(s, arg.clone())
     }
     if cmd == ":break" {
         return marrow_break(s, arg.clone())
@@ -1187,6 +1215,7 @@ pub fn marrow_run_json_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Pr
 pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let state = new_marrow()
     let buf = std.bytes.Bytes.with_capacity(4096)
+    let accum = ""
     let done = false
     let first = std.bytes.of_str(marrow_prompt(state.clone()))
     std.sys.Stdio.write_out(first.view_of()) ?? ()
@@ -1194,18 +1223,46 @@ pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process
         buf.clear()
         let n = std.sys.Stdio.read_in_max(mut buf, 4096) ?? 0u64
         if n == 0u64 {
+            if !accum.trim().is_empty() {
+                let resp = marrow_turn(move state, accum.clone())
+                let text = "${resp.output}${resp.err}\n"
+                let bs = std.bytes.of_str(text)
+                std.sys.Stdio.write_out(bs.view_of()) ?? ()
+                state = resp.state
+            }
             done = true
         } else {
             let chunk = buf.to_str() ?? ""
             let lines = chunk.lines()
             let i: u64 = 0
             while i < lines.len() && !done {
-                let resp = marrow_turn(move state, lines[i].clone())
-                let text = "${resp.output}${resp.err}\n${resp.prompt}"
-                let bs = std.bytes.of_str(text)
-                std.sys.Stdio.write_out(bs.view_of()) ?? ()
-                state = resp.state
-                if resp.quit { done = true }
+                let ln = lines[i].clone()
+                if accum.is_empty() && ln.trim().starts_with(":") {
+                    let resp = marrow_turn(move state, ln)
+                    let text = "${resp.output}${resp.err}\n${resp.prompt}"
+                    let bs = std.bytes.of_str(text)
+                    std.sys.Stdio.write_out(bs.view_of()) ?? ()
+                    state = resp.state
+                    if resp.quit { done = true }
+                } else {
+                    if accum.is_empty() {
+                        accum = ln
+                    } else {
+                        accum = "${accum}\n${ln}"
+                    }
+                    if !marrow_parens_balanced(accum.clone()) && marrow_needs_more_input(accum.clone()) {
+                        let cont = std.bytes.of_str("... ")
+                        std.sys.Stdio.write_out(cont.view_of()) ?? ()
+                    } else {
+                        let resp = marrow_turn(move state, accum.clone())
+                        accum = ""
+                        let text = "${resp.output}${resp.err}\n${resp.prompt}"
+                        let bs = std.bytes.of_str(text)
+                        std.sys.Stdio.write_out(bs.view_of()) ?? ()
+                        state = resp.state
+                        if resp.quit { done = true }
+                    }
+                }
                 i += 1
             }
         }

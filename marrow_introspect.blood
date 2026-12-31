@@ -1,0 +1,376 @@
+namespace bloodunison
+
+// Introspection, diffing, reload, help, and multi-line accumulation for Marrow.
+
+fn marrow_apropos_candidates(state: MarrowState) -> Vec<str> {
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < state.repl.defined_names.len() {
+        let n = state.repl.defined_names[i].clone()
+        if !names.contains(n.clone()) {
+            names.push(n)
+        }
+        i += 1u64
+    }
+    let ctx_keys = state.repl.ctx.names.keys_view().to_vec()
+    let k: u64 = 0
+    while k < ctx_keys.len() {
+        let n = ctx_keys[k].clone()
+        if !names.contains(n.clone()) {
+            if state.repl.ctx.names.lookup(n.clone()) is .Some(r) {
+                if state.repl.codebase.lookup(r) is .Some(Definition.TypeDef(_)) {
+                    names.push(n)
+                }
+            }
+        }
+        k += 1u64
+    }
+    names
+}
+
+pub fn marrow_apropos(move s: MarrowState, arg: str) -> MarrowResponse {
+    let query = arg.trim()
+    if query.is_empty() {
+        return marrow_err(s, "M0301: :apropos needs a query")
+    }
+    let q_low = std.text.ascii_lower_str(query.clone())
+    let candidates = marrow_apropos_candidates(s.clone())
+    let matched = Vec.new<str>()
+    let i: u64 = 0
+    while i < candidates.len() {
+        let name = candidates[i].clone()
+        if std.text.ascii_lower_str(name.clone()).contains(q_low.clone()) {
+            matched.push(name)
+        }
+        i += 1u64
+    }
+    if matched.is_empty() {
+        return marrow_ok(s, "no matches for $query")
+    }
+    matched.sort()
+    let rows = Vec.new<str>()
+    let mi: u64 = 0
+    while mi < matched.len() {
+        let sym = matched[mi].clone()
+        let ty_str = match marrow_named_type(s.clone(), sym.clone()) {
+            .Some(t) => marrow_type_display(s.clone(), t)
+            .None => "<unknown>"
+        }
+        let prov = match s.provenance.lookup(sym.clone()) {
+            .Some(p) => p
+            .None => "<session>"
+        }
+        rows.push("$sym : $ty_str ($prov)")
+        mi += 1u64
+    }
+    marrow_ok(s, std.text.join(rows, "\n"))
+}
+
+pub fn marrow_deps(move s: MarrowState, arg: str) -> MarrowResponse {
+    let sym = marrow_first_word(arg.clone())
+    if sym.is_empty() {
+        return marrow_err(s, "M0301: :deps needs a symbol name")
+    }
+    let tref = match s.repl.ctx.names.lookup(sym.clone()) {
+        .Some(found) => found
+        .None => return marrow_err(s, "M0301: unknown symbol: $sym")
+    }
+    let def = match s.repl.codebase.lookup(tref) {
+        .Some(d) => d
+        .None => return marrow_ok(s, "no dependencies for $sym")
+    }
+    let refs = refs_of_definition(def)
+    let deps = Vec.new<str>()
+    let i: u64 = 0
+    while i < s.repl.defined_names.len() {
+        let def_name = s.repl.defined_names[i].clone()
+        if def_name != sym {
+            if s.repl.ctx.names.lookup(def_name.clone()) is .Some(dref) {
+                if refs.contains(dref) && !deps.contains(def_name.clone()) {
+                    deps.push(def_name)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if deps.is_empty() {
+        return marrow_ok(s, "no dependencies for $sym")
+    }
+    deps.sort()
+    marrow_ok(s, std.text.join(deps, "\n"))
+}
+
+priv fn marrow_live_escrow_vec(escrow: Vec<MarrowBinding>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < escrow.len() {
+        if escrow[i].consumed_at == 0u64 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn marrow_unique_names(names: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < names.len() {
+        let n = names[i].clone()
+        if !out.contains(n.clone()) {
+            out.push(n)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn marrow_diff(move s: MarrowState) -> MarrowResponse {
+    if s.forks.is_empty() {
+        return marrow_ok(s, "on trunk: no parent fork to diff against")
+    }
+    let parent = s.forks[s.forks.len() - 1u64].clone()
+    let p_names = marrow_unique_names(parent.repl.defined_names.clone())
+    let c_names = marrow_unique_names(s.repl.defined_names.clone())
+
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let modified = Vec.new<str>()
+
+    let ci: u64 = 0
+    while ci < c_names.len() {
+        let name = c_names[ci].clone()
+        if !p_names.contains(name.clone()) {
+            added.push(name)
+        } else {
+            let pref = parent.repl.ctx.names.lookup(name.clone())
+            let cref = s.repl.ctx.names.lookup(name.clone())
+            if pref is .Some(pr) {
+                if cref is .Some(cr) {
+                    if pr != cr {
+                        modified.push(name)
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    let pi: u64 = 0
+    while pi < p_names.len() {
+        let name = p_names[pi].clone()
+        if !c_names.contains(name.clone()) {
+            removed.push(name)
+        }
+        pi += 1u64
+    }
+
+    added.sort()
+    removed.sort()
+    modified.sort()
+
+    let rows = Vec.new<str>()
+    rows.push("diff vs parent fork (epoch ${parent.epoch} -> ${s.epoch}):")
+    if added.is_empty() && removed.is_empty() && modified.is_empty() {
+        rows.push("  defs: unchanged")
+    } else {
+        let ai: u64 = 0
+        while ai < added.len() {
+            let name = added[ai].clone()
+            let hx = match s.repl.ctx.names.lookup(name.clone()) {
+                .Some(r) => ref_hex(r)
+                .None => "?"
+            }
+            rows.push("  + $name ($hx)")
+            ai += 1u64
+        }
+        let ri: u64 = 0
+        while ri < removed.len() {
+            rows.push("  - ${removed[ri]}")
+            ri += 1u64
+        }
+        let mi: u64 = 0
+        while mi < modified.len() {
+            let name = modified[mi].clone()
+            let phx = match parent.repl.ctx.names.lookup(name.clone()) {
+                .Some(r) => ref_hex(r)
+                .None => "?"
+            }
+            let chx = match s.repl.ctx.names.lookup(name.clone()) {
+                .Some(r) => ref_hex(r)
+                .None => "?"
+            }
+            rows.push("  ~ $name ($phx -> $chx)")
+            mi += 1u64
+        }
+    }
+
+    let p_live = marrow_live_escrow_vec(parent.escrow.clone())
+    let c_live = marrow_live_escrow(s.clone())
+    let p_tot = parent.escrow.len()
+    let c_tot = s.escrow.len()
+    if p_live == c_live && p_tot == c_tot {
+        rows.push("  escrow: unchanged (live $c_live)")
+    } else {
+        rows.push("  escrow: live $p_live -> $c_live (total $p_tot -> $c_tot)")
+    }
+    marrow_ok(s, std.text.join(rows, "\n"))
+}
+
+priv fn marrow_reload_one(move s: MarrowState, path: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let before_refs = Map.new<str, DefinitionRef>()
+    let bi: u64 = 0
+    while bi < s.repl.defined_names.len() {
+        let name = s.repl.defined_names[bi].clone()
+        if s.repl.ctx.names.lookup(name.clone()) is .Some(r) {
+            before_refs.insert(name, r)
+        }
+        bi += 1u64
+    }
+    let loaded = marrow_load(s, path.clone())
+    if !loaded.ok {
+        return loaded
+    }
+    let st = loaded.state
+    let changed = Vec.new<str>()
+    let unchanged = Vec.new<str>()
+    let added = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let i: u64 = 0
+    while i < st.repl.defined_names.len() {
+        let name = st.repl.defined_names[i].clone()
+        if !seen.contains(name.clone()) {
+            seen.push(name.clone())
+            if st.provenance.lookup(name.clone()) is .Some(p) {
+                if p == path {
+                    if st.repl.ctx.names.lookup(name.clone()) is .Some(nr) {
+                        match before_refs.lookup(name.clone()) {
+                            .Some(or_) => if or_ != nr {
+                                changed.push(name)
+                            } else {
+                                unchanged.push(name)
+                            }
+                            .None => added.push(name)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    changed.sort()
+    unchanged.sort()
+    added.sort()
+    let c_part = if changed.is_empty() { "none" } else { std.text.join(changed.clone(), ", ") }
+    let u_part = if unchanged.is_empty() { "none" } else { std.text.join(unchanged.clone(), ", ") }
+    let msg = if added.is_empty() {
+        "reloaded ${path}: changed (${changed.len()}): ${c_part}; unchanged (${unchanged.len()}): ${u_part}"
+    } else {
+        let a_part = std.text.join(added.clone(), ", ")
+        "reloaded ${path}: changed (${changed.len()}): ${c_part}; unchanged (${unchanged.len()}): ${u_part}; added (${added.len()}): ${a_part}"
+    }
+    marrow_ok(st, msg)
+}
+
+pub fn marrow_reload(move s: MarrowState, arg: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = arg.trim()
+    if !path.is_empty() {
+        return marrow_reload_one(s, path)
+    }
+    let keys = s.provenance.keys_view().to_vec()
+    let paths = Vec.new<str>()
+    let i: u64 = 0
+    while i < keys.len() {
+        if s.provenance.lookup(keys[i].clone()) is .Some(p) {
+            if !p.is_empty() && !paths.contains(p.clone()) {
+                paths.push(p)
+            }
+        }
+        i += 1u64
+    }
+    if paths.is_empty() {
+        return marrow_err(s, "M0301: no loaded files to reload")
+    }
+    paths.sort()
+    let reports = Vec.new<str>()
+    let pi: u64 = 0
+    while pi < paths.len() {
+        let r = marrow_reload_one(s, paths[pi].clone())
+        if !r.ok {
+            return r
+        }
+        reports.push(r.output)
+        s = r.state
+        pi += 1u64
+    }
+    marrow_ok(s, std.text.join(reports, "\n"))
+}
+
+pub fn marrow_help(move s: MarrowState) -> MarrowResponse {
+    let lines = Vec.new<str>()
+    lines.push("Marrow commands:")
+    lines.push("  Introspection:  :doc <sym>, :where <sym>, :callers <sym>, :deps <sym>, :apropos <query>, :xray <expr|sym>")
+    lines.push("  Files & Store:  :load <file>, :reload [file], :save <path>, :open <path>, :test [name]")
+    lines.push("  Debugging:      :break [sym], :breaks, :unbreak [sym]")
+    lines.push("  Linearity:      :declare unique|structural <Name>, :linear <sym>, :escrow, :discharge <sym>")
+    lines.push("  Branches:       :fork, :back, :branches, :diff")
+    lines.push("  Effects:        :provide <handler>, :abort, :stack")
+    lines.push("  Session:        :undo, :reset, :help, :quit")
+    marrow_ok(s, std.text.join(lines, "\n"))
+}
+
+priv struct ParenScan {
+    pub depth: i64
+    pub min_depth: i64
+    pub in_str: bool
+}
+
+priv fn marrow_scan_parens(s: str) -> ParenScan {
+    let depth: i64 = 0
+    let min_depth: i64 = 0
+    let in_str = false
+    let escape = false
+    let in_comment = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_comment {
+            if b == 10u8 {
+                in_comment = false
+            }
+        } else if in_str {
+            if escape {
+                escape = false
+            } else if b == 92u8 {
+                escape = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 59u8 {
+                in_comment = true
+            } else if b == 34u8 {
+                in_str = true
+            } else if b == 40u8 {
+                depth += 1
+            } else if b == 41u8 {
+                depth -= 1
+                if depth < min_depth {
+                    min_depth = depth
+                }
+            }
+        }
+        i += 1u64
+    }
+    ParenScan { depth: depth, min_depth: min_depth, in_str: in_str }
+}
+
+pub fn marrow_parens_balanced(s: str) -> bool {
+    let scan = marrow_scan_parens(s)
+    !scan.in_str && scan.depth == 0 && scan.min_depth >= 0
+}
+
+pub fn marrow_needs_more_input(s: str) -> bool {
+    let scan = marrow_scan_parens(s)
+    scan.in_str || scan.depth > 0
+}

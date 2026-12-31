@@ -1,0 +1,202 @@
+namespace bloodunison
+
+// VM & native tests for Marrow introspection, diff, reload, help, and multi-line parens.
+
+test "marrow_parens_balanced handles balanced, unbalanced, strings, escapes, and comments" {
+    assert marrow_parens_balanced("")
+    assert marrow_parens_balanced("(+ 1 2)")
+    assert marrow_parens_balanced("(define f\n  (lam (x) (+ x 1)))")
+    assert !marrow_parens_balanced("(define f")
+    assert !marrow_parens_balanced(")")
+    assert !marrow_parens_balanced(")(")
+    assert marrow_parens_balanced("(define s \"(\")")
+    assert marrow_parens_balanced("(define s \"\\\"(\")")
+    assert !marrow_parens_balanced("(define s \"unterminated")
+    assert marrow_parens_balanced("(+ 1 2) ; (unclosed in comment")
+    assert marrow_parens_balanced("; (\n(+ 1 2)")
+    assert !marrow_parens_balanced("(+ 1 ; )\n  2")
+    assert marrow_needs_more_input("(define f")
+    assert marrow_needs_more_input("(define s \"hi")
+    assert !marrow_needs_more_input(")")
+    assert !marrow_needs_more_input("(+ 1 2)")
+}
+
+test "marrow pure introspection helpers (:apropos, :deps, :diff, :help) run in VM" {
+    let s = new_marrow()
+    let _ = repl_eval_line(mut s.repl, "(define add_one (lam (x) (+ x 1)))")
+    let _ = repl_eval_line(mut s.repl, "(define double_add (lam (x) (add_one (add_one x))))")
+    let _ = repl_eval_line(mut s.repl, "(define solo (lam (x) (* x 2)))")
+    s.provenance.insert("add_one", "/virtual/math.bu")
+    let d_tick = marrow_declare_kind(s.clone(), "unique", "Ticket")
+    assert d_tick.ok
+    let s1 = d_tick.state
+
+    // :apropos case-insensitive match, sorted, with type and provenance
+    let ap = marrow_apropos(s1.clone(), "ADD")
+    assert ap.ok
+    assert ap.output.contains("add_one : ")
+    assert ap.output.contains("(/virtual/math.bu)")
+    assert ap.output.contains("double_add : ")
+    assert ap.output.contains("(<session>)")
+    let pos_a = ap.output.find("add_one") ?? 999u64
+    let pos_d = ap.output.find("double_add") ?? 0u64
+    assert pos_a < pos_d
+
+    // :apropos finds declared types too
+    let ap_t = marrow_apropos(s1.clone(), "tick")
+    assert ap_t.ok
+    assert ap_t.output.contains("Ticket : Ticket")
+
+    let ap_none = marrow_apropos(s1.clone(), "zzz_missing")
+    assert ap_none.ok
+    assert ap_none.output == "no matches for zzz_missing"
+
+    // :deps lists referenced session definitions, sorted, excluding self
+    let dp = marrow_deps(s1.clone(), "double_add")
+    assert dp.ok
+    assert dp.output == "add_one"
+
+    let dp_none = marrow_deps(s1.clone(), "solo")
+    assert dp_none.ok
+    assert dp_none.output == "no dependencies for solo"
+
+    let dp_miss = marrow_deps(s1.clone(), "no_such")
+    assert !dp_miss.ok
+    assert dp_miss.err.contains("M0301")
+
+    // :diff on trunk
+    let df0 = marrow_diff(s1.clone())
+    assert df0.ok
+    assert df0.output == "on trunk: no parent fork to diff against"
+
+    // :diff across a fork with added + modified defs and escrow delta
+    let forked = s1.clone()
+    forked.forks.push(marrow_fork_of(s1.clone()))
+    forked.epoch += 1u64
+    let _ = repl_eval_line(mut forked.repl, "(define add_one (lam (x) (+ x 2)))")
+    let _ = repl_eval_line(mut forked.repl, "(define brand_new 99)")
+    forked.escrow.push(MarrowBinding { name: "solo", epoch: forked.epoch.clone(), consumed_at: 0u64, discharged: false })
+
+    let df1 = marrow_diff(forked.clone())
+    assert df1.ok
+    assert df1.output.contains("+ brand_new")
+    assert df1.output.contains("~ add_one")
+    assert df1.output.contains("escrow: live 0 -> 1")
+
+    // :help covers all Marrow commands
+    let hp = marrow_help(s1.clone())
+    assert hp.ok
+    assert hp.output.contains(":apropos")
+    assert hp.output.contains(":deps")
+    assert hp.output.contains(":diff")
+    assert hp.output.contains(":reload")
+    assert hp.output.contains(":provide")
+    assert hp.output.contains(":save")
+    assert hp.output.contains(":open")
+    assert hp.output.contains(":test")
+    assert hp.output.contains(":undo")
+}
+
+test "marrow :apropos, :deps, :diff, :help end-to-end via marrow_turn" {
+    provide { std.sys.Host } {
+        let r1 = marrow_turn(new_marrow(), "(define base_fn (lam (x) (+ x 1)))")
+        assert r1.ok
+        let r2 = marrow_turn(r1.state, "(define helper_fn (lam (x) (* x 2)))")
+        assert r2.ok
+        let r3 = marrow_turn(r2.state, "(define combined (lam (x) (helper_fn (base_fn x))))")
+        assert r3.ok
+
+        let dp = marrow_turn(r3.state.clone(), ":deps combined")
+        assert dp.ok
+        assert dp.output == "base_fn\nhelper_fn"
+
+        let ap = marrow_turn(r3.state.clone(), ":apropos FN")
+        assert ap.ok
+        assert ap.output.contains("base_fn")
+        assert ap.output.contains("helper_fn")
+        assert !ap.output.contains("combined")
+
+        let tr = marrow_turn(r3.state.clone(), ":diff")
+        assert tr.ok
+        assert tr.output == "on trunk: no parent fork to diff against"
+
+        let fk = marrow_turn(r3.state.clone(), ":fork")
+        assert fk.ok
+        let m1 = marrow_turn(fk.state, "(define base_fn (lam (x) (+ x 10)))")
+        assert m1.ok
+        let m2 = marrow_turn(m1.state, "(define extra_fn (lam (x) x))")
+        assert m2.ok
+        let df = marrow_turn(m2.state.clone(), ":diff")
+        assert df.ok
+        assert df.output.contains("+ extra_fn")
+        assert df.output.contains("~ base_fn")
+
+        let hp = marrow_turn(m2.state.clone(), ":help")
+        assert hp.ok
+        assert hp.output.contains(":doc")
+        assert hp.output.contains(":where")
+        assert hp.output.contains(":callers")
+        assert hp.output.contains(":deps")
+        assert hp.output.contains(":apropos")
+        assert hp.output.contains(":load")
+        assert hp.output.contains(":reload")
+        assert hp.output.contains(":break")
+        assert hp.output.contains(":breaks")
+        assert hp.output.contains(":unbreak")
+        assert hp.output.contains(":xray")
+        assert hp.output.contains(":declare")
+        assert hp.output.contains(":linear")
+        assert hp.output.contains(":escrow")
+        assert hp.output.contains(":discharge")
+        assert hp.output.contains(":fork")
+        assert hp.output.contains(":back")
+        assert hp.output.contains(":branches")
+        assert hp.output.contains(":diff")
+        assert hp.output.contains(":provide")
+        assert hp.output.contains(":abort")
+        assert hp.output.contains(":stack")
+        assert hp.output.contains(":save")
+        assert hp.output.contains(":open")
+        assert hp.output.contains(":test")
+        assert hp.output.contains(":undo")
+        assert hp.output.contains(":reset")
+        assert hp.output.contains(":quit")
+    }
+}
+
+test "marrow :reload reloads single file or all provenance files and reports hash diffs" {
+    let ok = provide { std.sys.Host } { provide { std.sys.MemFs } {
+        try {
+            // No loaded files yet -> M0301
+            let empty_rl = marrow_turn(new_marrow(), ":reload")
+            assert !empty_rl.ok
+            assert empty_rl.err.contains("M0301: no loaded files to reload")
+
+            std.sys.Fs.make_dir_all("/mem/reload")?
+            std.sys.write_text("/mem/reload/m.bu", "(define f (lam (x) (+ x 1)))\n(define g (lam (x) (* x 2)))\n")?
+            let l = marrow_turn(new_marrow(), ":load /mem/reload/m.bu")
+            assert l.ok
+
+            // Update f, keep g identical
+            std.sys.write_text("/mem/reload/m.bu", "(define f (lam (x) (+ x 10)))\n(define g (lam (x) (* x 2)))\n")?
+            let rl1 = marrow_turn(l.state.clone(), ":reload /mem/reload/m.bu")
+            assert rl1.ok
+            assert rl1.output.contains("changed (1): f")
+            assert rl1.output.contains("unchanged (1): g")
+
+            // Reload with no args reloads all provenance files; now both unchanged
+            let rl2 = marrow_turn(rl1.state.clone(), ":reload")
+            assert rl2.ok
+            assert rl2.output.contains("changed (0): none")
+            assert rl2.output.contains("unchanged (2): f, g")
+
+            let ev = marrow_turn(rl2.state.clone(), "(f 5)")
+            assert ev.ok
+            assert ev.output == "15"
+            true
+        } catch {
+            _ => false
+        }
+    } }
+    assert ok
+}
