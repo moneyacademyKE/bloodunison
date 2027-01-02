@@ -125,12 +125,12 @@ pub fn new_marrow() -> MarrowState {
 }
 
 fn marrow_ok(state: MarrowState, move output: str) -> MarrowResponse {
-    let p = marrow_prompt(state.clone())
+    let p = marrow_prompt(state)
     MarrowResponse { state: state.clone(), ok: true, prompt: p, output: output, err: "", quit: false }
 }
 
 fn marrow_err(state: MarrowState, move err: str) -> MarrowResponse {
-    let p = marrow_prompt(state.clone())
+    let p = marrow_prompt(state)
     MarrowResponse { state: state.clone(), ok: false, prompt: p, output: "", err: err, quit: false }
 }
 
@@ -152,7 +152,7 @@ pub fn marrow_prompt(state: MarrowState) -> str {
     } else {
         "marrow> "
     }
-    let lin = marrow_live_escrow(state.clone())
+    let lin = marrow_live_escrow(state)
     if lin > 0u64 {
         "${base}[linear: ${lin}] "
     } else {
@@ -280,7 +280,7 @@ pub fn marrow_named_type(state: MarrowState, name: str) -> Option<Type> {
 fn marrow_register_decl(move s: MarrowState, name: str, decl: TypeDeclaration, label: str) -> MarrowResponse {
     let r = s.repl.codebase.insert(Definition.TypeDef(decl.clone()))
     let ty = Type.App { name: r.clone(), args: Vec.new<Type>() }
-    s.repl.cache.put_term(r.clone(), ty.clone())
+    s.repl.cache.put_term(r.clone(), ty)
     let ctor = Definition.TermDef {
         term: Term.Construct { ctor_ref: r, args: Vec.new<Term>() }
         typ: ty.clone()
@@ -463,35 +463,32 @@ fn marrow_lookup_op(state: MarrowState, ability: str, idx: i64) -> str {
     "?"
 }
 
-fn marrow_do_term(line: str, ctx: ElabCtx) -> Option<Term> {
-    let surf = try {
-        parse_surface_expr(line)?
-    } catch {
-        _ => return .None
-    }
-    let elab = try {
-        elaborate_term(surf, ctx)?
-    } catch {
-        _ => return .None
-    }
-    .Some(elab.term)
+priv struct MarrowExpressionError {
+    pub message: str
 }
 
-fn marrow_suspend_from_error(state: MarrowState, line: str, err: str) -> Option<MarrowSuspension> {
+fn marrow_do_term(line: str, ctx: ElabCtx) -> Term fails { MarrowExpressionError } {
+    let surf = try { parse_surface_expr(line)? } catch {
+        ParseError { message, span } => fail MarrowExpressionError { message: "parse error: ${parse_error_text(message, span)}" }
+    }
+    let elab = try { elaborate_term(surf, ctx)? } catch {
+        e => fail MarrowExpressionError { message: "elaboration error: ${describe(e)}" }
+    }
+    elab.term
+}
+
+fn marrow_suspend_from_error(state: MarrowState, line: str, err: str) -> Option<MarrowSuspension> fails { MarrowExpressionError } {
     let mangled = match marrow_unhandled_ability(err) {
         .Some(m) => m
         .None => return .None
     }
-    let hit = match marrow_lookup_ability(state.clone(), mangled) {
+    let hit = match marrow_lookup_ability(state, mangled) {
         .Some(h) => h
         .None => return .None
     }
-    let term = match marrow_do_term(line.clone(), state.repl.ctx.clone()) {
-        .Some(t) => t
-        .None => return .None
-    }
-    let op = match marrow_find_do(term.clone(), hit.ability_ref.clone(), 0u64) {
-        .Some(site) => marrow_lookup_op(state.clone(), hit.name.clone(), site.op_index)
+    let term = marrow_do_term(line, state.repl.ctx)?
+    let op = match marrow_find_do(term, hit.ability_ref.clone(), 0u64) {
+        .Some(site) => marrow_lookup_op(state, hit.name, site.op_index)
         .None => return .None
     }
     .Some(MarrowSuspension { ability: hit.name, ability_ref: hit.ability_ref, operation: op,
@@ -509,11 +506,11 @@ fn marrow_resume_with(state: MarrowState, handler: Value) -> MarrowResponse need
     let hs2 = susp.handlers.clone()
     hs2.push(ActiveHandler { ability: susp.ability_ref.clone(), handler: handler.clone() })
     let v = try {
-        eval_term_with(susp.term.clone(), susp.env.clone(), susp.cb.clone(), hs2)?
+        eval_term_with(susp.term, susp.env, susp.cb, hs2)?
     } catch {
         EvalError { message } => {
             if marrow_unhandled_ability(message.clone()) is .Some(next_ab) {
-                let next_name = match marrow_lookup_ability(state.clone(), next_ab.clone()) {
+                let next_name = match marrow_lookup_ability(state, next_ab) {
                     .Some(h) => h.name
                     .None => next_ab
                 }
@@ -642,8 +639,8 @@ fn marrow_escrow_status(s: MarrowState, sym: str, typ: Option<Type>) -> str {
         i += 1u64
     }
     if typ is .Some(t) {
-        if type_is_linear(t.clone(), s.repl.codebase.clone()) {
-            let src = linear_source(t, s.repl.codebase.clone())
+        if type_is_linear(t, s.repl.codebase) {
+            let src = linear_source(t, s.repl.codebase)
             if src.is_empty() { return "linear" }
             return "linear ($src)"
         }
@@ -652,7 +649,7 @@ fn marrow_escrow_status(s: MarrowState, sym: str, typ: Option<Type>) -> str {
 }
 
 fn marrow_doc(move s: MarrowState, arg: str) -> MarrowResponse {
-    let sym = marrow_first_word(arg.clone())
+    let sym = marrow_first_word(arg)
     if sym.is_empty() {
         return marrow_err(s, "M0301: :doc needs a symbol name")
     }
@@ -660,20 +657,20 @@ fn marrow_doc(move s: MarrowState, arg: str) -> MarrowResponse {
         .Some(found) => found
         .None => return marrow_err(s, "M0301: unknown symbol: $sym")
     }
-    let typ_opt: Option<Type> = match marrow_named_type(s.clone(), sym.clone()) {
+    let typ_opt: Option<Type> = match marrow_named_type(s, sym) {
         .Some(t) => .Some(t)
         .None => try {
-            .Some(infer_term(Term.RefTo(r.clone()), s.repl.cache.clone())?)
+            .Some(infer_term(Term.RefTo(r.clone()), s.repl.cache)?)
         } catch {
-            _ => .None
+            e => return marrow_err(s, "type error: ${describe_inference_error(e)}")
         }
     }
     let ty_str = match typ_opt.clone() {
-        .Some(t) => marrow_type_display(s.clone(), t)
+        .Some(t) => marrow_type_display(s, t)
         .None => "<unknown>"
     }
     let hx = ref_hex(r.clone())
-    let lin = marrow_escrow_status(s.clone(), sym.clone(), typ_opt)
+    let lin = marrow_escrow_status(s, sym, typ_opt)
     let prov = match s.provenance.lookup(sym.clone()) {
         .Some(p) => p
         .None => "<session>"
@@ -682,7 +679,7 @@ fn marrow_doc(move s: MarrowState, arg: str) -> MarrowResponse {
 }
 
 fn marrow_where(move s: MarrowState, arg: str) -> MarrowResponse {
-    let sym = marrow_first_word(arg.clone())
+    let sym = marrow_first_word(arg)
     if sym.is_empty() {
         return marrow_err(s, "M0301: :where needs a symbol name")
     }
@@ -699,7 +696,7 @@ fn marrow_where(move s: MarrowState, arg: str) -> MarrowResponse {
 }
 
 fn marrow_callers(move s: MarrowState, arg: str) -> MarrowResponse {
-    let sym = marrow_first_word(arg.clone())
+    let sym = marrow_first_word(arg)
     if sym.is_empty() {
         return marrow_err(s, "M0301: :callers needs a symbol name")
     }
@@ -734,7 +731,7 @@ fn marrow_load(move s: MarrowState, arg: str) -> MarrowResponse needs { std.sys.
         return marrow_err(s, "M0301: :load needs a file path")
     }
     let src = try {
-        host_read_file(path.clone())?
+        host_read_file(path)?
     } catch {
         HostIoError { message } => return marrow_err(s, "load error: $message")
     }
@@ -745,8 +742,8 @@ fn marrow_load(move s: MarrowState, arg: str) -> MarrowResponse needs { std.sys.
     while i < forms.len() {
         let f = forms[i].trim()
         if !f.is_empty() {
-            if marrow_surface_decl(f.clone()) is .Some(d) {
-                let dresp = marrow_declare_kind(s.clone(), d.kind.clone(), d.name.clone())
+            if marrow_surface_decl(f) is .Some(d) {
+                let dresp = marrow_declare_kind(s, d.kind, d.name)
                 if !dresp.ok {
                     return marrow_err(s, "load error in ${path} form #${i + 1u64}: ${dresp.err}")
                 }
@@ -757,19 +754,19 @@ fn marrow_load(move s: MarrowState, arg: str) -> MarrowResponse needs { std.sys.
                 }
             } else {
                 let before = s.repl.defined_names.clone()
-                let sub = repl_eval_line_host(mut s.repl, f.clone())
+                let sub = repl_eval_line_host(mut s.repl, f)
                 if !sub.ok {
                     return marrow_err(s, "load error in ${path} form #${i + 1u64}: ${sub.err}")
                 }
                 if sub.kind == "define" {
-                    let def_name = marrow_defined_name_from_output(sub.output.clone())
+                    let def_name = marrow_defined_name_from_output(sub.output)
                     if !def_name.is_empty() {
                         s.provenance.insert(def_name.clone(), path.clone())
                         if !loaded_names.contains(def_name.clone()) {
                             loaded_names.push(def_name)
                         }
                     }
-                    let fresh = marrow_new_linear_names(s.clone(), before)
+                    let fresh = marrow_new_linear_names(s, before)
                     let fi: u64 = 0
                     while fi < fresh.len() {
                         s.escrow.push(MarrowBinding { name: fresh[fi].clone(), epoch: s.epoch + 1u64,
@@ -784,7 +781,7 @@ fn marrow_load(move s: MarrowState, arg: str) -> MarrowResponse needs { std.sys.
     }
     s.epoch += 1u64
     if loaded_names.len() > 0u64 {
-        let joined = std.text.join(loaded_names.clone(), ", ")
+        let joined = std.text.join(loaded_names, ", ")
         return marrow_ok(s, "loaded ${path} (${loaded_names.len()} defs: ${joined})")
     }
     marrow_ok(s, "loaded ${path} (${forms_count} forms, 0 defs)")
@@ -794,11 +791,11 @@ fn marrow_breaks_list(move s: MarrowState) -> MarrowResponse {
     if s.breakpoints.is_empty() {
         return marrow_ok(s, "no breakpoints armed")
     }
-    marrow_ok(s, std.text.join(s.breakpoints.clone(), "\n"))
+    marrow_ok(s, std.text.join(s.breakpoints, "\n"))
 }
 
 fn marrow_break(move s: MarrowState, arg: str) -> MarrowResponse {
-    let sym = marrow_first_word(arg.clone())
+    let sym = marrow_first_word(arg)
     if sym.is_empty() {
         return marrow_breaks_list(s)
     }
@@ -810,7 +807,7 @@ fn marrow_break(move s: MarrowState, arg: str) -> MarrowResponse {
 }
 
 fn marrow_unbreak(move s: MarrowState, arg: str) -> MarrowResponse {
-    let sym = marrow_first_word(arg.clone())
+    let sym = marrow_first_word(arg)
     if sym.is_empty() {
         let n = s.breakpoints.len()
         s.breakpoints.clear()
@@ -845,23 +842,19 @@ priv fn marrow_is_define_surface(surf: SurfaceTerm) -> bool {
     false
 }
 
-fn marrow_hit_breakpoints(state: MarrowState, line: str) -> Vec<str> {
+fn marrow_hit_breakpoints(state: MarrowState, line: str) -> Vec<str> fails { MarrowExpressionError } {
     let hits = Vec.new<str>()
     if state.breakpoints.is_empty() {
         return hits
     }
-    let surf = try {
-        parse_surface_expr(line)?
-    } catch {
-        _ => return hits
+    let surf = try { parse_surface_expr(line)? } catch {
+        ParseError { message, span } => fail MarrowExpressionError { message: "parse error: ${parse_error_text(message, span)}" }
     }
-    if marrow_is_define_surface(surf.clone()) {
+    if marrow_is_define_surface(surf) {
         return hits
     }
-    let elab = try {
-        elaborate_term(surf, state.repl.ctx.clone())?
-    } catch {
-        _ => return hits
+    let elab = try { elaborate_term(surf, state.repl.ctx)? } catch {
+        e => fail MarrowExpressionError { message: "elaboration error: ${describe(e)}" }
     }
     let queue = refs_of_term(elab.term)
     let reached = Vec.new<DefinitionRef>()
@@ -888,7 +881,7 @@ fn marrow_hit_breakpoints(state: MarrowState, line: str) -> Vec<str> {
         let bp = state.breakpoints[bi].clone()
         if state.repl.ctx.names.lookup(bp.clone()) is .Some(bref) {
             if reached.contains(bref) {
-                let ty = match marrow_named_type(state.clone(), bp.clone()) {
+                let ty = match marrow_named_type(state.clone(), bp) {
                     .Some(t) => marrow_type_display(state.clone(), t)
                     .None => "?"
                 }
@@ -902,23 +895,25 @@ fn marrow_hit_breakpoints(state: MarrowState, line: str) -> Vec<str> {
 
 pub fn marrow_turn_json(resp: MarrowResponse) -> str {
     let ok_s = if resp.ok { "true" } else { "false" }
-    let out_j = json_escape_str(resp.output.clone())
-    let err_j = json_escape_str(resp.err.clone())
-    let prompt_j = json_escape_str(resp.prompt.clone())
-    let escrow_n = marrow_live_escrow(resp.state.clone())
+    let out_j = json_escape_str(resp.output)
+    let err_j = json_escape_str(resp.err)
+    let prompt_j = json_escape_str(resp.prompt)
+    let escrow_n = marrow_live_escrow(resp.state)
     "{\"ok\":$ok_s,\"output\":$out_j,\"error\":$err_j,\"prompt\":$prompt_j,\"escrow\":$escrow_n}"
 }
 
 pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let cmd = marrow_split_command(line.clone())
-    let arg = marrow_arg(line.clone())
+    let cmd = marrow_split_command(line)
+    let arg = marrow_arg(line)
     let s = state.clone()
 
     if s.clone().suspended is .Some(susp) {
         if cmd == ":provide" {
-            let h = match marrow_do_term(arg.clone(), s.repl.ctx.clone()) {
-                .Some(t) => eval_term(t, empty_env(), s.repl.codebase.clone()) ?? Value.VInt(0)
-                .None => return marrow_err(s, "provide expects a handler expression")
+            let t = try { marrow_do_term(arg, s.repl.ctx)? } catch {
+                MarrowExpressionError { message } => return marrow_err(s, "handler $message")
+            }
+            let h = try { eval_term(t, empty_env(), s.repl.codebase)? } catch {
+                EvalError { message } => return marrow_err(s, "handler evaluation error: $message")
             }
             return marrow_resume_with(s, h)
         }
@@ -933,7 +928,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         if cmd == ":fork" {
             let from = susp.epoch.clone()
             let ab = susp.ability.clone()
-            s.forks.push(marrow_fork_of(state.clone()))
+            s.forks.push(marrow_fork_of(state))
             s.epoch += 1u64
             let n = s.forks.len()
             return marrow_ok(s, "forked branch ${n} of needs[${ab}] (parent epoch ${from}): :back returns, :branches lists")
@@ -957,8 +952,8 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     }
 
     if cmd == ":quit" {
-        if marrow_live_escrow(s.clone()) > 0u64 {
-            return marrow_err(s, "M0301: ${marrow_live_escrow(s.clone())} linear binding(s) must be consumed or :discharge before :quit")
+        if marrow_live_escrow(s) > 0u64 {
+            return marrow_err(s, "M0301: ${marrow_live_escrow(s)} linear binding(s) must be consumed or :discharge before :quit")
         }
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: "session reset\n", err: "", quit: true }
     }
@@ -967,7 +962,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     }
     if cmd == ":fork" {
         let from = s.epoch.clone()
-        s.forks.push(marrow_fork_of(state.clone()))
+        s.forks.push(marrow_fork_of(state))
         s.epoch += 1u64
         let n = s.forks.len()
         return marrow_ok(s, "forked branch ${n} of trunk (parent epoch ${from}): :back returns, :branches lists")
@@ -982,8 +977,8 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         return marrow_diff(s)
     }
     if cmd == ":reset" {
-        if marrow_live_escrow(s.clone()) > 0u64 {
-            return marrow_err(s, "M0301: ${marrow_live_escrow(s.clone())} linear binding(s) must be consumed or :discharge before :reset")
+        if marrow_live_escrow(s) > 0u64 {
+            return marrow_err(s, "M0301: ${marrow_live_escrow(s)} linear binding(s) must be consumed or :discharge before :reset")
         }
         return marrow_ok(new_marrow(), "session reset")
     }
@@ -1004,40 +999,40 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         return marrow_ok(s, "discharged $arg")
     }
     if cmd == ":linear" {
-        return marrow_escrow_mark(s, arg.clone())
+        return marrow_escrow_mark(s, arg)
     }
     if cmd == ":declare" {
-        return marrow_declare(s.clone(), arg.clone())
+        return marrow_declare(s, arg)
     }
     if cmd == ":doc" {
-        return marrow_doc(s, arg.clone())
+        return marrow_doc(s, arg)
     }
     if cmd == ":where" {
-        return marrow_where(s, arg.clone())
+        return marrow_where(s, arg)
     }
     if cmd == ":callers" {
-        return marrow_callers(s, arg.clone())
+        return marrow_callers(s, arg)
     }
     if cmd == ":deps" {
-        return marrow_deps(s, arg.clone())
+        return marrow_deps(s, arg)
     }
     if cmd == ":apropos" {
-        return marrow_apropos(s, arg.clone())
+        return marrow_apropos(s, arg)
     }
     if cmd == ":load" {
-        return marrow_load(s, arg.clone())
+        return marrow_load(s, arg)
     }
     if cmd == ":reload" {
-        return marrow_reload(s, arg.clone())
+        return marrow_reload(s, arg)
     }
     if cmd == ":break" {
-        return marrow_break(s, arg.clone())
+        return marrow_break(s, arg)
     }
     if cmd == ":breaks" {
         return marrow_breaks_list(s)
     }
     if cmd == ":unbreak" {
-        return marrow_unbreak(s, arg.clone())
+        return marrow_unbreak(s, arg)
     }
     if cmd == ":escrow" {
         let rows = Vec.new<str>()
@@ -1060,33 +1055,33 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         return marrow_ok(s, std.text.join(rows, "\n"))
     }
     if cmd == ":xray" || cmd == ":inspect" {
-        let name = marrow_first_word(arg.clone())
-        if marrow_named_type(s.clone(), name.clone()) is .Some(nt) {
-            let l = type_layout(nt.clone(), s.repl.codebase.clone())
-            let lin = type_is_linear(nt.clone(), s.repl.codebase.clone())
-            let ty = marrow_type_display(s.clone(), nt)
+        let name = marrow_first_word(arg)
+        if marrow_named_type(s, name) is .Some(nt) {
+            let l = type_layout(nt, s.repl.codebase)
+            let lin = type_is_linear(nt, s.repl.codebase)
+            let ty = marrow_type_display(s, nt)
             return marrow_ok(s, "$name : $ty\n  size=${l.size} align=${l.align} mode=${l.mode} linear=${lin}")
         }
         let surf = try {
-            parse_surface_expr(arg.clone())?
+            parse_surface_expr(arg)?
         } catch {
             ParseError { message, span } => return marrow_err(s, parse_error_text(message, span))
         }
         let elab = try {
-            elaborate_term(surf, s.repl.ctx.clone())?
+            elaborate_term(surf, s.repl.ctx)?
         } catch {
             e => return marrow_err(s, "elaborate error: ${describe(e)}")
         }
         let t = try {
-            infer_term(elab.term.clone(), s.repl.cache.clone())?
+            infer_term(elab.term, s.repl.cache)?
         } catch {
             e => return marrow_err(s, "type error: ${describe_inference_error(e)}")
         }
-        let l = type_layout(t.clone(), s.repl.codebase.clone())
-        let lin = type_is_linear(t.clone(), s.repl.codebase.clone())
-        let ty = marrow_type_display(s.clone(), t.clone())
+        let l = type_layout(t, s.repl.codebase)
+        let lin = type_is_linear(t, s.repl.codebase)
+        let ty = marrow_type_display(s, t)
         let v = try {
-            eval_term_host(elab.term, empty_env(), s.repl.codebase.clone())?
+            eval_term_host(elab.term, empty_env(), s.repl.codebase)?
         } catch {
             EvalError { message } => return marrow_err(s, "eval error: $message")
         }
@@ -1101,27 +1096,32 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     let bi: u64 = 0
     while bi < s.escrow.len() {
         let b = s.escrow[bi].clone()
-        if b.consumed_at == 0u64 && marrow_mentions(line.clone(), b.name.clone()) {
+        if b.consumed_at == 0u64 && marrow_mentions(line.clone(), b.name) {
             pending.push(bi)
         }
-        if b.consumed_at > 0u64 && marrow_mentions(line.clone(), b.name.clone()) {
+        if b.consumed_at > 0u64 && marrow_mentions(line.clone(), b.name) {
             return marrow_err(s, "M0301: ${b.name} already consumed at epoch ${b.consumed_at} (created epoch ${b.epoch})")
         }
         bi += 1u64
     }
 
-    if marrow_surface_decl(line.clone()) is .Some(d) {
-        return marrow_declare_kind(s, d.kind.clone(), d.name.clone())
+    if marrow_surface_decl(line) is .Some(d) {
+        return marrow_declare_kind(s, d.kind, d.name)
     }
 
     // Real REPL evaluation: parse -> elaborate -> infer -> evaluate.
-    let bp_hits = marrow_hit_breakpoints(s.clone(), line.clone())
+    let bp_hits = try { marrow_hit_breakpoints(s, line)? } catch {
+        MarrowExpressionError { message } => return marrow_err(s, "breakpoint $message")
+    }
     let before = s.repl.defined_names.clone()
-    let outcome = repl_eval_line_host(mut s.repl, line.clone())
+    let outcome = repl_eval_line_host(mut s.repl, line)
     s.epoch += 1u64
     if !outcome.ok {
-        if marrow_unhandled_ability(outcome.err.clone()) is .Some(_) {
-            if marrow_suspend_from_error(s.clone(), line.clone(), outcome.err.clone()) is .Some(susp) {
+        if marrow_unhandled_ability(outcome.err) is .Some(_) {
+            let suspended = try { marrow_suspend_from_error(s, line, outcome.err)? } catch {
+                MarrowExpressionError { message } => return marrow_err(s, "suspension $message")
+            }
+            if suspended is .Some(susp) {
                 let ab = susp.ability.clone()
                 s.suspended = .Some(susp)
                 return marrow_ok(s, "suspended on needs[${ab}]>")
@@ -1133,7 +1133,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         return MarrowResponse { state: state.clone(), ok: true, prompt: "", output: outcome.output.clone(), err: "", quit: true }
     }
     if outcome.kind == "define" {
-        let def_name = marrow_defined_name_from_output(outcome.output.clone())
+        let def_name = marrow_defined_name_from_output(outcome.output)
         if !def_name.is_empty() {
             let _ = s.provenance.remove(def_name)
         }
@@ -1143,7 +1143,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
     } else {
         ""
     }
-    let fresh = marrow_new_linear_names(s.clone(), before)
+    let fresh = marrow_new_linear_names(s, before)
     let fi: u64 = 0
     while fi < fresh.len() {
         s.escrow.push(MarrowBinding { name: fresh[fi].clone(), epoch: s.epoch.clone(),
@@ -1151,7 +1151,7 @@ pub fn marrow_turn(move state: MarrowState, line: str) -> MarrowResponse needs {
         fi += 1
     }
     let extra = if fresh.len() > 0u64 {
-        let why = marrow_linear_sources(s.clone(), fresh.clone())
+        let why = marrow_linear_sources(s, fresh)
         " [linear: ${std.text.join(fresh, ", ")} escrowed: $why]"
     } else {
         ""
@@ -1181,8 +1181,8 @@ pub fn marrow_run_json_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         let n = std.sys.Stdio.read_in_max(mut buf, 4096) ?? 0u64
         if n == 0u64 {
             if !carry.trim().is_empty() {
-                let resp = marrow_turn(move state, carry.clone())
-                let line_out = "${marrow_turn_json(resp.clone())}\n"
+                let resp = marrow_turn(move state, carry)
+                let line_out = "${marrow_turn_json(resp)}\n"
                 let bs = std.bytes.of_str(line_out)
                 std.sys.Stdio.write_out(bs.view_of()) ?? ()
                 state = resp.state
@@ -1200,7 +1200,7 @@ pub fn marrow_run_json_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             while i < limit && !done {
                 if !lines[i].trim().is_empty() {
                     let resp = marrow_turn(move state, lines[i].clone())
-                    let line_out = "${marrow_turn_json(resp.clone())}\n"
+                    let line_out = "${marrow_turn_json(resp)}\n"
                     let bs = std.bytes.of_str(line_out)
                     std.sys.Stdio.write_out(bs.view_of()) ?? ()
                     state = resp.state
@@ -1217,14 +1217,14 @@ pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let buf = std.bytes.Bytes.with_capacity(4096)
     let accum = ""
     let done = false
-    let first = std.bytes.of_str(marrow_prompt(state.clone()))
+    let first = std.bytes.of_str(marrow_prompt(state))
     std.sys.Stdio.write_out(first.view_of()) ?? ()
     while !done {
         buf.clear()
         let n = std.sys.Stdio.read_in_max(mut buf, 4096) ?? 0u64
         if n == 0u64 {
             if !accum.trim().is_empty() {
-                let resp = marrow_turn(move state, accum.clone())
+                let resp = marrow_turn(move state, accum)
                 let text = "${resp.output}${resp.err}\n"
                 let bs = std.bytes.of_str(text)
                 std.sys.Stdio.write_out(bs.view_of()) ?? ()
@@ -1250,11 +1250,11 @@ pub fn marrow_run_stdio() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process
                     } else {
                         accum = "${accum}\n${ln}"
                     }
-                    if !marrow_parens_balanced(accum.clone()) && marrow_needs_more_input(accum.clone()) {
+                    if !marrow_parens_balanced(accum) && marrow_needs_more_input(accum) {
                         let cont = std.bytes.of_str("... ")
                         std.sys.Stdio.write_out(cont.view_of()) ?? ()
                     } else {
-                        let resp = marrow_turn(move state, accum.clone())
+                        let resp = marrow_turn(move state, accum)
                         accum = ""
                         let text = "${resp.output}${resp.err}\n${resp.prompt}"
                         let bs = std.bytes.of_str(text)
@@ -1544,10 +1544,28 @@ test "marrow :load evaluates file forms and records file provenance" {
             assert bad.err.contains("load error")
             true
         } catch {
-            _ => false
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("marrow :load test setup failed: filesystem error")
+                false
+            }
         }
     } }
     assert ok
+}
+
+test "marrow invalid suspended handler reports an error" {
+    provide { std.sys.Host } {
+        let suspended = marrow_turn(new_marrow(), "(do State get)")
+        assert suspended.prompt.starts_with("needs[State]>")
+        let response = marrow_turn(suspended.state, ":provide (/ 1 0)")
+        assert !response.ok
+        assert response.err.contains("handler evaluation error")
+        assert response.prompt.starts_with("needs[State]>")
+        let malformed = marrow_turn(response.state, ":provide (")
+        assert !malformed.ok
+        assert malformed.err.contains("handler parse error")
+        assert malformed.prompt.starts_with("needs[State]>")
+    }
 }
 
 test "marrow :break, :breaks, :unbreak arm breakpoints and trace hits" {
@@ -1658,7 +1676,9 @@ test "marrow pure helpers (:doc, :where, :callers, :break, json) run in VM" {
 
     let b1 = marrow_break(s.clone(), "f")
     assert b1.ok
-    let hits = marrow_hit_breakpoints(b1.state.clone(), "(g 10)")
+    let hits = try { marrow_hit_breakpoints(b1.state, "(g 10)")? } catch {
+        MarrowExpressionError { message } => { assert message == ""; [] }
+    }
     assert hits.len() == 1u64
     assert hits[0].contains("[break] hit: f (")
 

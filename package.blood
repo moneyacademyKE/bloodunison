@@ -1,6 +1,6 @@
 Package {
     name: "bloodunison"
-    version: "0.3.0"
+    version: "0.3.1"
     toolchain: "0.0.28"
     entry: "bloodunison.main"
     deps: []

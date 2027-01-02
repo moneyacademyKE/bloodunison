@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.1 - 2027-01-02
+
+### Fixed
+
+- Report handler evaluation, parsing, elaboration, inference and breakpoint errors instead of swallowing failures in Marrow (bd-ef14).
+- Remove 113 unnecessary clones at borrow sites in the Marrow REPL and refresh the audited lint baseline (bd-ef14).
+- Reject invalid MCP requests explicitly and enforce the lint fingerprint gate (bd-abc5).
+
 ## v0.3.0 - 2027-01-02
 
 ### Changed

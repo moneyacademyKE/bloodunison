@@ -1,6 +1,6 @@
 # bloodunison
 
-**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.3.0](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.3.0)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodunison/)** · **[Release v0.3.1](https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.3.1)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
 
 Content-addressed functional language runtime, compiler pipeline, trust/evidence kernel, and agent/MCP surface — ported from [`gleamunison`](https://github.com/moneyacademyKE/gleamunison) to native **Blood (`v0.0.28`)** with **zero external dependencies**.
 
@@ -65,9 +65,9 @@ Extended CLI verbs (`cli_ext.blood`):
 
 Honest comparison against **Unison (`ucm` 1.0)** and **`gleamunison`** (the BEAM/Gleam ancestor):
 
-| Capability | `bloodunison` (`v0.3.0`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
+| Capability | `bloodunison` (`v0.3.1`) | `gleamunison` (BEAM/Gleam) | Unison (`ucm` 1.0) |
 |---|---|---|---|
-| **Binary / Footprint** | `1,236 KB` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
+| **Binary / Footprint** | `1,249,504 bytes` single native Mach-O `arm64` binary, zero deps | Requires Erlang/OTP BEAM VM + compiled packages | Large Haskell-based `ucm` + SQLite runtime |
 | **Startup Latency** | ~3.5ms per process launch (mean of 20 `--version` runs, warm; 3.31 low / 3.52 mean / 4.23 high over 20 launches on v0.2.5) | BEAM VM boot overhead | `ucm` + SQLite initialization |
 | **Content-Addressed AST & Hashing** | Yes (immutable defs, refs, patches, publications) | Yes | Yes (mature reference implementation) |
 | **Effect / Evidence & Trust Kernel** | Built-in (`effects`, `evidence`, `trust`, `turnstile`, `sandbox_policy`) | Built-in | Algebraic abilities; no built-in agent trust/turnstile kernel |
@@ -84,9 +84,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full subsystem map acro
 
 ## Release
 
-- **Version:** `v0.3.0`
-- **Binary:** `bloodunison` (`1,236 KB` native Mach-O `arm64`, 1266008 bytes)
-- **Checksum:** `sha256:f8e562c129b1b39ed7b367f2097cc9c192f366724faef8975a495aeb028e85c0`
-- **Verification:** `565/565` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One version across binary, manifest, README and tag: see [CHANGELOG.md](CHANGELOG.md).
+- **Version:** `v0.3.1`
+- **Binary:** `bloodunison` (native Mach-O `arm64`, 1,249,504 bytes)
+- **Checksum:** `sha256:1a15e59473cdc241dcac297e6342f0db148695ab731a7e54cfa7953295d04a99`
+- **Verification:** `566/566` tests passing (`0` failed, `0` skipped, `0` refused), `blood check` ok. One version across binary, manifest, README and tag: see [CHANGELOG.md](CHANGELOG.md).
 - **Format contract:** `format` is a fixed point on whole documents — comments and newline structure survive, and `format(format(src)) == format(src)` over all 76 runtime `.blood` modules. See [CHANGELOG.md](CHANGELOG.md).
 - **Rendering contract:** one value renderer (`repl.blood`), so `json.encode 1` prints `1` on `eval`, `repl` and `repl --json` alike. See [docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md](docs/BLOODUNISON-REPL-FOR-THESEUS-NREPL.md).
