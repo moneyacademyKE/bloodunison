@@ -6,7 +6,7 @@
    lint output against a COMMITTED baseline of site fingerprints and fails
    only on debt the baseline does not know about.
 
-   Two site keys are supported:
+   Site keys are the default. Each occurrence consumes one baseline row.
 
      :site  file:rule:snippet -- stable when a line shifts. Inserting one
             line above a finding would otherwise turn every finding below it
@@ -20,51 +20,72 @@
    whole rule class, which is the same false green as never checking it."
   (:require [clojure.string :as str]))
 
+(def ^:private site-header "# lint-gate: escaped site fingerprints")
+
+(defn- escape-site [key]
+  (str/escape key {\\ "\\\\" \newline "\\n" \return "\\r"}))
+
 (defn lg-fingerprint
-  "One site key for a lint finding."
+  "One key for a lint finding."
   [f mode]
-  (let [span (or (get f "span") {})
-        file (str (or (get span "file") "?"))
-        line (str (or (get span "line") "?"))
-        rule (str (or (get f "rule") "?"))
-        snippet (str/trim (str (or (get span "snippet") "")))]
+  (let [span (get f "span")
+        file (get span "file" "?")
+        rule (get f "rule" "?")]
     (if (= mode :line)
-      (str file ":" line ":" rule)
-      (str file ":" rule ":" snippet))))
+      (str file ":" (get span "line" "?") ":" rule)
+      (escape-site (str file ":" rule ":" (str/trim (str (get span "snippet"))))))))
 
 (defn lg-fingerprints
-  "Sorted distinct site keys of a lint payload."
+  "Sorted keys with one row per finding in site mode."
   [payload mode]
-  (->> (get payload "findings" [])
-       (map #(lg-fingerprint % mode))
-       sort
-       distinct
-       vec))
+  (let [keys (sort (map #(lg-fingerprint % mode) (get payload "findings" [])))]
+    (vec (if (= mode :line) (distinct keys) keys))))
+
+(defn- unmatched [findings allowance]
+  (second
+   (reduce (fn [[remaining excess] key]
+             (let [available (get remaining key 0)]
+               (if (pos? available)
+                 [(assoc remaining key (dec available)) excess]
+                 [remaining (conj excess key)])))
+           [(frequencies allowance) []]
+           findings)))
 
 (defn lg-diff
-  "current vs baseline -> {:new [...] :fixed [...]}. :new is debt the
-   baseline does not know about; :fixed is debt that went away."
+  "Compare occurrence counts per key and keep the order of each input."
   [current baseline]
-  (let [bs (set baseline)
-        cs (set current)]
-    {:new (vec (remove bs current))
-     :fixed (vec (remove cs baseline))}))
+  {:new (unmatched current baseline)
+   :fixed (unmatched baseline current)})
+
+(defn lg-load-baseline
+  "Read rows and select their mode. The previous default wrote positional rows without a header."
+  [path requested-mode]
+  (let [rows (if (.exists (java.io.File. path))
+               (->> (str/split-lines (slurp path))
+                    (map str/trim)
+                    (remove str/blank?)
+                    vec)
+               [])
+        escaped? (= site-header (first rows))
+        mode (or requested-mode (if (and (seq rows) (not escaped?)) :line :site))]
+    {:mode mode
+     :rows (cond
+             escaped? (subvec rows 1)
+             (= mode :site) (mapv escape-site rows)
+             :else rows)}))
 
 (defn lg-read-baseline
-  "Baseline site keys, one per line."
-  [path]
-  (if (.exists (java.io.File. path))
-    (->> (str/split-lines (slurp path))
-         (map str/trim)
-         (remove str/blank?)
-         vec)
-    []))
+  "Return fingerprint rows from a baseline."
+  ([path] (lg-read-baseline path nil))
+  ([path mode] (:rows (lg-load-baseline path mode))))
 
 (defn lg-write-baseline!
-  "Write the baseline, one site key per line."
-  [path fps]
-  (spit path (str (str/join "\n" fps) "\n"))
-  path)
+  "Write one row per fingerprint, with a header for escaped site rows."
+  ([path fps] (lg-write-baseline! path fps :line))
+  ([path fps mode]
+   (let [rows (if (= mode :site) (cons site-header fps) fps)]
+     (spit path (str (str/join "\n" rows) "\n")))
+   path))
 
 (defn lg-validate-payload
   "Guard against reading an incomplete lint scan as a clean one.

@@ -1,843 +1,925 @@
-agent_surface.blood:178:unwired_export
-agent_surface.blood:192:unwired_export
-agent_surface.blood:209:unwired_export
-agent_surface.blood:237:unwired_export
-agent_surface.blood:253:unwired_export
-agent_surface.blood:326:unwired_export
-agent_surface.blood:332:needless_clone
-agent_surface.blood:383:unwired_export
-agent_surface.blood:396:unwired_export
-agent_surface.blood:415:unwired_export
-agent_surface.blood:422:unwired_export
-agent_surface.blood:485:unwired_export
-agent_surface.blood:488:needless_clone
-agent_surface.blood:502:unwired_export
-agent_surface.blood:51:unwired_export
-agent_surface.blood:541:needless_clone
-agent_surface.blood:61:unwired_export
-agent_surface.blood:668:needless_clone
-agent_surface.blood:669:needless_clone
-agent_surface.blood:672:needless_clone
-agent_surface.blood:687:needless_clone
-agent_surface.blood:694:needless_clone
-agent_surface.blood:708:needless_clone
-agent_surface.blood:726:needless_clone
-agent_surface.blood:73:needless_clone
-agent_surface.blood:752:needless_clone
-agent_surface.blood:776:needless_clone
-agent_surface.blood:828:needless_clone
-agent_surface.blood:829:needless_clone
-agent_surface.blood:836:needless_clone
-agent_surface.blood:837:needless_clone
-agent_surface.blood:847:needless_clone
-agent_surface.blood:848:needless_clone
-agent_surface.blood:854:needless_clone
-agent_surface.blood:855:needless_clone
-agent_surface.blood:862:needless_clone
-agent_surface.blood:863:needless_clone
-agent_surface.blood:873:needless_clone
-agent_surface.blood:883:needless_clone
-agent_surface.blood:98:clone_in_loop
-ast.blood:102:unmarked_copy
-ast.blood:161:unwired_export
-ast.blood:182:needless_clone
-branch_scope.blood:129:unwired_export
-branch_scope.blood:176:silent_catch
-branch_scope.blood:192:silent_catch
-branch_scope.blood:221:silent_catch
-branch_scope.blood:244:silent_catch
-branch_scope.blood:273:silent_catch
-branch_scope.blood:71:silent_catch
-cancellation.blood:32:unwired_export
-cancellation.blood:38:unwired_export
-cancellation.blood:43:unwired_export
-cancellation.blood:88:unwired_export
-cancellation.blood:99:unwired_export
-cli_ext.blood:104:needless_clone
-cli_ext.blood:140:needless_clone
-cli_ext.blood:153:clone_in_loop
-cli_ext.blood:265:needless_clone
-cli_ext.blood:327:needless_clone
-cli_ext.blood:352:needless_clone
-cli_ext.blood:563:silent_catch
-cli_ext.blood:590:silent_catch
-cli_ext.blood:618:silent_catch
-cli_ext.blood:643:silent_catch
-codebase_graph.blood:54:unwired_export
-codebase_graph.blood:59:unwired_export
-codebase_graph.blood:65:unwired_export
-codebase_graph.blood:70:unwired_export
-codebase_graph.blood:88:unwired_export
-codebase_index.blood:140:unwired_export
-codebase_index.blood:161:needless_clone
-codebase_index.blood:49:unmarked_copy
-codecs.blood:1004:needless_clone
-codecs.blood:1038:needless_clone
-codecs.blood:1042:needless_clone
-codecs.blood:1046:needless_clone
-codecs.blood:1063:needless_clone
-codecs.blood:1066:needless_clone
-codecs.blood:1078:needless_clone
-codecs.blood:1086:needless_clone
-codecs.blood:1090:needless_clone
-codecs.blood:1103:needless_clone
-codecs.blood:1108:needless_clone
-codecs.blood:1112:needless_clone
-codecs.blood:1120:needless_clone
-codecs.blood:1133:needless_clone
-codecs.blood:1140:needless_clone
-codecs.blood:1142:needless_clone
-codecs.blood:1154:needless_clone
-codecs.blood:1165:needless_clone
-codecs.blood:1182:needless_clone
-codecs.blood:1189:needless_clone
-codecs.blood:1191:needless_clone
-codecs.blood:119:empty_catch_swallow
-codecs.blood:1212:unwired_export
-codecs.blood:1236:unwired_export
-codecs.blood:1261:unwired_export
-codecs.blood:1277:unwired_export
-codecs.blood:1319:unwired_export
-codecs.blood:1323:unwired_export
-codecs.blood:1327:unwired_export
-codecs.blood:1331:unwired_export
-codecs.blood:1337:unwired_export
-codecs.blood:1345:unwired_export
-codecs.blood:1358:needless_clone
-codecs.blood:1402:needless_clone
-codecs.blood:1576:needless_clone
-codecs.blood:1590:redundant_self_copy
-codecs.blood:1591:redundant_self_copy
-codecs.blood:1613:needless_clone
-codecs.blood:1678:empty_catch_swallow
-codecs.blood:1683:empty_catch_swallow
-codecs.blood:1694:needless_clone
-codecs.blood:1700:empty_catch_swallow
-codecs.blood:1700:needless_clone
-codecs.blood:1718:silent_catch
-codecs.blood:1719:silent_catch
-codecs.blood:179:unwired_export
-codecs.blood:185:unwired_export
-codecs.blood:228:clone_in_loop
-codecs.blood:228:needless_clone
-codecs.blood:256:clone_in_loop
-codecs.blood:256:needless_clone
-codecs.blood:294:needless_clone
-codecs.blood:660:clone_in_loop
-codecs.blood:680:needless_clone
-codecs.blood:737:needless_clone
-codecs.blood:771:unwired_export
-codecs.blood:772:needless_clone
-codecs.blood:792:needless_clone
-codecs.blood:801:needless_clone
-codecs.blood:807:needless_clone
-codecs.blood:812:needless_clone
-codecs.blood:836:needless_clone
-codecs.blood:840:needless_clone
-codecs.blood:845:needless_clone
-codecs.blood:849:needless_clone
-codecs.blood:851:needless_clone
-codecs.blood:857:needless_clone
-codecs.blood:861:needless_clone
-codecs.blood:868:needless_clone
-codecs.blood:874:needless_clone
-codecs.blood:880:needless_clone
-codecs.blood:887:needless_clone
-codecs.blood:90:unwired_export
-codecs.blood:911:needless_clone
-codecs.blood:931:needless_clone
-codecs.blood:942:needless_clone
-codecs.blood:956:needless_clone
-codecs.blood:958:needless_clone
-codecs.blood:968:needless_clone
-codecs.blood:972:needless_clone
-codecs.blood:975:needless_clone
-codecs.blood:981:needless_clone
-codecs.blood:986:needless_clone
-codecs.blood:990:needless_clone
-codecs.blood:994:needless_clone
-codecs.blood:998:needless_clone
-config.blood:1039:unwired_export
-config.blood:1053:unwired_export
-config.blood:139:unwired_export
-config.blood:171:needless_clone
-config.blood:189:needless_clone
-config.blood:210:needless_clone
-config.blood:323:needless_clone
-config.blood:352:needless_clone
-config.blood:355:needless_clone
-config.blood:467:needless_clone
-config.blood:468:needless_clone
-config.blood:483:needless_clone
-config.blood:50:unwired_export
-config.blood:519:needless_clone
-config.blood:528:unwired_export
-config.blood:537:needless_clone
-config.blood:551:unwired_export
-config.blood:601:unwired_export
-config.blood:63:unwired_export
-config.blood:679:unwired_export
-config.blood:700:unwired_export
-config.blood:72:needless_clone
-config.blood:961:silent_catch
-definition_refs.blood:130:redundant_self_copy
-definition_refs.blood:140:unwired_export
-definition_refs.blood:161:redundant_self_copy
-definition_refs.blood:175:redundant_self_copy
-definition_refs.blood:186:redundant_self_copy
-definition_refs.blood:36:redundant_self_copy
-definition_refs.blood:37:redundant_self_copy
-definition_refs.blood:53:redundant_self_copy
-definition_refs.blood:84:redundant_self_copy
-definition_refs.blood:92:redundant_self_copy
-definition_refs.blood:97:redundant_self_copy
-dependency_snapshot.blood:132:unused_fails
-dependency_snapshot.blood:132:unwired_export
-dependency_snapshot.blood:146:silent_catch
-dependency_snapshot.blood:186:unwired_export
-dependency_snapshot.blood:192:unwired_export
-dependency_snapshot.blood:256:unwired_export
-dependency_snapshot.blood:349:silent_catch
-dependency_snapshot.blood:370:silent_catch
-dependency_snapshot.blood:411:silent_catch
-dependency_snapshot.blood:416:silent_catch
-dependency_snapshot.blood:454:silent_catch
-dependency_snapshot.blood:61:unwired_export
-effects.blood:110:unwired_export
-effects.blood:50:unwired_export
-effects.blood:69:unwired_export
-effects.blood:73:unwired_export
-effects.blood:77:unwired_export
-effects.blood:89:unwired_export
-elab_types.blood:146:shadowed_param
-elab_types.blood:179:needless_clone
-elaborate.blood:311:silent_catch
-eval.blood:190:needless_clone
-eval.blood:198:needless_clone
-eval.blood:239:needless_clone
-eval.blood:268:needless_clone
-eval.blood:280:clone_in_loop
-eval.blood:292:clone_in_loop
-eval.blood:307:clone_in_loop
-eval.blood:308:clone_in_loop
-eval.blood:465:unwired_export
-eval.blood:471:unwired_export
-eval.blood:490:silent_catch
-eval.blood:498:silent_catch
-eval.blood:506:silent_catch
-eval.blood:516:silent_catch
-eval.blood:527:silent_catch
-eval.blood:536:silent_catch
-eval.blood:544:silent_catch
-eval_host.blood:101:needless_clone
-eval_host.blood:113:clone_in_loop
-eval_host.blood:125:clone_in_loop
-eval_host.blood:140:clone_in_loop
-eval_host.blood:141:clone_in_loop
-evidence.blood:301:unwired_export
-evidence.blood:353:unwired_export
-generation_loop.blood:146:unwired_export
-generation_loop.blood:188:unwired_export
-generation_loop.blood:253:silent_catch
-generation_loop.blood:537:unwired_export
-generation_loop.blood:632:unwired_export
-generation_loop.blood:745:unwired_export
-generation_loop.blood:828:silent_catch
-generation_loop.blood:837:silent_catch
-generation_loop.blood:848:silent_catch
-generation_loop.blood:899:empty_catch_swallow
-generation_loop.blood:912:silent_catch
-generation_loop.blood:922:silent_catch
-genesis.blood:1025:needless_clone
-genesis.blood:1035:needless_clone
-genesis.blood:434:unwired_export
-genesis.blood:727:unwired_export
-genesis.blood:741:unwired_export
-genesis.blood:804:unwired_export
-genesis.blood:874:unwired_export
-host_io.blood:219:empty_catch_swallow
-host_io.blood:234:empty_catch_swallow
-host_io.blood:36:unwired_export
-host_io.blood:46:unwired_export
-identity.blood:38:unwired_export
-identity.blood:72:unwired_export
-inference.blood:172:silent_catch
-inference.blood:178:silent_catch
-inference.blood:36:unwired_export
-inference.blood:449:needless_clone
-inference.blood:450:needless_clone
-inference.blood:451:needless_clone
-inference.blood:452:needless_clone
-inference.blood:453:needless_clone
-inference.blood:468:silent_catch
-inference.blood:469:silent_catch
-inference.blood:473:silent_catch
-inference.blood:516:silent_catch
-lexer.blood:326:silent_catch
-lexer.blood:335:silent_catch
-lexer.blood:546:empty_catch_swallow
-lexer.blood:57:unwired_export
-lexer.blood:90:unmarked_copy
-lib.blood:3:unwired_export
-llm.blood:132:unwired_export
-llm.blood:153:unmarked_copy
-llm.blood:297:unwired_export
-llm.blood:425:unwired_export
-llm.blood:445:unwired_export
-llm.blood:481:unwired_export
-llm.blood:488:unwired_export
-llm_budget.blood:20:unmarked_copy
-llm_budget.blood:29:unwired_export
-llm_budget.blood:53:silent_catch
-llm_budget.blood:62:silent_catch
-llm_budget.blood:66:silent_catch
-llm_budget.blood:72:silent_catch
-llm_controls.blood:449:unwired_export
-llm_controls.blood:464:unwired_export
-llm_controls.blood:485:unwired_export
-llm_controls.blood:508:unwired_export
-llm_controls.blood:710:silent_catch
-llm_controls.blood:724:silent_catch
-llm_controls.blood:736:silent_catch
-llm_controls.blood:746:silent_catch
-llm_controls.blood:802:silent_catch
-llm_controls.blood:811:silent_catch
-llm_controls.blood:819:silent_catch
-llm_controls.blood:828:silent_catch
-llm_controls.blood:874:silent_catch
-llm_controls.blood:888:silent_catch
-llm_controls.blood:895:silent_catch
-llm_controls.blood:924:silent_catch
-llm_wire.blood:136:unwired_export
-llm_wire.blood:395:unwired_export
-llm_wire.blood:406:unwired_export
-llm_wire.blood:417:unwired_export
-llm_wire.blood:468:unwired_export
-llm_wire.blood:687:silent_catch
-lower.blood:181:silent_catch
-lower.blood:40:unwired_export
-lsp.blood:115:unwired_export
-lsp.blood:124:needless_clone
-lsp.blood:130:needless_clone
-lsp.blood:138:silent_catch
-lsp.blood:157:empty_catch_swallow
-lsp.blood:165:silent_catch
-lsp.blood:173:silent_catch
-lsp.blood:178:silent_catch
-lsp.blood:191:silent_catch
-lsp.blood:203:empty_catch_swallow
-lsp.blood:226:redundant_self_copy
-lsp.blood:301:needless_clone
-lsp.blood:317:silent_catch
-lsp.blood:36:unwired_export
-lsp.blood:475:silent_catch
-lsp.blood:481:silent_catch
-lsp.blood:486:silent_catch
-lsp.blood:499:needless_clone
-lsp.blood:505:needless_clone
-lsp.blood:512:needless_clone
-lsp.blood:513:needless_clone
-lsp.blood:515:needless_clone
-lsp.blood:521:needless_clone
-lsp.blood:532:unwired_export
-lsp.blood:543:needless_clone
-lsp.blood:549:needless_clone
-lsp.blood:553:needless_clone
-lsp.blood:562:needless_clone
-lsp.blood:660:needless_clone
-lsp.blood:662:needless_clone
-lsp.blood:689:needless_clone
-lsp.blood:695:needless_clone
-lsp.blood:99:unwired_export
-main.blood:188:unwired_export
-main.blood:409:needless_clone
-main.blood:414:needless_clone
-main.blood:417:needless_clone
-main.blood:440:needless_clone
-main.blood:442:needless_clone
-main.blood:443:needless_clone
-main.blood:451:needless_clone
-main.blood:452:needless_clone
-main.blood:454:needless_clone
-main.blood:456:needless_clone
-main.blood:460:needless_clone
-main.blood:461:needless_clone
-main.blood:465:needless_clone
-main.blood:468:needless_clone
-main.blood:569:needless_clone
-main.blood:696:needless_clone
-main.blood:697:needless_clone
-main.blood:707:needless_clone
-main.blood:715:needless_clone
-main.blood:723:needless_clone
-main.blood:729:needless_clone
-main.blood:734:needless_clone
-manifest.blood:55:unwired_export
-manifest.blood:71:silent_catch
-maps.blood:130:silent_catch
-maps.blood:138:silent_catch
-maps.blood:146:silent_catch
-maps.blood:160:silent_catch
-maps.blood:173:silent_catch
-maps.blood:184:silent_catch
-maps.blood:195:silent_catch
-maps.blood:208:silent_catch
-maps.blood:218:silent_catch
-maps.blood:229:silent_catch
-marrow_introspect.blood:133:needless_clone
-marrow_introspect.blood:134:needless_clone
-marrow_introspect.blood:208:needless_clone
-marrow_introspect.blood:209:needless_clone
-marrow_introspect.blood:230:needless_clone
-marrow_introspect.blood:264:needless_clone
-marrow_introspect.blood:265:needless_clone
-marrow_introspect.blood:269:needless_clone
-marrow_introspect.blood:322:unmarked_copy
-marrow_introspect.blood:36:needless_clone
-marrow_introspect.blood:37:needless_clone
-marrow_introspect.blood:42:clone_in_loop
-marrow_introspect.blood:42:needless_clone
-marrow_introspect.blood:55:clone_in_loop
-marrow_introspect.blood:55:needless_clone
-marrow_introspect.blood:56:clone_in_loop
-marrow_introspect.blood:70:needless_clone
-marrow_introspect_tests.blood:198:silent_catch
-marrow_introspect_tests.blood:30:needless_clone
-marrow_introspect_tests.blood:74:needless_clone
-marrow_introspect_tests.blood:78:redundant_self_copy
-marrow_repl.blood:1099:clone_in_loop
-marrow_repl.blood:1102:clone_in_loop
-marrow_repl.blood:112:redundant_self_copy
-marrow_repl.blood:1149:redundant_self_copy
-marrow_repl.blood:1164:redundant_self_copy
-marrow_repl.blood:227:redundant_self_copy
-marrow_repl.blood:282:redundant_self_copy
-marrow_repl.blood:283:redundant_self_copy
-marrow_repl.blood:289:redundant_self_copy
-marrow_repl.blood:416:unmarked_copy
-marrow_repl.blood:490:redundant_self_copy
-marrow_repl.blood:496:redundant_self_copy
-marrow_repl.blood:499:unused_needs
-marrow_repl.blood:507:redundant_self_copy
-marrow_repl.blood:517:redundant_self_copy
-marrow_repl.blood:519:redundant_self_copy
-marrow_repl.blood:559:redundant_self_copy
-marrow_repl.blood:663:redundant_self_copy
-marrow_repl.blood:672:redundant_self_copy
-marrow_repl.blood:714:redundant_self_copy
-marrow_repl.blood:84:redundant_self_copy
-marrow_repl.blood:863:redundant_self_copy
-marrow_repl.blood:865:redundant_self_copy
-marrow_repl.blood:866:redundant_self_copy
-marrow_repl.blood:871:redundant_self_copy
-marrow_repl.blood:872:redundant_self_copy
-marrow_repl.blood:884:clone_in_loop
-marrow_repl.blood:885:clone_in_loop
-marrow_repl.blood:929:redundant_self_copy
-marrow_repl.blood:964:redundant_self_copy
-marrow_repl.blood:991:redundant_self_copy
-mcp_session.blood:163:needless_clone
-mcp_session.blood:169:needless_clone
-mcp_session.blood:181:needless_clone
-mcp_session.blood:182:needless_clone
-mcp_session.blood:186:needless_clone
-mcp_session.blood:200:needless_clone
-mcp_session.blood:224:needless_clone
-mcp_session.blood:245:clone_in_loop
-mcp_session.blood:274:needless_clone
-mcp_session.blood:280:needless_clone
-mcp_session.blood:306:needless_clone
-mcp_session.blood:319:needless_clone
-mcp_session.blood:324:needless_clone
-mcp_session.blood:325:needless_clone
-mcp_session.blood:329:needless_clone
-mcp_session.blood:338:needless_clone
-mcp_session.blood:343:needless_clone
-mcp_session.blood:348:needless_clone
-mcp_session.blood:353:needless_clone
-mcp_session.blood:358:needless_clone
-mcp_session.blood:448:needless_clone
-mcp_session.blood:454:needless_clone
-mcp_session.blood:466:needless_clone
-mcp_session.blood:468:needless_clone
-mcp_session.blood:472:needless_clone
-mcp_session.blood:506:needless_clone
-mcp_session.blood:512:needless_clone
-mcp_session.blood:517:needless_clone
-mcp_session.blood:582:needless_clone
-mcp_session.blood:585:needless_clone
-mcp_session.blood:593:needless_clone
-mcp_session.blood:625:unwired_export
-mcp_session.blood:639:unwired_export
-mcp_session.blood:642:unwired_export
-mcp_session.blood:687:silent_catch
-mcp_session.blood:85:unwired_export
-mcp_tools.blood:101:needless_clone
-mcp_tools.blood:102:needless_clone
-mcp_tools.blood:145:unwired_export
-mcp_tools.blood:174:unwired_export
-mcp_tools.blood:196:empty_catch_swallow
-mcp_tools.blood:401:unwired_export
-mcp_tools.blood:523:unwired_export
-mcp_tools.blood:549:unwired_export
-mcp_tools.blood:583:unwired_export
-mcp_tools.blood:598:unwired_export
-mcp_tools.blood:602:unwired_export
-mcp_tools.blood:648:needless_clone
-mcp_tools.blood:649:needless_clone
-mcp_tools.blood:710:needless_clone
-mcp_tools.blood:720:needless_clone
-mcp_tools.blood:723:needless_clone
-mcp_tools.blood:725:needless_clone
-mcp_tools.blood:777:needless_clone
-mcp_tools.blood:788:needless_clone
-mcp_tools.blood:825:unwired_export
-metrics.blood:239:unwired_export
-metrics.blood:256:unwired_export
-namespace.blood:122:unwired_export
-namespace.blood:63:unwired_export
-namespace.blood:75:unwired_export
-namespace.blood:87:unwired_export
-namespace.blood:92:unwired_export
-parser.blood:522:unwired_export
-patch.blood:166:unwired_export
-patch.blood:31:unwired_export
-patch.blood:35:unwired_export
-patch.blood:52:unwired_export
-pipeline.blood:233:unwired_export
-pipeline.blood:270:unwired_export
-pipeline.blood:303:unwired_export
-pipeline.blood:348:unwired_export
-pipeline.blood:355:unwired_export
-pipeline.blood:46:unwired_export
-pipeline.blood:544:silent_catch
-pipeline.blood:573:silent_catch
-pipeline.blood:601:silent_catch
-pipeline.blood:630:silent_catch
-pipeline.blood:680:silent_catch
-pipeline.blood:697:silent_catch
-pkg.blood:201:silent_catch
-pkg.blood:271:silent_catch
-pkg.blood:287:unwired_export
-pkg.blood:368:silent_catch
-pkg.blood:388:unwired_export
-pkg.blood:443:unwired_export
-pkg.blood:597:silent_catch
-pkg.blood:717:silent_catch
-pkg.blood:777:silent_catch
-publication.blood:143:silent_catch
-publication.blood:146:silent_catch
-publication_index.blood:138:unwired_export
-publication_index.blood:156:unwired_export
-publication_index.blood:298:silent_catch
-publication_index.blood:344:silent_catch
-publication_index.blood:39:unmarked_copy
-publication_index.blood:421:unwired_export
-publication_index.blood:468:silent_catch
-publication_index.blood:500:unwired_export
-publication_index.blood:557:unwired_export
-publication_index.blood:568:needless_clone
-publication_index.blood:595:unwired_export
-publication_index.blood:639:silent_catch
-publication_index.blood:652:silent_catch
-rank.blood:11:unwired_export
-rank_bm25.blood:229:unwired_export
-rank_bm25.blood:36:unmarked_copy
-rank_bm25.blood:74:empty_catch_swallow
-repl.blood:177:needless_clone
-repl.blood:182:needless_clone
-repl.blood:196:needless_clone
-repl.blood:201:needless_clone
-repl.blood:213:needless_clone
-repl.blood:218:needless_clone
-repl.blood:225:needless_clone
-repl.blood:226:needless_clone
-repl.blood:227:needless_clone
-repl.blood:237:needless_clone
-repl.blood:266:redundant_self_copy
-repl.blood:330:swappable_str_params
-repl.blood:339:needless_clone
-repl.blood:343:needless_clone
-repl.blood:365:needless_clone
-repl.blood:38:unwired_export
-repl.blood:412:needless_clone
-repl.blood:433:needless_clone
-repl.blood:440:needless_clone
-repl.blood:447:needless_clone
-repl.blood:449:needless_clone
-repl.blood:454:needless_clone
-repl.blood:458:needless_clone
-repl.blood:460:needless_clone
-repl.blood:464:needless_clone
-repl.blood:465:needless_clone
-repl.blood:470:needless_clone
-repl.blood:475:needless_clone
-repl.blood:481:needless_clone
-repl.blood:491:needless_clone
-repl.blood:496:needless_clone
-repl.blood:501:needless_clone
-repl.blood:511:unwired_export
-repl.blood:527:needless_clone
-repl.blood:678:silent_catch
-repl.blood:96:needless_clone
-repl_ext.blood:277:silent_catch
-repl_ext.blood:287:silent_catch
-repl_ext.blood:316:swappable_str_params
-repl_ext.blood:361:swappable_str_params
-run_ref.blood:1000:needless_clone
-run_ref.blood:1000:redundant_self_copy
-run_ref.blood:1001:needless_clone
-run_ref.blood:1005:needless_clone
-run_ref.blood:1010:redundant_self_copy
-run_ref.blood:1031:redundant_self_copy
-run_ref.blood:1032:redundant_self_copy
-run_ref.blood:1041:redundant_self_copy
-run_ref.blood:112:redundant_self_copy
-run_ref.blood:117:redundant_self_copy
-run_ref.blood:129:redundant_self_copy
-run_ref.blood:132:redundant_self_copy
-run_ref.blood:134:redundant_self_copy
-run_ref.blood:135:redundant_self_copy
-run_ref.blood:137:redundant_self_copy
-run_ref.blood:138:redundant_self_copy
-run_ref.blood:205:needless_clone
-run_ref.blood:227:redundant_self_copy
-run_ref.blood:230:redundant_self_copy
-run_ref.blood:235:redundant_self_copy
-run_ref.blood:236:redundant_self_copy
-run_ref.blood:237:redundant_self_copy
-run_ref.blood:255:redundant_self_copy
-run_ref.blood:259:redundant_self_copy
-run_ref.blood:262:redundant_self_copy
-run_ref.blood:265:redundant_self_copy
-run_ref.blood:271:needless_clone
-run_ref.blood:271:redundant_self_copy
-run_ref.blood:282:redundant_self_copy
-run_ref.blood:285:redundant_self_copy
-run_ref.blood:324:unwired_export
-run_ref.blood:335:unwired_export
-run_ref.blood:345:unwired_export
-run_ref.blood:444:unwired_export
-run_ref.blood:445:redundant_self_copy
-run_ref.blood:448:redundant_self_copy
-run_ref.blood:452:redundant_self_copy
-run_ref.blood:455:redundant_self_copy
-run_ref.blood:462:redundant_self_copy
-run_ref.blood:464:redundant_self_copy
-run_ref.blood:465:redundant_self_copy
-run_ref.blood:467:redundant_self_copy
-run_ref.blood:469:redundant_self_copy
-run_ref.blood:496:redundant_self_copy
-run_ref.blood:500:redundant_self_copy
-run_ref.blood:504:redundant_self_copy
-run_ref.blood:521:redundant_self_copy
-run_ref.blood:524:needless_clone
-run_ref.blood:527:needless_clone
-run_ref.blood:53:unwired_export
-run_ref.blood:551:needless_clone
-run_ref.blood:563:needless_clone
-run_ref.blood:645:redundant_self_copy
-run_ref.blood:658:unwired_export
-run_ref.blood:665:redundant_self_copy
-run_ref.blood:667:needless_clone
-run_ref.blood:670:redundant_self_copy
-run_ref.blood:677:redundant_self_copy
-run_ref.blood:678:needless_clone
-run_ref.blood:678:redundant_self_copy
-run_ref.blood:679:redundant_self_copy
-run_ref.blood:688:unwired_export
-run_ref.blood:694:redundant_self_copy
-run_ref.blood:695:redundant_self_copy
-run_ref.blood:696:needless_clone
-run_ref.blood:696:redundant_self_copy
-run_ref.blood:697:needless_clone
-run_ref.blood:698:redundant_self_copy
-run_ref.blood:701:redundant_self_copy
-run_ref.blood:703:needless_clone
-run_ref.blood:703:redundant_self_copy
-run_ref.blood:782:redundant_self_copy
-run_ref.blood:784:redundant_self_copy
-run_ref.blood:786:redundant_self_copy
-run_ref.blood:788:redundant_self_copy
-run_ref.blood:790:redundant_self_copy
-run_ref.blood:792:redundant_self_copy
-run_ref.blood:794:redundant_self_copy
-run_ref.blood:798:redundant_self_copy
-run_ref.blood:800:redundant_self_copy
-run_ref.blood:804:redundant_self_copy
-run_ref.blood:805:redundant_self_copy
-run_ref.blood:806:redundant_self_copy
-run_ref.blood:816:redundant_self_copy
-run_ref.blood:817:redundant_self_copy
-run_ref.blood:818:needless_clone
-run_ref.blood:818:redundant_self_copy
-run_ref.blood:819:redundant_self_copy
-run_ref.blood:820:redundant_self_copy
-run_ref.blood:826:redundant_self_copy
-run_ref.blood:827:redundant_self_copy
-run_ref.blood:835:needless_clone
-run_ref.blood:838:needless_clone
-run_ref.blood:872:redundant_self_copy
-run_ref.blood:911:redundant_self_copy
-run_ref.blood:917:redundant_self_copy
-run_ref.blood:920:redundant_self_copy
-run_ref.blood:945:needless_clone
-run_ref.blood:945:redundant_self_copy
-run_ref.blood:946:redundant_self_copy
-run_ref.blood:947:redundant_self_copy
-run_ref.blood:950:redundant_self_copy
-run_ref.blood:953:redundant_self_copy
-run_ref.blood:983:redundant_self_copy
-run_ref.blood:987:redundant_self_copy
-run_ref.blood:998:redundant_self_copy
-sandbox_policy.blood:174:unwired_export
-sandbox_policy.blood:257:unwired_export
-sap.blood:111:unwired_export
-sap.blood:55:unwired_export
-sap.blood:85:unwired_export
-source_budget.blood:246:empty_catch_swallow
-source_budget.blood:251:empty_catch_swallow
-source_budget.blood:29:unmarked_copy
-stdlib_ext.blood:18:silent_catch
-stdlib_ext.blood:264:silent_catch
-stdlib_ext.blood:294:silent_catch
-stdlib_ext.blood:304:silent_catch
-stdlib_ext.blood:323:silent_catch
-stdlib_ext.blood:332:silent_catch
-stdlib_ext.blood:342:silent_catch
-stdlib_ext.blood:353:silent_catch
-stdlib_ext.blood:359:silent_catch
-stdlib_ext.blood:366:silent_catch
-stdlib_ext.blood:372:silent_catch
-stdlib_ext.blood:380:silent_catch
-stdlib_ext.blood:386:silent_catch
-stdlib_ext.blood:391:silent_catch
-stdlib_ext.blood:404:silent_catch
-stdlib_ext.blood:411:silent_catch
-stdlib_ext.blood:423:silent_catch
-stdlib_ext.blood:430:silent_catch
-stdlib_ext.blood:441:silent_catch
-stdlib_ext.blood:470:silent_catch
-stdlib_ext.blood:482:silent_catch
-stdlib_ext.blood:491:silent_catch
-store.blood:117:unwired_export
-store.blood:145:silent_catch
-store.blood:160:silent_catch
-store_deps.blood:169:silent_catch
-store_deps.blood:35:unwired_export
-store_deps.blood:60:unwired_export
-store_log.blood:102:unwired_export
-store_log.blood:110:swappable_str_params
-store_log.blood:110:unwired_export
-store_log.blood:150:unwired_export
-store_log.blood:28:unmarked_copy
-store_report.blood:156:unwired_export
-store_report.blood:175:unwired_export
-store_report.blood:275:silent_catch
-store_report.blood:527:unwired_export
-store_report.blood:792:needless_clone
-store_report.blood:857:needless_clone
-store_report.blood:88:unmarked_copy
-sync.blood:100:silent_catch
-sync.blood:107:silent_catch
-sync.blood:115:silent_catch
-sync.blood:29:unwired_export
-sync.blood:44:unwired_export
-sync.blood:97:silent_catch
-test_runner.blood:151:needless_clone
-test_runner.blood:157:needless_clone
-test_runner.blood:158:needless_clone
-test_runner.blood:159:needless_clone
-test_runner.blood:160:needless_clone
-test_runner.blood:164:needless_clone
-test_runner.blood:173:needless_clone
-test_runner.blood:283:unwired_export
-test_runner.blood:288:clone_in_loop
-test_runner.blood:321:clone_in_loop
-test_runner.blood:374:unwired_export
-test_runner.blood:383:unwired_export
-test_runner.blood:443:needless_clone
-test_runner.blood:455:needless_clone
-test_runner.blood:546:needless_clone
-test_runner.blood:547:needless_clone
-test_runner.blood:560:needless_clone
-test_runner.blood:564:needless_clone
-test_runner.blood:571:needless_clone
-transcript.blood:126:unwired_export
-transcript.blood:215:unwired_export
-transcript.blood:250:unwired_export
-transcript.blood:280:unwired_export
-transcript.blood:285:unwired_export
-transcript.blood:299:unwired_export
-transcript.blood:82:unwired_export
-transcript.blood:95:unwired_export
-transcript_json.blood:213:needless_clone
-transcript_json.blood:216:needless_clone
-transcript_json.blood:239:needless_clone
-transcript_json.blood:250:needless_clone
-transcript_json.blood:273:needless_clone
-transcript_json.blood:381:needless_clone
-transcript_json.blood:382:needless_clone
-transcript_json.blood:383:needless_clone
-transcript_json.blood:384:needless_clone
-transcript_json.blood:385:needless_clone
-transcript_json.blood:386:needless_clone
-transcript_json.blood:388:needless_clone
-transcript_json.blood:389:needless_clone
-transcript_json.blood:392:needless_clone
-transcript_json.blood:395:needless_clone
-transcript_json.blood:446:needless_clone
-transcript_json.blood:456:unwired_export
-transcript_json.blood:462:needless_clone
-transcript_json.blood:464:needless_clone
-transcript_json.blood:474:needless_clone
-transcript_json.blood:476:needless_clone
-transcript_json.blood:478:needless_clone
-transcript_json.blood:492:needless_clone
-transcript_json.blood:537:unwired_export
-transcript_json.blood:539:needless_clone
-transcript_json.blood:540:needless_clone
-transcript_json.blood:549:needless_clone
-transcript_json.blood:563:unwired_export
-transcript_json.blood:569:unwired_export
-transcript_json.blood:570:needless_clone
-transcript_json.blood:580:unwired_export
-transcript_json.blood:600:needless_clone
-transcript_json.blood:604:needless_clone
-transcript_json.blood:624:needless_clone
-transcript_json.blood:640:unwired_export
-transcript_json.blood:641:needless_clone
-transcript_json.blood:645:clone_in_loop
-transcript_json.blood:645:needless_clone
-transcript_json.blood:659:needless_clone
-transcript_json.blood:774:needless_clone
-transcript_json.blood:775:needless_clone
-transcript_json.blood:782:needless_clone
-transcript_json.blood:85:unmarked_copy
-trust.blood:103:unwired_export
-trust.blood:108:unwired_export
-trust.blood:204:unwired_export
-trust.blood:226:unwired_export
-trust.blood:330:unwired_export
-trust.blood:344:unwired_export
-trust.blood:98:unwired_export
-turnstile.blood:136:unwired_export
-turnstile.blood:68:unwired_export
-type_pretty.blood:226:empty_catch_swallow
-type_pretty.blood:346:needless_clone
-typecheck.blood:114:unwired_export
-typecheck.blood:128:needless_clone
-typecheck.blood:213:needless_clone
-typecheck.blood:241:needless_clone
-typecheck.blood:26:unmarked_copy
-typecheck.blood:288:silent_catch
-typecheck.blood:313:silent_catch
-unify.blood:350:needless_clone
-unify.blood:351:needless_clone
-unify.blood:352:needless_clone
-unify.blood:353:needless_clone
-unify.blood:363:needless_clone
-unify.blood:370:needless_clone
-unify.blood:531:needless_clone
-verify.blood:59:silent_catch
-verify.blood:75:silent_catch
+# lint-gate: escaped site fingerprints
+agent_surface.blood:clone_in_loop:resolver.clone()
+agent_surface.blood:needless_clone:ability.clone()
+agent_surface.blood:needless_clone:ability_def.clone()
+agent_surface.blood:needless_clone:ability_def.clone()
+agent_surface.blood:needless_clone:binding.path.clone()
+agent_surface.blood:needless_clone:bootstrap.clone()
+agent_surface.blood:needless_clone:bootstrap.clone()
+agent_surface.blood:needless_clone:cb.clone()
+agent_surface.blood:needless_clone:definition.clone()
+agent_surface.blood:needless_clone:ns.clone()
+agent_surface.blood:needless_clone:resolver.clone()
+agent_surface.blood:needless_clone:resolver.clone()
+agent_surface.blood:needless_clone:resolver.clone()
+agent_surface.blood:needless_clone:resolver.clone()
+agent_surface.blood:needless_clone:resolver.clone()
+agent_surface.blood:needless_clone:resolver.clone()
+agent_surface.blood:needless_clone:single.clone()
+agent_surface.blood:needless_clone:single.clone()
+agent_surface.blood:needless_clone:stored.clone()
+agent_surface.blood:needless_clone:stored.clone()
+agent_surface.blood:needless_clone:subjects.clone()
+agent_surface.blood:needless_clone:subjects.clone()
+agent_surface.blood:needless_clone:term_def.clone()
+agent_surface.blood:needless_clone:term_def.clone()
+agent_surface.blood:needless_clone:two.clone()
+agent_surface.blood:needless_clone:two.clone()
+agent_surface.blood:needless_clone:two.clone()
+agent_surface.blood:unwired_export:pub fn agent_cache
+agent_surface.blood:unwired_export:pub fn agent_check_signature
+agent_surface.blood:unwired_export:pub fn agent_definitions
+agent_surface.blood:unwired_export:pub fn agent_gate_entry
+agent_surface.blood:unwired_export:pub fn agent_load
+agent_surface.blood:unwired_export:pub fn agent_name
+agent_surface.blood:unwired_export:pub fn agent_origin_label
+agent_surface.blood:unwired_export:pub fn agent_publication
+agent_surface.blood:unwired_export:pub fn agent_publication_json
+agent_surface.blood:unwired_export:pub fn agent_publish_names
+agent_surface.blood:unwired_export:pub fn agent_signature_for_target
+agent_surface.blood:unwired_export:pub fn agent_stored_ref
+agent_surface.blood:unwired_export:pub fn lisp_text
+agent_surface.blood:unwired_export:pub fn schema_print
+ast.blood:needless_clone:leaf.clone()
+ast.blood:unmarked_copy:pub enum TypeRef
+ast.blood:unwired_export:pub fn strip_located
+branch_scope.blood:silent_catch:false
+branch_scope.blood:silent_catch:false
+branch_scope.blood:silent_catch:false
+branch_scope.blood:silent_catch:false
+branch_scope.blood:silent_catch:false
+branch_scope.blood:silent_catch:false
+branch_scope.blood:unwired_export:pub fn branches_binding
+cancellation.blood:unwired_export:pub fn cancel
+cancellation.blood:unwired_export:pub fn describe_run_error
+cancellation.blood:unwired_export:pub fn is_cancelled
+cancellation.blood:unwired_export:pub fn map_run_read_error
+cancellation.blood:unwired_export:pub fn new_cancel_token
+cli_ext.blood:clone_in_loop:root.clone()
+cli_ext.blood:needless_clone:branch.clone()
+cli_ext.blood:needless_clone:path.clone()
+cli_ext.blood:needless_clone:path.clone()
+cli_ext.blood:needless_clone:path.clone()
+cli_ext.blood:needless_clone:raw.clone()
+cli_ext.blood:needless_clone:root.clone()
+cli_ext.blood:silent_catch:false
+cli_ext.blood:silent_catch:false
+cli_ext.blood:silent_catch:false
+cli_ext.blood:silent_catch:false
+codebase_graph.blood:unwired_export:pub fn defs_by_kind
+codebase_graph.blood:unwired_export:pub fn deps_of
+codebase_graph.blood:unwired_export:pub fn has_kind
+codebase_graph.blood:unwired_export:pub fn has_name
+codebase_graph.blood:unwired_export:pub fn refs_by_kind
+codebase_index.blood:needless_clone:name.clone()
+codebase_index.blood:unmarked_copy:priv enum DefinitionKind
+codebase_index.blood:unwired_export:pub fn datoms_of
+codecs.blood:clone_in_loop:item.clone()
+codecs.blood:clone_in_loop:item.clone()
+codecs.blood:clone_in_loop:toks.clone()
+codecs.blood:empty_catch_swallow:""
+codecs.blood:empty_catch_swallow:""
+codecs.blood:empty_catch_swallow:""
+codecs.blood:empty_catch_swallow:""
+codecs.blood:needless_clone:bindings.clone()
+codecs.blood:needless_clone:bytes.clone()
+codecs.blood:needless_clone:bytes.clone()
+codecs.blood:needless_clone:bytes.clone()
+codecs.blood:needless_clone:ctor.clone()
+codecs.blood:needless_clone:ctor.tag.clone()
+codecs.blood:needless_clone:cur.clone()
+codecs.blood:needless_clone:cur.clone()
+codecs.blood:needless_clone:def.clone()
+codecs.blood:needless_clone:def.clone()
+codecs.blood:needless_clone:first.clone()
+codecs.blood:needless_clone:item.clone()
+codecs.blood:needless_clone:item.clone()
+codecs.blood:needless_clone:located.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:node.tag.clone()
+codecs.blood:needless_clone:op.clone()
+codecs.blood:needless_clone:op.tag.clone()
+codecs.blood:needless_clone:params_node.tag.clone()
+codecs.blood:needless_clone:plain.clone()
+codecs.blood:needless_clone:second.clone()
+codecs.blood:needless_clone:tag.clone()
+codecs.blood:needless_clone:text.clone()
+codecs.blood:needless_clone:toks.clone()
+codecs.blood:redundant_self_copy:a.clone()
+codecs.blood:redundant_self_copy:b.clone()
+codecs.blood:silent_catch:name_ref("nope")
+codecs.blood:silent_catch:name_ref("nope")
+codecs.blood:unwired_export:pub fn codec_chunk_body
+codecs.blood:unwired_export:pub fn codec_chunk_key
+codecs.blood:unwired_export:pub fn codec_decode_definition
+codecs.blood:unwired_export:pub fn codec_decode_text
+codecs.blood:unwired_export:pub fn codec_encode_text
+codecs.blood:unwired_export:pub fn codec_is_chunk_key
+codecs.blood:unwired_export:pub fn codec_is_pointer_key
+codecs.blood:unwired_export:pub fn codec_parse_bindings
+codecs.blood:unwired_export:pub fn codec_parse_head
+codecs.blood:unwired_export:pub fn codec_pointer_body
+codecs.blood:unwired_export:pub fn codec_pointer_key
+codecs.blood:unwired_export:pub fn codec_serialize_bindings
+codecs.blood:unwired_export:pub fn codec_serialize_head
+codecs.blood:unwired_export:pub fn codec_version_of
+config.blood:needless_clone:acc.clone()
+config.blood:needless_clone:body.clone()
+config.blood:needless_clone:expected.clone()
+config.blood:needless_clone:full.clone()
+config.blood:needless_clone:got.clone()
+config.blood:needless_clone:key.clone()
+config.blood:needless_clone:key.clone()
+config.blood:needless_clone:key.clone()
+config.blood:needless_clone:raw.clone()
+config.blood:needless_clone:raw.clone()
+config.blood:needless_clone:raw.clone()
+config.blood:needless_clone:value.clone()
+config.blood:silent_catch:false
+config.blood:unwired_export:pub fn auth_authorize_scopes
+config.blood:unwired_export:pub fn auth_bind_decision
+config.blood:unwired_export:pub fn auth_refuse_reason
+config.blood:unwired_export:pub fn cfg_flag
+config.blood:unwired_export:pub fn cfg_int_or
+config.blood:unwired_export:pub fn cfg_is_empty
+config.blood:unwired_export:pub fn cfg_resolve_profile_from
+config.blood:unwired_export:pub fn env_flag
+config.blood:unwired_export:pub fn env_get
+config.blood:unwired_export:pub fn ver_current
+definition_refs.blood:redundant_self_copy:ability.clone()
+definition_refs.blood:redundant_self_copy:ability.clone()
+definition_refs.blood:redundant_self_copy:ability.decl.clone()
+definition_refs.blood:redundant_self_copy:ctor_ref.clone()
+definition_refs.blood:redundant_self_copy:ctor_ref.clone()
+definition_refs.blood:redundant_self_copy:items[i].clone()
+definition_refs.blood:redundant_self_copy:name.clone()
+definition_refs.blood:redundant_self_copy:r.clone()
+definition_refs.blood:redundant_self_copy:ref.clone()
+definition_refs.blood:redundant_self_copy:ref.clone()
+definition_refs.blood:unwired_export:fn refs_of_type
+dependency_snapshot.blood:silent_catch:false
+dependency_snapshot.blood:silent_catch:false
+dependency_snapshot.blood:silent_catch:false
+dependency_snapshot.blood:silent_catch:false
+dependency_snapshot.blood:silent_catch:false
+dependency_snapshot.blood:silent_catch:false
+dependency_snapshot.blood:unused_fails:pub fn read_dependency_snapshot
+dependency_snapshot.blood:unused_fails:pub fn read_dependency_snapshot
+dependency_snapshot.blood:unused_fails:pub fn read_dependency_snapshot
+dependency_snapshot.blood:unwired_export:pub fn describe_scan_error
+dependency_snapshot.blood:unwired_export:pub fn exclusive_closure
+dependency_snapshot.blood:unwired_export:pub fn read_dependency_snapshot
+dependency_snapshot.blood:unwired_export:pub fn snapshot_names
+dependency_snapshot.blood:unwired_export:pub fn snapshot_namespace
+effects.blood:unwired_export:pub fn HandlerFrame.lookup_op
+effects.blood:unwired_export:pub fn HandlerStack.lookup
+effects.blood:unwired_export:pub fn HandlerStack.pop
+effects.blood:unwired_export:pub fn HandlerStack.push
+effects.blood:unwired_export:pub fn new_handler_stack
+effects.blood:unwired_export:pub fn new_runtime_config
+elab_types.blood:needless_clone:lam.clone()
+elab_types.blood:shadowed_param:let sentence = describe(error)\n            let place = position_at(span.line, span.col)\n            "$sentence $place"
+elaborate.blood:silent_catch:ElabTermOut { ctx: empty_elab_ctx(), term: Term.Hole }
+eval.blood:clone_in_loop:cb.clone()
+eval.blood:clone_in_loop:cb.clone()
+eval.blood:clone_in_loop:cb.clone()
+eval.blood:clone_in_loop:cb.clone()
+eval.blood:clone_in_loop:handlers.clone()
+eval.blood:clone_in_loop:handlers.clone()
+eval.blood:clone_in_loop:handlers.clone()
+eval.blood:clone_in_loop:handlers.clone()
+eval.blood:clone_in_loop:next_args[0].clone()
+eval.blood:clone_in_loop:next_args[0].clone()
+eval.blood:clone_in_loop:next_args[0].clone()
+eval.blood:needless_clone:arg_val.clone()
+eval.blood:needless_clone:args.clone()
+eval.blood:needless_clone:name.clone()
+eval.blood:needless_clone:val.clone()
+eval.blood:needless_clone:val.clone()
+eval.blood:silent_catch:Term.Hole
+eval.blood:silent_catch:Value.VInt(-1)
+eval.blood:silent_catch:Value.VInt(-1)
+eval.blood:silent_catch:Value.VInt(-1)
+eval.blood:silent_catch:Value.VInt(-1)
+eval.blood:silent_catch:Value.VText("err")
+eval.blood:silent_catch:false
+eval.blood:unwired_export:pub fn eval_source
+eval.blood:unwired_export:pub fn typecheck_and_eval
+eval_host.blood:clone_in_loop:cb.clone()
+eval_host.blood:clone_in_loop:cb.clone()
+eval_host.blood:clone_in_loop:cb.clone()
+eval_host.blood:clone_in_loop:cb.clone()
+eval_host.blood:clone_in_loop:handlers.clone()
+eval_host.blood:clone_in_loop:handlers.clone()
+eval_host.blood:clone_in_loop:handlers.clone()
+eval_host.blood:clone_in_loop:handlers.clone()
+eval_host.blood:clone_in_loop:next_args[0].clone()
+eval_host.blood:clone_in_loop:next_args[0].clone()
+eval_host.blood:clone_in_loop:next_args[0].clone()
+eval_host.blood:needless_clone:arg_val.clone()
+evidence.blood:unwired_export:pub fn parse
+evidence.blood:unwired_export:pub fn verify
+generation_loop.blood:empty_catch_swallow:""
+generation_loop.blood:silent_catch:"<refused>"
+generation_loop.blood:silent_catch:.None
+generation_loop.blood:silent_catch:Type.Builtin(BuiltinType.IntType)
+generation_loop.blood:silent_catch:Type.Builtin(BuiltinType.IntType)
+generation_loop.blood:silent_catch:Type.Builtin(BuiltinType.IntType)
+generation_loop.blood:silent_catch:false
+generation_loop.blood:unwired_export:pub fn gen_outcome_json
+generation_loop.blood:unwired_export:pub fn gen_plan_fields_ok
+generation_loop.blood:unwired_export:pub fn gen_run
+generation_loop.blood:unwired_export:pub fn gen_signature_type
+generation_loop.blood:unwired_export:pub fn gen_start
+genesis.blood:needless_clone:defs.clone()
+genesis.blood:needless_clone:defs.clone()
+genesis.blood:unwired_export:pub fn boot_builtin_name_for
+genesis.blood:unwired_export:pub fn boot_find_ability
+genesis.blood:unwired_export:pub fn boot_get_init_defs_data
+genesis.blood:unwired_export:pub fn boot_is_host_ref
+genesis.blood:unwired_export:pub fn boot_type_is_type_ref
+host_io.blood:empty_catch_swallow:""
+host_io.blood:empty_catch_swallow:""
+host_io.blood:unwired_export:pub fn host_io_arity
+host_io.blood:unwired_export:pub fn is_host_io_builtin
+identity.blood:unwired_export:pub fn hash_to_bytes
+identity.blood:unwired_export:pub fn hash_to_hash_input
+inference.blood:needless_clone:int2_fn.clone()
+inference.blood:needless_clone:int2_fn.clone()
+inference.blood:needless_clone:int2_fn.clone()
+inference.blood:needless_clone:int2_fn.clone()
+inference.blood:needless_clone:int2_fn.clone()
+inference.blood:silent_catch:Term.Hole
+inference.blood:silent_catch:Term.Hole
+inference.blood:silent_catch:Type.TypeVar(-99)
+inference.blood:silent_catch:Type.TypeVar(-99)
+inference.blood:silent_catch:Type.TypeVar(-99)
+inference.blood:silent_catch:return "elab-error"
+inference.blood:unwired_export:pub fn TypeCache.put_ability
+lexer.blood:empty_catch_swallow:""
+lexer.blood:silent_catch:.None
+lexer.blood:silent_catch:false
+lexer.blood:unmarked_copy:priv enum LexMode
+lexer.blood:unwired_export:pub fn describe_error
+lib.blood:unwired_export:pub fn greet
+llm.blood:unmarked_copy:pub struct LlmClientRates
+llm.blood:unwired_export:pub fn llm_client_frame
+llm.blood:unwired_export:pub fn llm_complete_env
+llm.blood:unwired_export:pub fn llm_complete_with_env
+llm.blood:unwired_export:pub fn llm_http_header_value
+llm.blood:unwired_export:pub fn llm_messages_from_json
+llm.blood:unwired_export:pub fn llm_provider_handler_ref
+llm_budget.blood:silent_catch:b0
+llm_budget.blood:silent_catch:b1
+llm_budget.blood:silent_catch:false
+llm_budget.blood:silent_catch:false
+llm_budget.blood:unmarked_copy:pub enum BudgetDenial
+llm_budget.blood:unwired_export:pub fn LlmBudget.remaining_tokens
+llm_controls.blood:silent_catch:"other"
+llm_controls.blood:silent_catch:"other"
+llm_controls.blood:silent_catch:"other"
+llm_controls.blood:silent_catch:"refused"
+llm_controls.blood:silent_catch:LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+llm_controls.blood:silent_catch:LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+llm_controls.blood:silent_catch:LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+llm_controls.blood:silent_catch:LlmCtrlConfig { url: "", key: "", model: "", tokens: 0, timeout_ms: 0, effort: "" }
+llm_controls.blood:silent_catch:admitted
+llm_controls.blood:silent_catch:b0
+llm_controls.blood:silent_catch:b0
+llm_controls.blood:silent_catch:b0
+llm_controls.blood:unwired_export:pub fn llm_mw_next_step
+llm_controls.blood:unwired_export:pub fn llm_mw_retry
+llm_controls.blood:unwired_export:pub fn llm_mw_retry_policy
+llm_controls.blood:unwired_export:pub fn llm_settle_witness
+llm_wire.blood:silent_catch:book
+llm_wire.blood:unwired_export:pub fn llmw_completion_json
+llm_wire.blood:unwired_export:pub fn llmw_decode_completion
+llm_wire.blood:unwired_export:pub fn llmw_error_reason
+llm_wire.blood:unwired_export:pub fn llmw_header_value
+llm_wire.blood:unwired_export:pub fn llmw_messages_json
+lower.blood:silent_catch:false
+lower.blood:unwired_export:pub fn lower_type_ref
+lsp.blood:empty_catch_swallow:""
+lsp.blood:empty_catch_swallow:""
+lsp.blood:needless_clone:d.message.clone()
+lsp.blood:needless_clone:handled.state.clone()
+lsp.blood:needless_clone:handled.state.clone()
+lsp.blood:needless_clone:line.clone()
+lsp.blood:needless_clone:msg.clone()
+lsp.blood:needless_clone:msg.id.clone()
+lsp.blood:needless_clone:msg.id.clone()
+lsp.blood:needless_clone:msg.id.clone()
+lsp.blood:needless_clone:msg.id.clone()
+lsp.blood:needless_clone:msg.text.clone()
+lsp.blood:needless_clone:msg.text.clone()
+lsp.blood:needless_clone:msg.uri.clone()
+lsp.blood:needless_clone:msg.uri.clone()
+lsp.blood:needless_clone:msg.uri.clone()
+lsp.blood:needless_clone:name.clone()
+lsp.blood:needless_clone:name.clone()
+lsp.blood:needless_clone:opened.clone()
+lsp.blood:needless_clone:state.clone()
+lsp.blood:needless_clone:state.clone()
+lsp.blood:needless_clone:text.clone()
+lsp.blood:redundant_self_copy:d.clone()
+lsp.blood:silent_catch:.None
+lsp.blood:silent_catch:.None
+lsp.blood:silent_catch:return .None
+lsp.blood:silent_catch:return .None
+lsp.blood:silent_catch:return .None
+lsp.blood:silent_catch:return .None
+lsp.blood:silent_catch:return .None
+lsp.blood:silent_catch:return .None
+lsp.blood:silent_catch:return .None
+lsp.blood:unwired_export:pub fn lsp_content_length
+lsp.blood:unwired_export:pub fn lsp_encode_frame
+lsp.blood:unwired_export:pub fn lsp_handle_message
+lsp.blood:unwired_export:pub fn lsp_new_state
+main.blood:needless_clone:args.clone()
+main.blood:needless_clone:bad.clone()
+main.blood:needless_clone:bad.clone()
+main.blood:needless_clone:blank.clone()
+main.blood:needless_clone:blank.clone()
+main.blood:needless_clone:carry.clone()
+main.blood:needless_clone:good.clone()
+main.blood:needless_clone:good.clone()
+main.blood:needless_clone:good.clone()
+main.blood:needless_clone:inp.id_json.clone()
+main.blood:needless_clone:inp.id_json.clone()
+main.blood:needless_clone:inp.id_json.clone()
+main.blood:needless_clone:inp.text.clone()
+main.blood:needless_clone:inp.text.clone()
+main.blood:needless_clone:inp.text.clone()
+main.blood:needless_clone:inp.text.clone()
+main.blood:needless_clone:inp.text.clone()
+main.blood:needless_clone:inp.text.clone()
+main.blood:needless_clone:pending_id.clone()
+main.blood:needless_clone:pending_id.clone()
+main.blood:needless_clone:tail.id_json.clone()
+main.blood:needless_clone:tail_text.clone()
+main.blood:unwired_export:pub fn format_corpus_idempotence
+manifest.blood:silent_catch:false
+manifest.blood:unwired_export:pub fn manifest_hash
+maps.blood:silent_catch:"other error"
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+maps.blood:silent_catch:Value.VInt(-1)
+marrow_introspect.blood:clone_in_loop:q_low.clone()
+marrow_introspect.blood:clone_in_loop:s.clone()
+marrow_introspect.blood:clone_in_loop:s.clone()
+marrow_introspect.blood:needless_clone:added.clone()
+marrow_introspect.blood:needless_clone:arg.clone()
+marrow_introspect.blood:needless_clone:changed.clone()
+marrow_introspect.blood:needless_clone:name.clone()
+marrow_introspect.blood:needless_clone:parent.escrow.clone()
+marrow_introspect.blood:needless_clone:parent.repl.defined_names.clone()
+marrow_introspect.blood:needless_clone:path.clone()
+marrow_introspect.blood:needless_clone:query.clone()
+marrow_introspect.blood:needless_clone:s.clone()
+marrow_introspect.blood:needless_clone:s.clone()
+marrow_introspect.blood:needless_clone:s.repl.defined_names.clone()
+marrow_introspect.blood:needless_clone:sym.clone()
+marrow_introspect.blood:needless_clone:unchanged.clone()
+marrow_introspect.blood:unmarked_copy:priv struct ParenScan
+marrow_introspect_tests.blood:needless_clone:s.clone()
+marrow_introspect_tests.blood:needless_clone:s1.clone()
+marrow_introspect_tests.blood:redundant_self_copy:forked.epoch.clone()
+marrow_introspect_tests.blood:silent_catch:false
+marrow_repl.blood:clone_in_loop:line.clone()
+marrow_repl.blood:clone_in_loop:line.clone()
+marrow_repl.blood:clone_in_loop:state.clone()
+marrow_repl.blood:clone_in_loop:state.clone()
+marrow_repl.blood:redundant_self_copy:cr.clone()
+marrow_repl.blood:redundant_self_copy:ctor_ref.clone()
+marrow_repl.blood:redundant_self_copy:cur.clone()
+marrow_repl.blood:redundant_self_copy:cur.clone()
+marrow_repl.blood:redundant_self_copy:hit.ability_ref.clone()
+marrow_repl.blood:redundant_self_copy:parent.epoch.clone()
+marrow_repl.blood:redundant_self_copy:queue[qi].clone()
+marrow_repl.blood:redundant_self_copy:r.clone()
+marrow_repl.blood:redundant_self_copy:r.clone()
+marrow_repl.blood:redundant_self_copy:r.clone()
+marrow_repl.blood:redundant_self_copy:r.clone()
+marrow_repl.blood:redundant_self_copy:s.epoch.clone()
+marrow_repl.blood:redundant_self_copy:s.epoch.clone()
+marrow_repl.blood:redundant_self_copy:s.epoch.clone()
+marrow_repl.blood:redundant_self_copy:s.epoch.clone()
+marrow_repl.blood:redundant_self_copy:s.epoch.clone()
+marrow_repl.blood:redundant_self_copy:state.epoch.clone()
+marrow_repl.blood:redundant_self_copy:state.epoch.clone()
+marrow_repl.blood:redundant_self_copy:state.epoch.clone()
+marrow_repl.blood:redundant_self_copy:sub[si].clone()
+marrow_repl.blood:redundant_self_copy:sub[si].clone()
+marrow_repl.blood:redundant_self_copy:susp.ability_ref.clone()
+marrow_repl.blood:redundant_self_copy:susp.ability_ref.clone()
+marrow_repl.blood:redundant_self_copy:susp.epoch.clone()
+marrow_repl.blood:redundant_self_copy:tref.clone()
+marrow_repl.blood:unmarked_copy:priv struct MarrowDoSite
+marrow_repl.blood:unused_needs:fn marrow_resume_with
+marrow_repl.blood:unused_needs:fn marrow_resume_with
+marrow_repl.blood:unused_needs:fn marrow_resume_with
+mcp_session.blood:clone_in_loop:previous.cache.clone()
+mcp_session.blood:needless_clone:binding.name.clone()
+mcp_session.blood:needless_clone:binding.name.clone()
+mcp_session.blood:needless_clone:binding.name.clone()
+mcp_session.blood:needless_clone:binding.value.clone()
+mcp_session.blood:needless_clone:current.clone()
+mcp_session.blood:needless_clone:current.clone()
+mcp_session.blood:needless_clone:entry.clone()
+mcp_session.blood:needless_clone:name.clone()
+mcp_session.blood:needless_clone:session.cache.clone()
+mcp_session.blood:needless_clone:session.ctx.clone()
+mcp_session.blood:needless_clone:session.ctx.clone()
+mcp_session.blood:needless_clone:session.defs.clone()
+mcp_session.blood:needless_clone:session.entries.clone()
+mcp_session.blood:needless_clone:state.cache.clone()
+mcp_session.blood:needless_clone:state.cache.clone()
+mcp_session.blood:needless_clone:state.cache.clone()
+mcp_session.blood:needless_clone:state.cache.clone()
+mcp_session.blood:needless_clone:state.cache.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.clone()
+mcp_session.blood:needless_clone:state.codebase.clone()
+mcp_session.blood:needless_clone:state.ctx.clone()
+mcp_session.blood:needless_clone:state.ctx.clone()
+mcp_session.blood:needless_clone:state.ctx.clone()
+mcp_session.blood:needless_clone:state.defs.clone()
+mcp_session.blood:needless_clone:state.defs.clone()
+mcp_session.blood:needless_clone:state.defs.clone()
+mcp_session.blood:needless_clone:state.defs.clone()
+mcp_session.blood:needless_clone:state.entries.clone()
+mcp_session.blood:needless_clone:state.entries.clone()
+mcp_session.blood:needless_clone:surf.clone()
+mcp_session.blood:needless_clone:surf.clone()
+mcp_session.blood:needless_clone:surf.clone()
+mcp_session.blood:needless_clone:surf.clone()
+mcp_session.blood:needless_clone:term.clone()
+mcp_session.blood:needless_clone:term.clone()
+mcp_session.blood:needless_clone:term.clone()
+mcp_session.blood:needless_clone:value.clone()
+mcp_session.blood:silent_catch:false
+mcp_session.blood:unwired_export:pub fn mcps_boot
+mcp_session.blood:unwired_export:pub fn mcps_generation_tool
+mcp_session.blood:unwired_export:pub fn mcps_load_file
+mcp_session.blood:unwired_export:pub fn mcps_server_name
+mcp_tools.blood:empty_catch_swallow:""
+mcp_tools.blood:needless_clone:"index".clone()
+mcp_tools.blood:needless_clone:"index".clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:cache.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:defs.clone()
+mcp_tools.blood:needless_clone:entries.clone()
+mcp_tools.blood:needless_clone:entries.clone()
+mcp_tools.blood:needless_clone:entries.clone()
+mcp_tools.blood:unwired_export:pub fn mcp_t_defs_json
+mcp_tools.blood:unwired_export:pub fn mcp_t_hits_json
+mcp_tools.blood:unwired_export:pub fn mcp_t_publish_arguments
+mcp_tools.blood:unwired_export:pub fn mcp_t_search
+mcp_tools.blood:unwired_export:pub fn mcp_t_string_arg
+mcp_tools.blood:unwired_export:pub fn mcp_t_test_def
+mcp_tools.blood:unwired_export:pub fn mcp_t_test_effect
+mcp_tools.blood:unwired_export:pub fn mcp_t_test_source
+mcp_tools.blood:unwired_export:pub fn mcp_t_write_tool
+metrics.blood:unwired_export:pub fn met_histogram
+metrics.blood:unwired_export:pub fn met_list
+namespace.blood:unwired_export:pub fn Namespace.len
+namespace.blood:unwired_export:pub fn Namespace.list_prefix
+namespace.blood:unwired_export:pub fn Namespace.remove
+namespace.blood:unwired_export:pub fn diff_namespaces
+namespace.blood:unwired_export:pub fn merge_namespaces
+parser.blood:unwired_export:pub fn parse_raw_expr
+patch.blood:unwired_export:pub fn Patch.add
+patch.blood:unwired_export:pub fn apply_to_defs
+patch.blood:unwired_export:pub fn hash_of_patch
+patch.blood:unwired_export:pub fn new_patch
+pipeline.blood:silent_catch:Value.VInt(-99)
+pipeline.blood:silent_catch:Value.VInt(-99)
+pipeline.blood:silent_catch:false
+pipeline.blood:silent_catch:false
+pipeline.blood:silent_catch:false
+pipeline.blood:silent_catch:false
+pipeline.blood:unwired_export:pub fn ability_check_args
+pipeline.blood:unwired_export:pub fn compile_error_sentence
+pipeline.blood:unwired_export:pub fn pipe_compile_only
+pipeline.blood:unwired_export:pub fn pipe_elaborate_only
+pipeline.blood:unwired_export:pub fn pipe_load_and_eval
+pipeline.blood:unwired_export:pub fn pipe_parse_only
+pkg.blood:silent_catch:false
+pkg.blood:silent_catch:false
+pkg.blood:silent_catch:false
+pkg.blood:silent_catch:false
+pkg.blood:silent_catch:false
+pkg.blood:silent_catch:false
+pkg.blood:unwired_export:pub fn pkg_install_from_store
+pkg.blood:unwired_export:pub fn pkg_publish_to_store
+pkg.blood:unwired_export:pub fn pkg_pull_closure
+publication.blood:silent_catch:.None
+publication.blood:silent_catch:Vec.new<Subject>()
+publication_index.blood:needless_clone:subjects.clone()
+publication_index.blood:silent_catch:false
+publication_index.blood:silent_catch:false
+publication_index.blood:silent_catch:false
+publication_index.blood:silent_catch:false
+publication_index.blood:silent_catch:false
+publication_index.blood:unmarked_copy:pub enum PubIdxStage
+publication_index.blood:unwired_export:pub fn nsnap_resolve
+publication_index.blood:unwired_export:pub fn pubidx_hash_of
+publication_index.blood:unwired_export:pub fn pubidx_rewrite
+publication_index.blood:unwired_export:pub fn sref_describe
+publication_index.blood:unwired_export:pub fn sref_publish
+publication_index.blood:unwired_export:pub fn sref_resolve_branch
+rank.blood:unwired_export:pub fn rank_by_callers
+rank_bm25.blood:empty_catch_swallow:""
+rank_bm25.blood:unmarked_copy:pub struct Bm25Hit
+rank_bm25.blood:unwired_export:fn bm25_abs
+repl.blood:needless_clone:def.clone()
+repl.blood:needless_clone:df.name.clone()
+repl.blood:needless_clone:df.name.clone()
+repl.blood:needless_clone:df.value.clone()
+repl.blood:needless_clone:form.name.clone()
+repl.blood:needless_clone:form.name.clone()
+repl.blood:needless_clone:form.value.clone()
+repl.blood:needless_clone:out.clone()
+repl.blood:needless_clone:out.clone()
+repl.blood:needless_clone:path.clone()
+repl.blood:needless_clone:req.path.clone()
+repl.blood:needless_clone:req.path.clone()
+repl.blood:needless_clone:req.path.clone()
+repl.blood:needless_clone:state.cache.clone()
+repl.blood:needless_clone:state.cache.clone()
+repl.blood:needless_clone:state.cache.clone()
+repl.blood:needless_clone:state.cache.clone()
+repl.blood:needless_clone:state.cache.clone()
+repl.blood:needless_clone:state.cache.clone()
+repl.blood:needless_clone:state.codebase.clone()
+repl.blood:needless_clone:state.codebase.clone()
+repl.blood:needless_clone:state.ctx.clone()
+repl.blood:needless_clone:state.ctx.clone()
+repl.blood:needless_clone:state.ctx.clone()
+repl.blood:needless_clone:state.ctx.clone()
+repl.blood:needless_clone:state.ctx.clone()
+repl.blood:needless_clone:state.ctx.clone()
+repl.blood:needless_clone:state.defined_sources.clone()
+repl.blood:needless_clone:surf.clone()
+repl.blood:needless_clone:surf.clone()
+repl.blood:needless_clone:t.clone()
+repl.blood:needless_clone:term.clone()
+repl.blood:needless_clone:term.clone()
+repl.blood:needless_clone:term.clone()
+repl.blood:needless_clone:term.clone()
+repl.blood:needless_clone:term.clone()
+repl.blood:needless_clone:typ.clone()
+repl.blood:needless_clone:typ.clone()
+repl.blood:redundant_self_copy:want.clone()
+repl.blood:silent_catch:false
+repl.blood:swappable_str_params:priv fn ok_outcome
+repl.blood:unwired_export:pub fn new_repl
+repl.blood:unwired_export:pub fn repl_eval_line
+repl_ext.blood:silent_catch:"null"
+repl_ext.blood:silent_catch:return .None
+repl_ext.blood:swappable_str_params:priv fn format_repl_json_plain
+repl_ext.blood:swappable_str_params:pub fn format_repl_json
+run_ref.blood:needless_clone:ctx.clone()
+run_ref.blood:needless_clone:curried.clone()
+run_ref.blood:needless_clone:def.clone()
+run_ref.blood:needless_clone:def.clone()
+run_ref.blood:needless_clone:def.clone()
+run_ref.blood:needless_clone:def.clone()
+run_ref.blood:needless_clone:def.clone()
+run_ref.blood:needless_clone:def.clone()
+run_ref.blood:needless_clone:entry.path.clone()
+run_ref.blood:needless_clone:int.clone()
+run_ref.blood:needless_clone:next_visiting.clone()
+run_ref.blood:needless_clone:ns.clone()
+run_ref.blood:needless_clone:ns.clone()
+run_ref.blood:needless_clone:ns.clone()
+run_ref.blood:needless_clone:subject.clone()
+run_ref.blood:needless_clone:subject.clone()
+run_ref.blood:needless_clone:subject.clone()
+run_ref.blood:needless_clone:subject.clone()
+run_ref.blood:redundant_self_copy:br.clone()
+run_ref.blood:redundant_self_copy:content.clone()
+run_ref.blood:redundant_self_copy:content.clone()
+run_ref.blood:redundant_self_copy:content_ref.clone()
+run_ref.blood:redundant_self_copy:content_ref.clone()
+run_ref.blood:redundant_self_copy:deps[j].clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:r.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:ref.clone()
+run_ref.blood:redundant_self_copy:visiting[i].clone()
+run_ref.blood:unwired_export:pub fn runr_context
+run_ref.blood:unwired_export:pub fn runr_context_at
+run_ref.blood:unwired_export:pub fn runr_context_unverified
+run_ref.blood:unwired_export:pub fn runr_describe_error
+run_ref.blood:unwired_export:pub fn runr_inspect
+run_ref.blood:unwired_export:pub fn runr_module_available
+run_ref.blood:unwired_export:pub fn runr_run
+sandbox_policy.blood:unwired_export:pub fn execute
+sandbox_policy.blood:unwired_export:pub fn host_authority_refusal
+sap.blood:unwired_export:pub fn sap_decode_as
+sap.blood:unwired_export:pub fn sap_describe
+sap.blood:unwired_export:pub fn sap_schema_from_type
+source_budget.blood:empty_catch_swallow:""
+source_budget.blood:empty_catch_swallow:""
+source_budget.blood:unmarked_copy:priv enum ScanMode
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.None
+stdlib_ext.blood:silent_catch:.Some(Value.VInt(-1))
+stdlib_ext.blood:silent_catch:Value.VFloat(value.text.clone())
+stdlib_ext.blood:silent_catch:Value.VInt(-1)
+stdlib_ext.blood:silent_catch:Value.VInt(-1)
+stdlib_ext.blood:silent_catch:Value.VInt(-1)
+store.blood:silent_catch:false
+store.blood:silent_catch:false
+store.blood:unwired_export:pub fn get_ref
+store_deps.blood:silent_catch:true
+store_deps.blood:unwired_export:pub fn branches_binding_elsewhere
+store_deps.blood:unwired_export:pub fn describe_branch_bindings
+store_log.blood:swappable_str_params:pub fn record_exec
+store_log.blood:unmarked_copy:pub enum StoreLogError
+store_log.blood:unwired_export:pub fn merged_tail
+store_log.blood:unwired_export:pub fn record_content
+store_log.blood:unwired_export:pub fn record_exec
+store_report.blood:needless_clone:blobs.clone()
+store_report.blood:needless_clone:blobs.clone()
+store_report.blood:silent_catch:.None
+store_report.blood:unmarked_copy:pub enum BlobKind
+store_report.blood:unwired_export:pub fn blob_ref
+store_report.blood:unwired_export:pub fn definition_body
+store_report.blood:unwired_export:pub fn is_intact
+sync.blood:silent_catch:false
+sync.blood:silent_catch:false
+sync.blood:silent_catch:other
+sync.blood:silent_catch:other
+sync.blood:unwired_export:pub fn accept_chunk
+sync.blood:unwired_export:pub fn compute_missing_refs
+test_runner.blood:clone_in_loop:cb.clone()
+test_runner.blood:clone_in_loop:loaded.codebase.clone()
+test_runner.blood:needless_clone:cache.clone()
+test_runner.blood:needless_clone:cache.clone()
+test_runner.blood:needless_clone:cache.clone()
+test_runner.blood:needless_clone:cache.clone()
+test_runner.blood:needless_clone:defs.clone()
+test_runner.blood:needless_clone:defs.clone()
+test_runner.blood:needless_clone:defs.clone()
+test_runner.blood:needless_clone:defs.clone()
+test_runner.blood:needless_clone:entry.name.clone()
+test_runner.blood:needless_clone:entry.name.clone()
+test_runner.blood:needless_clone:entry.name.clone()
+test_runner.blood:needless_clone:entry.name.clone()
+test_runner.blood:needless_clone:name.clone()
+test_runner.blood:needless_clone:payload.clone()
+test_runner.blood:needless_clone:record.clone()
+test_runner.blood:needless_clone:results.clone()
+test_runner.blood:needless_clone:signer.clone()
+test_runner.blood:needless_clone:state.cache.clone()
+test_runner.blood:needless_clone:state.ctx.clone()
+test_runner.blood:needless_clone:subject_hex.clone()
+test_runner.blood:needless_clone:term.clone()
+test_runner.blood:needless_clone:verdict.clone()
+test_runner.blood:unwired_export:pub fn attach_results
+test_runner.blood:unwired_export:pub fn attach_results_signed
+test_runner.blood:unwired_export:pub fn run_suite
+transcript.blood:unwired_export:pub fn Playback.next
+transcript.blood:unwired_export:pub fn Recorder.entries
+transcript.blood:unwired_export:pub fn Recorder.record_call
+transcript.blood:unwired_export:pub fn is_replayable
+transcript.blood:unwired_export:pub fn playback_keys
+transcript.blood:unwired_export:pub fn playback_start
+transcript.blood:unwired_export:pub fn start
+transcript.blood:unwired_export:pub fn to_json
+transcript_json.blood:clone_in_loop:vars.clone()
+transcript_json.blood:needless_clone:"".clone()
+transcript_json.blood:needless_clone:"".clone()
+transcript_json.blood:needless_clone:"<b>&</b>".clone()
+transcript_json.blood:needless_clone:"Ada".clone()
+transcript_json.blood:needless_clone:"name".clone()
+transcript_json.blood:needless_clone:"prompt not found".clone()
+transcript_json.blood:needless_clone:"prompt unreadable".clone()
+transcript_json.blood:needless_clone:"promptdef:".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: bad int".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: corrupt base64 payload".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: expected a JSON array".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: expected an object".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: invalid UTF-8 in string".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: unexpected end of input".clone()
+transcript_json.blood:needless_clone:"transcript.from_json: unterminated string".clone()
+transcript_json.blood:needless_clone:"x".clone()
+transcript_json.blood:needless_clone:"{{".clone()
+transcript_json.blood:needless_clone:"}}".clone()
+transcript_json.blood:needless_clone:ability.clone()
+transcript_json.blood:needless_clone:args.clone()
+transcript_json.blood:needless_clone:args.clone()
+transcript_json.blood:needless_clone:e.ability.clone()
+transcript_json.blood:needless_clone:e.ability.clone()
+transcript_json.blood:needless_clone:e.args_repr.clone()
+transcript_json.blood:needless_clone:e.result_repr.clone()
+transcript_json.blood:needless_clone:name.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:obj.members.clone()
+transcript_json.blood:needless_clone:p.blobs.args_b64.clone()
+transcript_json.blood:needless_clone:p.blobs.result_b64.clone()
+transcript_json.blood:needless_clone:rest.clone()
+transcript_json.blood:needless_clone:result.clone()
+transcript_json.blood:needless_clone:result_repr.clone()
+transcript_json.blood:needless_clone:t.clone()
+transcript_json.blood:needless_clone:template.clone()
+transcript_json.blood:needless_clone:template.clone()
+transcript_json.blood:needless_clone:template.clone()
+transcript_json.blood:needless_clone:trimmed.clone()
+transcript_json.blood:needless_clone:v.value.clone()
+transcript_json.blood:needless_clone:vars.clone()
+transcript_json.blood:unmarked_copy:pub struct TjsonNumber
+transcript_json.blood:unwired_export:pub fn prompt_describe_error
+transcript_json.blood:unwired_export:pub fn prompt_empty_store
+transcript_json.blood:unwired_export:pub fn prompt_get
+transcript_json.blood:unwired_export:pub fn prompt_put_checked
+transcript_json.blood:unwired_export:pub fn prompt_render
+transcript_json.blood:unwired_export:pub fn tjson_from_json
+trust.blood:unwired_export:pub fn active
+trust.blood:unwired_export:pub fn admits_at
+trust.blood:unwired_export:pub fn describe_policy
+trust.blood:unwired_export:pub fn passing_records
+trust.blood:unwired_export:pub fn require_keys
+trust.blood:unwired_export:pub fn revoked
+trust.blood:unwired_export:pub fn trust_refusal_code
+turnstile.blood:unwired_export:pub fn check
+turnstile.blood:unwired_export:pub fn gate_def_for
+type_pretty.blood:empty_catch_swallow:""
+type_pretty.blood:needless_clone:int.clone()
+typecheck.blood:needless_clone:cache.clone()
+typecheck.blood:needless_clone:declared.clone()
+typecheck.blood:needless_clone:inc_t.clone()
+typecheck.blood:silent_catch:"wrong error"
+typecheck.blood:silent_catch:"wrong error"
+typecheck.blood:unmarked_copy:priv struct TcVarMap
+typecheck.blood:unwired_export:pub fn typecheck_unit
+unify.blood:needless_clone:actual.clone()
+unify.blood:needless_clone:replacement.clone()
+unify.blood:needless_clone:replacement.clone()
+unify.blood:needless_clone:replacement.clone()
+unify.blood:needless_clone:replacement.clone()
+unify.blood:needless_clone:replacement.clone()
+unify.blood:needless_clone:replacement.clone()
+verify.blood:silent_catch:VerifyReceipt {\n            name: ""\n            content_ref: name_ref("err")\n            inferred_type: ""\n            evidence: sign(signer, "", Kind.Test, "f
+verify.blood:silent_catch:false

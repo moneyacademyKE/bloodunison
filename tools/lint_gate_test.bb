@@ -32,16 +32,35 @@
                            (finding "a.blood" 10 "silent_catch" "let x = 1")]})
 
 ;; -- pure: the fingerprint set -------------------------------------------
-(check "site fingerprints dedupe by file:rule:snippet"
-       (= ["a.blood:silent_catch:let x = 1" "b.blood:needless_clone:y.clone()"]
+(check "site fingerprints retain every occurrence"
+       (= ["a.blood:silent_catch:let x = 1" "a.blood:silent_catch:let x = 1"
+           "b.blood:needless_clone:y.clone()"]
           (lint-gate/lg-fingerprints payload :site)))
 (check "line fingerprints are file:line:rule"
        (= ["a.blood:10:silent_catch" "b.blood:3:needless_clone"]
           (lint-gate/lg-fingerprints payload :line)))
 
+;; -- fingerprint regressions --------------------------------------------
+(let [a (finding "x.blood" 10 "needless_clone" "x.clone()")
+      moved (finding "x.blood" 20 "needless_clone" "x.clone()")
+      current (fn [& findings] (lint-gate/lg-fingerprints {"findings" (vec findings)} :site))]
+  (check "moving an unchanged diagnostic does not add debt"
+         (= {:new [] :fixed []} (lint-gate/lg-diff (current moved) (current a))))
+  (check "an extra matching occurrence still adds one finding"
+         (= (current a) (:new (lint-gate/lg-diff (current a moved) (current a)))))
+  (check "removing one matching occurrence fixes one finding"
+         (= (current a) (:fixed (lint-gate/lg-diff (current a) (current a moved))))))
+
+(let [snippet "try\n  x.clone()"
+      fingerprint #(lint-gate/lg-fingerprint (finding "a.blood" 4 "r" %) :site)]
+  (check "a multiline snippet occupies a single baseline row"
+         (= 1 (count (str/split-lines (fingerprint snippet)))))
+  (check "an escaped newline differs from a literal backslash and n"
+         (not= (fingerprint snippet) (fingerprint "try\\n  x.clone()"))))
+
 ;; -- the decision --------------------------------------------------------
 (check "a finding the baseline does not know is NEW debt"
-       (= ["b.blood:needless_clone:y.clone()"]
+       (= ["a.blood:silent_catch:let x = 1" "b.blood:needless_clone:y.clone()"]
           (:new (lint-gate/lg-diff (lint-gate/lg-fingerprints payload :site)
                                    ["a.blood:silent_catch:let x = 1"]))))
 (check "equal baseline -> no new debt"
@@ -72,15 +91,16 @@
 (def empty-json (str (fs/path tmp "empty.json")))
 (spit empty-json (json/generate-string {:count 0 :findings []}))
 (def stale (str (fs/path tmp "stale-baseline.txt")))
-(spit stale "a.blood:silent_catch:let x = 1\n")
+(lint-gate/lg-write-baseline! stale ["a.blood:silent_catch:let x = 1"] :site)
+(def stale-before (slurp stale))
 (def fresh (str (fs/path tmp "fresh-baseline.txt")))
-(spit fresh "a.blood:silent_catch:let x = 1\nb.blood:needless_clone:y.clone()\n")
+(lint-gate/lg-write-baseline! fresh ["a.blood:silent_catch:let x = 1"
+                                    "b.blood:needless_clone:y.clone()"] :site)
 
 (defn run-gate [baseline & extra]
   (apply p/shell {:out :string :err :string :continue true}
          "bb" (str (fs/path root "tools" "lint-gate.bb"))
          "--lint-json" lint-json "--baseline" baseline
-         "--fingerprint" "site"
          extra))
 
 (def r-stale (run-gate stale))
@@ -90,7 +110,39 @@
 (def r-fresh (run-gate fresh))
 (check "GREEN: an equal baseline exits 0" (= 0 (:exit r-fresh)))
 (check "a gate run does NOT rewrite the baseline"
-       (= "a.blood:silent_catch:let x = 1\n" (slurp stale)))
+       (= stale-before (slurp stale)))
+
+(def legacy-line (str (fs/path tmp "legacy-line.txt")))
+(spit legacy-line "a.blood:10:silent_catch\nb.blood:3:needless_clone\n")
+(check "default CLI reads an existing positional baseline" (= 0 (:exit (run-gate legacy-line))))
+(def legacy-site (str (fs/path tmp "legacy-site.txt")))
+(spit legacy-site "a.blood:silent_catch:let x = 1\nb.blood:needless_clone:y.clone()\n")
+(check "explicit site mode reads an existing unescaped baseline"
+       (= 0 (:exit (run-gate legacy-site "--fingerprint" "site"))))
+
+;; -- default CLI handles shifts, repeated findings, and multiline keys --
+(def stable-json (str (fs/path tmp "stable.json")))
+(def stable-base (str (fs/path tmp "stable-baseline.txt")))
+(def stable-one (finding "x.blood" 10 "needless_clone" "x.clone()"))
+(def stable-moved (finding "x.blood" 30 "needless_clone" "x.clone()"))
+(def stable-multiline (finding "x.blood" 40 "silent_catch" "try\n  x.clone()"))
+(defn write-findings [xs]
+  (spit stable-json (json/generate-string {:count (count xs) :findings xs})))
+(defn run-stable [& extra]
+  (apply p/shell {:out :string :err :string :continue true}
+         "bb" (str (fs/path root "tools" "lint-gate.bb"))
+         "--lint-json" stable-json "--baseline" stable-base extra))
+(write-findings [stable-one stable-multiline])
+(check "site baseline can be created with a multiline snippet" (= 0 (:exit (run-stable "--update"))))
+(write-findings [stable-moved stable-multiline])
+(check "default CLI accepts a moved finding" (= 0 (:exit (run-stable))))
+(write-findings [stable-one stable-moved stable-multiline])
+(def r-duplicate (run-stable))
+(check "default CLI rejects an additional identical finding" (= 1 (:exit r-duplicate)))
+(check "duplicate report includes current line numbers"
+       (and (str/includes? (:err r-duplicate) "10") (str/includes? (:err r-duplicate) "30")))
+(write-findings [stable-one stable-multiline])
+(check "site baseline round-trips a multiline snippet" (= 0 (:exit (run-stable))))
 
 ;; -- an incomplete scan must fail the gate, not pass it -----------------
 (def r-empty (p/shell {:out :string :err :string :continue true}
@@ -103,7 +155,7 @@
 
 ;; -- --update is the only thing that rewrites the baseline --------------
 (def upd (str (fs/path tmp "upd-baseline.txt")))
-(spit upd "stale\n")
+(lint-gate/lg-write-baseline! upd ["stale"] :site)
 (def r-upd (run-gate upd "--update"))
 (check "--update exits 0" (= 0 (:exit r-upd)))
 (check "--update rewrites the baseline from the fixture"

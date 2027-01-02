@@ -65,13 +65,16 @@
 
 (let [argv *command-line-args*
       baseline (or (opt argv "--baseline") default-baseline)
-      mode (if (= "site" (str (opt argv "--fingerprint"))) :site :line)
+      requested-mode (case (opt argv "--fingerprint")
+                       "line" :line
+                       "site" :site
+                       nil)
+      {mode :mode base :rows} (lint-gate/lg-load-baseline baseline requested-mode)
       update? (boolean (some #{"--update"} argv))
       as-json (boolean (some #{"--json"} argv))
       scan (current-payload argv)
       payload (:payload scan)
       current (lint-gate/lg-fingerprints payload mode)
-      base (lint-gate/lg-read-baseline baseline)
       bad (lint-gate/lg-validate-payload payload (:exit scan) (count base))
       {:keys [new fixed]} (lint-gate/lg-diff current base)]
   (if bad
@@ -79,7 +82,7 @@
           (println (str "lint-gate: refusing to compare: " (:error bad))))
         (System/exit 2))
     (if update?
-      (do (lint-gate/lg-write-baseline! baseline current)
+      (do (lint-gate/lg-write-baseline! baseline current mode)
           (println (str "lint-gate: baseline updated -> " baseline
                         " (" (count current) " fingerprints, mode " mode ")"))
           (System/exit 0))
@@ -88,7 +91,15 @@
           (binding [*out* *err*]
             (println (str "lint-gate: " (count new) " NEW lint finding(s) vs baseline "
                           baseline))
-            (doseq [f new] (println (str "  " f)))))
+            (let [by-key (group-by #(lint-gate/lg-fingerprint % mode) (get payload "findings"))
+                  counts (frequencies new)]
+              (doseq [key (distinct new)]
+                (let [lines (->> (get by-key key)
+                                 (keep #(get-in % ["span" "line"]))
+                                 distinct
+                                 sort)]
+                  (println (str "  " key " (" (get counts key) " new; current lines "
+                                (str/join ", " lines) ")")))))))
         (when as-json
           (println (json/generate-string {:new new :fixed fixed
                                            :current (count current)
