@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.3.0 - 2027-01-02
+
+### Changed
+
+- **Linearity and layout are compiler facts, not REPL arithmetic (bd-ede6).** Escrow used
+  to treat any unsatisfied ability requirement as linear, and a top-level `(do State get)`
+  never escrowed because there was no enclosing `Fn` to hang requirements on; `:xray`
+  re-derived size and align by hand instead of asking the compiler. `layout.blood` now
+  owns `type_layout` and `linear_source`, the checker names the linearity authority
+  (`type_is_linear`), and `unique` / `structural` are surface declaration forms
+  (`:declare unique|structural <Name>`) rather than operator marks. A top-level
+  `(do State get)` suspends on the real unhandled-ability failure instead of silently
+  never escrowing, and the residual `silent_catch` / `needless_clone` lint debt in
+  `marrow_repl.blood` is gone (`grep -c` -> 0).
+
+  Shipped in `9ff004d`, `62b5002`, `d830116`, `473e513`, `b06ccff`, `552efa4` and
+  `ac32104` (build clean on Blood 0.0.28). Measured on this release: `blood test` ->
+  565/565 passing (0 failed, 0 skipped, 0 refused), `blood check` -> `ok: check`.
+
+### Added
+
+- **Marrow is an interactive workbench, not a script.** `bloodunison marrow` gains
+  `:apropos`, `:deps`, `:diff`, `:reload`, `:help` and multi-line accumulation, and folds in
+  the Bloodbender REPL commands (`:doc`, `:where`, `:callers`, `:load`, `:break`) with `-e`
+  and `--json` CLI modes (`b4c1da9`, `0b3adad`). Fork lineage is real and one renderer
+  prints session types (`dfbb3e8`).
+- **`List[a]` element types flow through `nth` and the polymorphic list builtins**
+  (`9305efd`, bd-d082).
+- **The toolchain port seam is a gate, not a promise.** `tools/port_check.bb` matches
+  `port:` on the subject rather than anywhere in the message (`ae9e4c4`, `ebd2feb`).
+
+### Release
+
+- Version `0.3.0` in `main.blood` (`bu_version`), `package.blood`, README, the site
+  sources and this changelog, with the 1,266,008-byte darwin-arm64 binary attached to
+  the tag. 76 `.blood` modules, 38,706 LOC, 565/565 tests passing.
+
 ## v0.2.8 - 2026-12-29
 
 ### Changed

@@ -64,7 +64,7 @@ priv fn draw_header(base: str, mut v: web.View<web.NoMsg>) {
         }
         v.nav { v =>
             v.class("nav")
-            v.a("https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.8") { v => v.text("v0.2.8 Release") }
+            v.a("https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.3.0") { v => v.text("v0.3.0 Release") }
             v.a("https://github.com/moneyacademyKE/bloodunison") { v => v.text("GitHub") }
             v.button { v =>
                 v.type_attr("button")
@@ -84,17 +84,17 @@ priv fn home_page(base: str, css_url: str, canonical: str) -> web.Document {
 
         v.section { v =>
             v.class("hero")
-            v.div { v => v.class("eyebrow"); v.text("v0.2.8 · Blood v0.0.23 · zero external deps") }
+            v.div { v => v.class("eyebrow"); v.text("v0.3.0 · Blood v0.0.28 · zero external deps") }
             v.h1 { v => v.text("Content-addressed runtime & trust kernel, compiled native.") }
             v.p { v =>
                 v.class("hero__lead")
-                v.text("bloodunison ports gleamunison to native Blood — a 1,156 KB arm64 binary combining a Hindley-Milner compiler pipeline, immutable content-addressed store, cryptographic evidence/trust kernel, LSP diagnostics, BM25 ranking, and a stdio MCP server.")
+                v.text("bloodunison ports gleamunison to native Blood — a 1,236 KB arm64 binary combining a Hindley-Milner compiler pipeline, immutable content-addressed store, cryptographic evidence/trust kernel, LSP diagnostics, BM25 ranking, and a stdio MCP server.")
             }
             v.div { v =>
                 v.class("cta-row")
-                v.a("https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.2.8") { v =>
+                v.a("https://github.com/moneyacademyKE/bloodunison/releases/tag/v0.3.0") { v =>
                     v.class("btn btn--primary")
-                    v.text("Download v0.2.8 (darwin-arm64)")
+                    v.text("Download v0.3.0 (darwin-arm64)")
                 }
                 v.a("https://github.com/moneyacademyKE/bloodunison") { v =>
                     v.class("btn")
@@ -105,9 +105,9 @@ priv fn home_page(base: str, css_url: str, canonical: str) -> web.Document {
 
         v.section { v =>
             v.class("stats")
-            draw_stat("1,156 KB", "Native Mach-O arm64 binary", mut v)
-            draw_stat("72 modules", "36,078 LOC in Blood", mut v)
-            draw_stat("544 / 544", "Tests passing (0 failed)", mut v)
+            draw_stat("1,236 KB", "Native Mach-O arm64 binary", mut v)
+            draw_stat("76 modules", "38,706 LOC in Blood", mut v)
+            draw_stat("565 / 565", "Tests passing (0 failed)", mut v)
             draw_stat("0 deps", "Pure Blood stdlib", mut v)
         }
 
@@ -165,13 +165,13 @@ priv fn home_page(base: str, css_url: str, canonical: str) -> web.Document {
                     v.thead { v =>
                         v.tr { v =>
                             v.th { v => v.text("Capability") }
-                            v.th { v => v.text("bloodunison (v0.2.8)") }
+                            v.th { v => v.text("bloodunison (v0.3.0)") }
                             v.th { v => v.text("gleamunison (BEAM)") }
                             v.th { v => v.text("Unison (ucm 1.0)") }
                         }
                     }
                     v.tbody { v =>
-                        draw_gap_row("Binary / Footprint", "1,156 KB native arm64, 0 deps", "Erlang/OTP BEAM + packages", "Haskell ucm + SQLite", mut v)
+                        draw_gap_row("Binary / Footprint", "1,236 KB native arm64, 0 deps", "Erlang/OTP BEAM + packages", "Haskell ucm + SQLite", mut v)
                         draw_gap_row("Startup Latency", "Sub-5ms native", "BEAM VM boot", "ucm + SQLite init", mut v)
                         draw_gap_row("Content-Addressed AST", "Yes (immutable refs/patches)", "Yes", "Yes (reference impl)", mut v)
                         draw_gap_row("Trust / Evidence Kernel", "Built-in", "Built-in", "Abilities only", mut v)
@@ -195,7 +195,7 @@ priv fn home_page(base: str, css_url: str, canonical: str) -> web.Document {
 
         v.footer { v =>
             v.class("footer")
-            v.span { v => v.text("Built with Blood v0.0.23 + blood-web (0 KB WASM, ~3.3 KiB JS).") }
+            v.span { v => v.text("Built with Blood v0.0.28 + blood-web (0 KB WASM, ~3.3 KiB JS).") }
             v.a("https://github.com/moneyacademyKE/bloodunison") { v => v.text("github.com/moneyacademyKE/bloodunison") }
         }
     }
@@ -243,7 +243,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     site.add_page("/", home_page(base, css_url, site.canonical("/")))
     site.add_page("/404.html", not_found_page(base, css_url))
     site.add_raw(".nojekyll", "")
-    site.add_raw("llms.txt", "# bloodunison\n\nZero-dependency native Blood port of gleamunison (1,156 KB arm64, 544/544 tests passing).\n")
+    site.add_raw("llms.txt", "# bloodunison\n\nZero-dependency native Blood port of gleamunison (1,236 KB arm64, 565/565 tests passing).\n")
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?
