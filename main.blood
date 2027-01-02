@@ -278,6 +278,9 @@ pub fn handle_mcp_line(line: str) -> Option<str> {
     }
     let raw_bytes = std.bytes.of_str(trimmed)
     let cur = std.json.Cursor.new(raw_bytes.view_of())
+    // A request whose id cannot be read is not a request. Name the
+    // expected failures and report them instead of answering under a
+    // made-up id.
     let id_json = try {
         if cur.opt_field("id")? is .Some(id_c) {
             let id_raw = id_c.raw()?
@@ -286,12 +289,13 @@ pub fn handle_mcp_line(line: str) -> Option<str> {
             ""
         }
     } catch {
-        _ => "null"
+        std.json.Bad => return .Some(mcp_error("null", -32700, "invalid JSON-RPC request: unreadable id")),
+        std.Malformed => return .Some(mcp_error("null", -32700, "invalid JSON-RPC request: id is not UTF-8"))
     }
     let method = try {
         cur.str_or("method", "")?
     } catch {
-        _ => return .Some(mcp_error("null", -32700, "invalid JSON-RPC request"))
+        std.json.Bad => return .Some(mcp_error("null", -32700, "invalid JSON-RPC request"))
     }
     // Notification (no id) -> no response
     if id_json.is_empty() {
@@ -304,29 +308,29 @@ pub fn handle_mcp_line(line: str) -> Option<str> {
         return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":[{\"name\":\"eval\",\"description\":\"Typecheck and evaluate a bloodunison S-expression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"type\",\"description\":\"Infer the Hindley-Milner type of a bloodunison expression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"hash\",\"description\":\"Compute canonical Gleamunison-compatible SHA-256 content hash\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"format\",\"description\":\"Format bloodunison S-expression source (72-col, comment-preserving)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"sandbox_admit\",\"description\":\"Validate an execution profile against SandboxPolicy\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"}},\"required\":[\"profile\"]}}]}}")
     }
     if method == "tools/call" {
-        let params_opt = try { cur.opt_field("params")? } catch { _ => .None }
+        let params_opt = try { cur.opt_field("params")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid params")) }
         if params_opt is .Some(pcur) {
-            let tname = try { pcur.str_or("name", "")? } catch { _ => "" }
-            let args_opt = try { pcur.opt_field("arguments")? } catch { _ => .None }
+            let tname = try { pcur.str_or("name", "")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid tool name")) }
+            let args_opt = try { pcur.opt_field("arguments")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid tool arguments")) }
             if args_opt is .Some(acur) {
                 if tname == "eval" {
-                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    let expr = try { acur.str_or("expr", "")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid expr argument")) }
                     return .Some(mcp_verdict_text(id_json, eval_expr_text(expr)))
                 }
                 if tname == "type" {
-                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    let expr = try { acur.str_or("expr", "")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid expr argument")) }
                     return .Some(mcp_verdict_text(id_json, type_expr_text(expr)))
                 }
                 if tname == "hash" {
-                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    let expr = try { acur.str_or("expr", "")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid expr argument")) }
                     return .Some(mcp_verdict_text(id_json, hash_expr_text(expr)))
                 }
                 if tname == "format" {
-                    let expr = try { acur.str_or("expr", "")? } catch { _ => "" }
+                    let expr = try { acur.str_or("expr", "")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid expr argument")) }
                     return .Some(mcp_verdict_text(id_json, format_expr_text(expr)))
                 }
                 if tname == "sandbox_admit" {
-                    let prof = try { acur.str_or("profile", "")? } catch { _ => "" }
+                    let prof = try { acur.str_or("profile", "")? } catch { std.json.Bad => return .Some(mcp_error(id_json, -32602, "invalid profile argument")) }
                     let msg = match admit_profile(prof) {
                         .Ok(p) => "admitted: ${profile_name(p)}"
                         .Err(r) => "refused: $r"
@@ -478,11 +482,13 @@ priv fn run_repl_stdio(json_mode: bool) needs { std.sys.Stdio, std.sys.Fs, std.s
 /// 0 accepted, 1 the expression or command failed, 2 the write itself failed.
 priv fn write_verdict(res: Verdict) -> u8 needs { std.sys.Stdio } {
     let bs = std.bytes.of_str("${res.text}\n")
+    // The only failure here is a broken stdout, and the exit status
+    // reports it. Name it so the failure is not swallowed silently.
     let wrote = try {
         std.sys.Stdio.write_out(bs.view_of())?
         true
     } catch {
-        _ => false
+        std.sys.IoError => false
     }
     if !wrote {
         return 2u8
@@ -531,7 +537,8 @@ pub fn main() -> u8 {
                 run_mcp_stdio()?
                 0u8
             } catch {
-                _ => 1u8
+                std.sys.IoError => 1u8,
+                std.Malformed => 1u8
             }
         } else if args.len() >= 1 && args[0] == "eval" {
             let res = if args.len() >= 2 {
@@ -546,7 +553,8 @@ pub fn main() -> u8 {
                 run_repl_stdio(json_mode)?
                 0u8
             } catch {
-                _ => 1u8
+                std.sys.IoError => 1u8,
+                std.Malformed => 1u8
             }
         } else if args.len() >= 1 && args[0] == "marrow" {
             run_marrow_cli(args)
